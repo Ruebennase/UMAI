@@ -199,4 +199,67 @@ The reference filesystem spool enforces an explicit format marker and separates 
 4. **Producer Ownership & Atomic Publication:**
    - External producers (`umaispool.Publish` and `cmd/umai-spool publish`) require an explicit payload source (`EmptyPayload()`, `BytesPayload(...)`, `ReaderPayload(...)`, `JSONPayload(...)`, or CLI `-payload` / `-payload-file` / `-empty-payload`), stage files inside `<dataDir>/prepare/`, `fsync` all part files, `descriptor.cbor`, `meta.json`, and parent directories, and atomically rename the completed directory into `<dataDir>/outbox/m-<hash>/`.
 
-*(Note: Sections covering the live mTLS 1.3 browser relay wire framing, HTTPS byte-stream mapping, `FRAME_CREDIT` `MessagePort` flow control, and multi-chunk range leases will be expanded normatively in Increments 2–4.)*
+---
+
+## 6. Inner UMAI Stream Framing, Receiver Admission & Stable Outcomes
+
+All UMAI peer-to-peer operations travel over an authenticated, ordered bidirectional byte stream (mTLS 1.3 in production deployments). Application framing is strictly length-delimited and independent of underlying TLS record or read boundaries.
+
+### 6.1 Outer Frame Envelope
+Every UMAI frame begins with a fixed 5-byte binary prefix:
+
+```text
++-----------------+---------------------------+-------------------------+
+| frame_type : u8 | header_len : u32 big-end  | header_cbor_bytes (...) |
++-----------------+---------------------------+-------------------------+
+```
+
+- `frame_type`: 1-byte operation discriminator (`0x01`..`0x07`). Unknown codes MUST fail closed and terminate the stream.
+- `header_len`: 4-byte unsigned big-endian byte length of `header_cbor_bytes`.
+  - For control frames (`0x01`..`0x04`, `0x06`, `0x07`), `1 <= header_len <= 65,536` (`MaxControlFrameBytes = 64 KiB`).
+  - For `CHUNK` frames (`0x05`), `1 <= header_len <= 256` (`MaxChunkHeaderBytes = 256` bytes), followed immediately on the stream by exactly `chunkByteLen` raw content bytes.
+  - Endpoints MUST check `header_len` against the frame ceiling **before** allocating a header buffer, and MUST validate `(attemptID, descriptorRef, chunkIndex, chunkByteLen)` against the admitted range **before** reading the raw `CHUNK` body.
+
+### 6.2 Inner Frame Types & Deterministic CBOR Headers
+
+All frame headers use RFC 8949 §4.2.1 Core Deterministic CBOR with exact array arities and zero trailing bytes:
+
+| Code | Name | CBOR Header Tuple | Field Rules |
+|---|---|---|---|
+| `0x01` | `HELLO` | `[2, profileID, endpointID, scopes, maxMessageBytes, maxChunkBytes, maxChunksPerMessage, maxInFlightChunks]` | Wire version `2`; `profileID = "umai-mtls-1"`; `endpointID` (`1..256` UTF-8 bytes); `scopes` (`1..64` scope strings); positive `uint64` transfer budgets (`<= 2^53 - 1`). Stream fails closed if version `!= 2`, profile unsupported, peer identity mismatches provisioning, or scope intersection is empty. |
+| `0x02` | `OFFER` | `[pageIndex, hasMore, descriptors]` | `pageIndex` (`uint64`); `hasMore` (`bool` `0xf4`/`0xf5`); `descriptors` (`0..64` raw canonical descriptor `bstr` items, where `0` is valid only when `pageIndex == 0 && !hasMore`; total frame header `<= 64 KiB`). |
+| `0x03` | `GET` | `[descriptorRef, attemptID, admittedChunkBytes, startChunkIdx, chunkCount]` | `descriptorRef` (`32`-byte `bstr`); `attemptID` (`16`-byte `bstr`); `admittedChunkBytes` (`C >= 1`); `startChunkIdx` (`uint64`); `chunkCount` (`0` when `L == 0`, else `>= 1` within `[0, N)`). |
+| `0x04` | `PUT` | `[descriptorRef, attemptID, totalChunks, objectSigOrNull]` | Confirms solicited `(descriptorRef, attemptID)` and total message chunks `N`. `objectSigOrNull` is `null` (`0xf6`) or raw object signature `bstr` (`1..512` bytes; `64` bytes for `UMAI-SIG-V2`). When `L == 0` (`N == 0`), `PUT` completes delivery with zero `CHUNK` frames. |
+| `0x05` | `CHUNK` | `[descriptorRef, attemptID, chunkIndex, chunkByteLen]` + `raw bytes` | `0 <= chunkIndex < N`; `chunkByteLen == min(C, L - chunkIndex * C)`. Followed immediately by `chunkByteLen` raw bytes streamed from/into `[chunkIndex * C, chunkIndex * C + chunkByteLen)`. |
+| `0x06` | `ACK` | `[senderID, receiverID, exchangeScope, messageID, descriptorRef, receiptOrNull]` | Confirms durable technical acceptance of `(ScopedKey, descriptorRef)`. `receiptOrNull` is `null` (`0xf6`) or raw receipt `bstr` (`1..512` bytes; `64` bytes for `UMAI-ACK-V2`). |
+| `0x07` | `REFUSE` | `[senderID, receiverID, exchangeScope, messageID, descriptorRef, attemptIDOrNull, outcomeCode, retryClass, limitNameOrNull, permittedValOrNull]` | Reports a typed refusal or attempt termination. `attemptIDOrNull` is `null` or `16`-byte `bstr`; `limitNameOrNull` is `null` or ASCII token (`<= 64` bytes); `permittedValOrNull` is `null` or `uint64`. |
+
+### 6.3 Admission Math & Chunk Range Calculation
+Given a candidate descriptor with `L = totalContentBytes` (`0 <= L <= 2^53 - 1`), sender limits `(M_S, C_S, K_S)`, and receiver limits `(M_R, C_R, K_R)` (with optional tighter application policy ceiling `M_app`):
+
+1. **Logical Message Limit (`max_message_bytes`):** Let $M = \min(M_S, M_R, M_{\text{app}})$. Require $L \le M$.
+2. **Working Chunk Size (`C`):** Let $C = \min(C_S, C_R)$, requiring $C \ge 1$.
+3. **Required Chunk Count (`N`) & Cap (`max_chunks_per_message`):**
+   - If $L = 0$, $N = 0$.
+   - If $L > 0$, $N = 1 + \lfloor (L - 1) / C \rfloor$.
+   - Let $K = \min(K_S, K_R)$ ($K \ge 1$). Require $N \le K$. (Note: when $K = 1$, any non-empty message with $L \le C$ requires $N = 1$ and is admitted; $L = C + 1$ requires $N = 2$ and MUST be refused prior to body transfer.)
+4. **Exact Range Mapping:** For chunk index $i$ ($0 \le i < N$), its byte offset in `principal || attachment_0 || ...` is $\text{offset} = i \times C$ and its exact byte length is $\min(C, L - i \times C)$ (using checked 64-bit arithmetic prior to indexing).
+
+### 6.4 Stable Refusal & Recovery Outcome Codes
+
+| `outcomeCode` | Name | Default `retryClass` | Meaning |
+|---|---|---|---|
+| `1` | `PROFILE_REFUSED` | `1` (`NEVER`) | Unsupported or disallowed profile/capability. |
+| `2` | `POLICY_REFUSED` | `1` (`NEVER`) | Receiver application admission policy declined the descriptor. |
+| `3` | `LIMIT_EXCEEDED` | `1` (`NEVER`) | Exceeds `max_message_bytes`, `max_part_bytes`, `max_chunk_bytes`, or `max_chunks_per_message` (reported in `limitNameOrNull` / `permittedValOrNull`). |
+| `4` | `QUOTA_UNAVAILABLE` | `2` (`BACKOFF`) | Active attempt count or transient staging byte budget (`max_staging_bytes`) is temporarily full. |
+| `5` | `INVALID_DATA` | `1` (`NEVER`) | Invalid descriptor/signature, range length mismatch, or SHA-256 part digest mismatch. |
+| `6` | `CONFLICT` | `1` (`NEVER`) | `ScopedKey` already accepted with a different `DescriptorRef`, or conflicting chunk bytes delivered for an occupied range. |
+| `7` | `ATTEMPT_EXPIRED` | `2` (`BACKOFF`) | Uncommitted attempt expired; private staging released for a fresh attempt. |
+| `8` | `STORAGE_FAILURE` | `2` (`BACKOFF`) | Storage I/O failure prior to commit; message remains unaccepted. |
+| `9` | `ACCEPTANCE_UNKNOWN` | `2` (`BACKOFF`) | Durability commit entered an unresolved state; outcome MUST be reconciled from durable state before deleting staging or retiring the sender's copy. |
+
+### 6.5 Normative Inner-Wire Fixtures
+Machine-readable wire frame and admission vectors are published in `testdata/fixtures/framing_and_admission_v2.json` (generated independently of the Go implementation), covering `HELLO`, `OFFER`, `GET`, `PUT` (`040000003684582074f4b1eb...00f6`), `CHUNK`, `ACK`, and `REFUSE`.
+
+*(Note: Sections covering the browser `MessagePort` `FRAME_CREDIT` flow control, same-origin HTTPS relay byte-stream mapping, and multi-browser range handover will be expanded normatively in Increments 3–4.)*

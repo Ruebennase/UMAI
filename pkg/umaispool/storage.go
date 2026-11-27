@@ -214,6 +214,10 @@ type Storage struct {
 	ownPubKey         ed25519.PublicKey
 	ownPrivKey        ed25519.PrivateKey
 	peerPubKey        ed25519.PublicKey
+	maxActiveAttempts int
+	maxStagingBytes   uint64
+	activeAttempts    int
+	reservedStaging   uint64
 }
 
 // EnsureSpoolDirV2 verifies that dataDir either already carries a valid format.json (spool_format = 2)
@@ -373,25 +377,52 @@ func NewStorage(dataDir string, maxUploadSize int64) (*Storage, error) {
 		}
 	}
 
+	defaultStagingBytes := uint64(256 * 1024 * 1024)
+	if uint64(maxUploadSize)*4 > defaultStagingBytes {
+		defaultStagingBytes = uint64(maxUploadSize) * 4
+	}
+
 	s := &Storage{
-		dataDir:         absDataDir,
-		stagingDir:      stagingDir,
-		committingDir:   committingDir,
-		outboxDir:       outboxDir,
-		inboxDir:        inboxDir,
-		acceptedFile:    acceptedFile,
-		maxUploadSize:   maxUploadSize,
-		defaultScope:    DefaultExchangeScope,
-		acceptedRecords: make(map[string]AcceptedRecord),
-		pendingCommits:  make(map[string]*Message),
-		inFlightUntil:   make(map[string]time.Time),
-		syncDirFn:       SyncDir,
+		dataDir:           absDataDir,
+		stagingDir:        stagingDir,
+		committingDir:     committingDir,
+		outboxDir:         outboxDir,
+		inboxDir:          inboxDir,
+		acceptedFile:      acceptedFile,
+		maxUploadSize:     maxUploadSize,
+		defaultScope:      DefaultExchangeScope,
+		acceptedRecords:   make(map[string]AcceptedRecord),
+		pendingCommits:    make(map[string]*Message),
+		inFlightUntil:     make(map[string]time.Time),
+		syncDirFn:         SyncDir,
+		maxActiveAttempts: 16,
+		maxStagingBytes:   defaultStagingBytes,
 	}
 
 	if err := s.loadAcceptedRecords(); err != nil {
 		return nil, fmt.Errorf("loading accepted records: %w", err)
 	}
 	return s, nil
+}
+
+// SetStagingLimits configures the maximum simultaneous uncommitted receiver attempts
+// and maximum reserved logical bytes across uncommitted attempts.
+func (s *Storage) SetStagingLimits(maxActiveAttempts int, maxStagingBytes uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if maxActiveAttempts > 0 {
+		s.maxActiveAttempts = maxActiveAttempts
+	}
+	if maxStagingBytes > 0 {
+		s.maxStagingBytes = maxStagingBytes
+	}
+}
+
+// StagingStats returns the current uncommitted attempt count and reserved logical staging bytes.
+func (s *Storage) StagingStats() (activeAttempts int, reservedBytes uint64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.activeAttempts, s.reservedStaging
 }
 
 // DataDir returns the resolved absolute root directory of this spool.
@@ -2266,6 +2297,7 @@ func (s *Storage) commitStagedInboxMessage(
 		if pErr != nil {
 			if renamedOnDisk {
 				s.pendingCommits[canon] = existing
+				return nil, fmt.Errorf("persisting accepted record: %w: %v", ErrAcceptanceUnknown, pErr)
 			}
 			return nil, fmt.Errorf("persisting accepted record: %w", pErr)
 		}
@@ -2328,7 +2360,7 @@ func (s *Storage) commitStagedInboxMessage(
 			return nil, fmt.Errorf("persisting accepted record: %w", err)
 		}
 		s.pendingCommits[canon] = stagedMsg
-		return nil, fmt.Errorf("syncing accepted index: %w", err)
+		return nil, fmt.Errorf("syncing accepted index: %w: %v", ErrAcceptanceUnknown, err)
 	}
 
 	s.pendingCommits[canon] = stagedMsg
@@ -2342,7 +2374,7 @@ func (s *Storage) finalizePendingCommitLocked(canonKey string) (*Message, error)
 	}
 
 	if err := s.syncDirLocked(s.dataDir); err != nil {
-		return nil, fmt.Errorf("syncing accepted index: %w", err)
+		return nil, fmt.Errorf("syncing accepted index: %w: %v", ErrAcceptanceUnknown, err)
 	}
 
 	key := pendingMsg.ScopedKey()
@@ -2352,17 +2384,17 @@ func (s *Storage) finalizePendingCommitLocked(canonKey string) (*Message, error)
 	if _, statErr := os.Stat(committingPath); statErr == nil {
 		if _, dstErr := os.Stat(targetDir); os.IsNotExist(dstErr) {
 			if err := os.Rename(committingPath, targetDir); err != nil {
-				return nil, fmt.Errorf("moving committed message into inbox: %w", err)
+				return nil, fmt.Errorf("moving committed message into inbox: %w: %v", ErrAcceptanceUnknown, err)
 			}
 		} else if dstErr != nil {
-			return nil, dstErr
+			return nil, fmt.Errorf("checking inbox destination: %w: %v", ErrAcceptanceUnknown, dstErr)
 		}
 	} else if !os.IsNotExist(statErr) {
-		return nil, statErr
+		return nil, fmt.Errorf("checking committing snapshot: %w: %v", ErrAcceptanceUnknown, statErr)
 	}
 
 	if err := s.syncDirLocked(s.inboxDir); err != nil {
-		return nil, fmt.Errorf("syncing inbox directory: %w", err)
+		return nil, fmt.Errorf("syncing inbox directory: %w: %v", ErrAcceptanceUnknown, err)
 	}
 	_ = s.syncDirLocked(s.committingDir)
 

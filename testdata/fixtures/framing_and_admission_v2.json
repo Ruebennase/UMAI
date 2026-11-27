@@ -1,0 +1,76 @@
+{
+  "suite": "umai-0.2-framing-and-admission-v2",
+  "wire_version": 2,
+  "profile_id": "umai-mtls-1",
+  "descriptor_cbor_hex": "8701614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f6f6f6",
+  "descriptor_ref_hex": "74f4b1eb7781bb72be396dd923997f824e9c341412b58b1b93e45d7cd45c50b7",
+  "attempt_id_hex": "0102030405060708090a0b0c0d0e0f10",
+  "frame_vectors": {
+    "hello_hex": "010000001f88026b756d61692d6d746c732d3161418161781a032000001a004000000101",
+    "offer_hex": "020000003b8300f48158358701614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f6f6f6",
+    "get_empty_hex": "030000003b85582074f4b1eb7781bb72be396dd923997f824e9c341412b58b1b93e45d7cd45c50b7500102030405060708090a0b0c0d0e0f101a004000000000",
+    "put_empty_hex": "040000003684582074f4b1eb7781bb72be396dd923997f824e9c341412b58b1b93e45d7cd45c50b7500102030405060708090a0b0c0d0e0f1000f6",
+    "chunk_header_5b_hex": "050000003684582074f4b1eb7781bb72be396dd923997f824e9c341412b58b1b93e45d7cd45c50b7500102030405060708090a0b0c0d0e0f100005",
+    "chunk_complete_5b_hex": "050000003684582074f4b1eb7781bb72be396dd923997f824e9c341412b58b1b93e45d7cd45c50b7500102030405060708090a0b0c0d0e0f10000548454c4c4f",
+    "ack_hex": "060000005086614161426178782430303030303030302d303030302d343030302d383030302d303030303030303030303031582074f4b1eb7781bb72be396dd923997f824e9c341412b58b1b93e45d7cd45c50b7f6",
+    "refuse_limit_exceeded_hex": "070000006a8a614161426178782430303030303030302d303030302d343030302d383030302d303030303030303030303031582074f4b1eb7781bb72be396dd923997f824e9c341412b58b1b93e45d7cd45c50b7f60301766d61785f6368756e6b735f7065725f6d65737361676501"
+  },
+  "admission_vectors": [
+    {
+      "name": "all_empty_zero_chunks",
+      "total_content_bytes": 0,
+      "sender_max_message_bytes": 52428800,
+      "sender_max_chunk_bytes": 4194304,
+      "sender_max_chunks_per_message": 1,
+      "receiver_max_message_bytes": 52428800,
+      "receiver_max_chunk_bytes": 4194304,
+      "receiver_max_chunks_per_message": 1,
+      "admitted": true,
+      "working_chunk_bytes": 4194304,
+      "required_chunks": 0
+    },
+    {
+      "name": "exact_single_chunk_fit_across_parts",
+      "total_content_bytes": 4194304,
+      "sender_max_message_bytes": 52428800,
+      "sender_max_chunk_bytes": 8388608,
+      "sender_max_chunks_per_message": 4,
+      "receiver_max_message_bytes": 52428800,
+      "receiver_max_chunk_bytes": 4194304,
+      "receiver_max_chunks_per_message": 1,
+      "admitted": true,
+      "working_chunk_bytes": 4194304,
+      "required_chunks": 1
+    },
+    {
+      "name": "one_byte_over_single_chunk_allowance",
+      "total_content_bytes": 4194305,
+      "sender_max_message_bytes": 52428800,
+      "sender_max_chunk_bytes": 8388608,
+      "sender_max_chunks_per_message": 4,
+      "receiver_max_message_bytes": 52428800,
+      "receiver_max_chunk_bytes": 4194304,
+      "receiver_max_chunks_per_message": 1,
+      "admitted": false,
+      "outcome_code": 3,
+      "retry_class": 1,
+      "limit_name": "max_chunks_per_message",
+      "permitted_value": 1
+    },
+    {
+      "name": "exceeds_receiver_max_message_bytes",
+      "total_content_bytes": 16777217,
+      "sender_max_message_bytes": 52428800,
+      "sender_max_chunk_bytes": 4194304,
+      "sender_max_chunks_per_message": 16,
+      "receiver_max_message_bytes": 16777216,
+      "receiver_max_chunk_bytes": 4194304,
+      "receiver_max_chunks_per_message": 16,
+      "admitted": false,
+      "outcome_code": 3,
+      "retry_class": 1,
+      "limit_name": "max_message_bytes",
+      "permitted_value": 16777216
+    }
+  ]
+}

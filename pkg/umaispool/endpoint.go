@@ -1,0 +1,1262 @@
+package umaispool
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"sync/atomic"
+)
+
+var (
+	ErrPeerIdentityMismatch = errors.New("peer endpoint identity does not match expected identity")
+	ErrUnsupportedProfile   = errors.New("unsupported UMAI wire version or profile")
+	ErrNoCommonScope        = errors.New("endpoints share no permitted exchange scopes")
+)
+
+// EndpointConfig configures a bilateral UMAI 0.2 endpoint over an authenticated stream.
+type EndpointConfig struct {
+	LocalIdentity         string
+	PeerIdentity          string // Expected peer endpoint identity (mandatory when non-empty)
+	AllowedScopes         []string
+	Limits                TransferLimits
+	Source                MessageSource
+	Sink                  MessageSink
+	AdmissionPolicy       AdmissionPolicyFunc
+	RequireSignedMessages bool
+	OfferPageMaxCount     int
+	OfferPageMaxBytes     int
+	OnRefusal             func(RefusalEvent)
+	OnAccepted            func(ScopedKey, [32]byte)
+	OnRetired             func(ScopedKey, [32]byte)
+}
+
+// SessionStats summarizes frames and outcomes observed by one Endpoint during a session.
+type SessionStats struct {
+	PeerIdentity    string
+	AgreedScopes    []string
+	Accepted        []ScopedKey
+	Retired         []ScopedKey
+	Refusals        []RefusalEvent // Refusals received from peer for our offered messages
+	SentRefusals    []RefusalEvent // Refusals we sent to peer before or during attempts
+	PutFramesSent   uint64
+	ChunkFramesSent uint64
+	ChunkBytesSent  uint64
+}
+
+// Endpoint executes the UMAI 0.2 inner wire state machine (HELLO, paged OFFER, batched scoped
+// acceptance lookup, pre-body admission/REFUSE, streamed PUT/CHUNK, atomic Commit -> ACK, and Retire).
+type Endpoint struct {
+	cfg EndpointConfig
+}
+
+// NewEndpoint validates cfg and constructs an Endpoint.
+func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
+	if err := ValidateEndpointIdentity(cfg.LocalIdentity); err != nil {
+		return nil, fmt.Errorf("local identity: %w", err)
+	}
+	if cfg.PeerIdentity != "" {
+		if err := ValidateEndpointIdentity(cfg.PeerIdentity); err != nil {
+			return nil, fmt.Errorf("peer identity: %w", err)
+		}
+		if cfg.PeerIdentity == cfg.LocalIdentity {
+			return nil, ErrInvalidIdentity
+		}
+	}
+	if len(cfg.AllowedScopes) == 0 {
+		cfg.AllowedScopes = []string{DefaultExchangeScope}
+	}
+	if len(cfg.AllowedScopes) > MaxScopesPerHello {
+		return nil, fmt.Errorf("%w: too many scopes", ErrInvalidScope)
+	}
+	seenScopes := make(map[string]struct{}, len(cfg.AllowedScopes))
+	dedupScopes := make([]string, 0, len(cfg.AllowedScopes))
+	for _, sc := range cfg.AllowedScopes {
+		if err := ValidateExchangeScope(sc); err != nil {
+			return nil, err
+		}
+		if _, dup := seenScopes[sc]; !dup {
+			seenScopes[sc] = struct{}{}
+			dedupScopes = append(dedupScopes, sc)
+		}
+	}
+	cfg.AllowedScopes = dedupScopes
+	cfg.Limits = cfg.Limits.Normalize()
+	if cfg.OfferPageMaxCount <= 0 || cfg.OfferPageMaxCount > MaxOfferPageCount {
+		cfg.OfferPageMaxCount = MaxOfferPageCount
+	}
+	if cfg.OfferPageMaxBytes <= 0 || cfg.OfferPageMaxBytes > MaxOfferPageBytes {
+		cfg.OfferPageMaxBytes = MaxOfferPageBytes
+	}
+	return &Endpoint{cfg: cfg}, nil
+}
+
+type sendTask struct {
+	rawFrame []byte
+	fulfill  *GetFrame
+}
+
+type incomingAttemptState struct {
+	attempt     SinkAttempt
+	gotPut      bool
+	startIdx    uint64
+	grantCount  uint64
+	receivedCnt uint64
+}
+
+type endpointSession struct {
+	ep           *Endpoint
+	ctx          context.Context
+	conn         io.ReadWriteCloser
+	writeMu      sync.Mutex
+	stateMu      sync.Mutex
+	sendCh       chan sendTask
+	doneCheckCh  chan struct{}
+	peerHello    HelloFrame
+	peerLimits   TransferLimits
+	agreedScopes []string
+	scopeSet     map[string]struct{}
+
+	// Outgoing tracking
+	sentFinalOffer    bool
+	offeredByRef      map[[32]byte]OfferedMessage
+	pendingOutcomes   map[string][32]byte // canonKey -> DescriptorRef awaiting ACK or REFUSE
+	inFlightFulfill   int
+
+	// Incoming tracking
+	peerSentFinalOffer bool
+	nextPeerOfferPage  uint64
+	incomingAttempts   map[[16]byte]*incomingAttemptState
+
+	// Session metrics
+	stats           SessionStats
+	putSentAtomic   atomic.Uint64
+	chunkSentAtomic atomic.Uint64
+	bytesSentAtomic atomic.Uint64
+}
+
+// SyncPair runs a complete bilateral synchronization session between epA and epB over an in-memory
+// synchronous pipe (useful for deterministic endpoint contract tests and local harness checks).
+func SyncPair(ctx context.Context, epA, epB *Endpoint) (SessionStats, SessionStats, error) {
+	cA, cB := netPipeCloser()
+	var statsA, statsB SessionStats
+	var errA, errB error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer cA.Close()
+		statsA, errA = epA.RunSyncSession(ctx, cA)
+	}()
+	go func() {
+		defer wg.Done()
+		defer cB.Close()
+		statsB, errB = epB.RunSyncSession(ctx, cB)
+	}()
+	wg.Wait()
+	if errA != nil {
+		return statsA, statsB, errA
+	}
+	return statsA, statsB, errB
+}
+
+// RunSyncSession executes a full bilateral synchronization wave on conn:
+// exchanges HELLO, scans and pages all eligible Source descriptors, processes all peer OFFERs,
+// fulfills admitted GETs with streamed PUT/CHUNKs, commits incoming attempts, reconciles ACKs/REFUSEs,
+// and returns once both directions have settled all offered descriptors (aborting any unfinished attempts on error).
+func (ep *Endpoint) RunSyncSession(ctx context.Context, conn io.ReadWriteCloser) (SessionStats, error) {
+	sess := &endpointSession{
+		ep:               ep,
+		ctx:              ctx,
+		conn:             conn,
+		sendCh:           make(chan sendTask, 256),
+		doneCheckCh:      make(chan struct{}, 1),
+		offeredByRef:     make(map[[32]byte]OfferedMessage),
+		pendingOutcomes:  make(map[string][32]byte),
+		incomingAttempts: make(map[[16]byte]*incomingAttemptState),
+	}
+	defer sess.abortUnfinishedAttempts()
+
+	if err := sess.exchangeHello(); err != nil {
+		_ = conn.Close()
+		return sess.snapshotStats(), err
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	sendErrCh := make(chan error, 1)
+	readErrCh := make(chan error, 1)
+	offerErrCh := make(chan error, 1)
+
+	go func() {
+		sendErrCh <- sess.sendLoop(runCtx)
+	}()
+	go func() {
+		readErrCh <- sess.readLoop(runCtx)
+	}()
+	go func() {
+		offerErrCh <- sess.emitAllOfferPages(runCtx)
+	}()
+
+	for {
+		if sess.isQuiescent() {
+			// Drain any queued outbound frames before returning cleanly.
+			close(sess.sendCh)
+			if sErr := <-sendErrCh; sErr != nil && !isBenignCloseErr(sErr) {
+				return sess.snapshotStats(), sErr
+			}
+			_ = conn.Close()
+			return sess.snapshotStats(), nil
+		}
+
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+			return sess.snapshotStats(), ctx.Err()
+		case oErr := <-offerErrCh:
+			offerErrCh = nil
+			if oErr != nil {
+				_ = conn.Close()
+				return sess.snapshotStats(), oErr
+			}
+		case sErr := <-sendErrCh:
+			_ = conn.Close()
+			if sErr != nil {
+				return sess.snapshotStats(), sErr
+			}
+			return sess.snapshotStats(), io.ErrUnexpectedEOF
+		case rErr := <-readErrCh:
+			readErrCh = nil
+			if errors.Is(rErr, io.EOF) || isBenignCloseErr(rErr) {
+				if offerErrCh != nil {
+					if oErr := <-offerErrCh; oErr != nil {
+						_ = conn.Close()
+						return sess.snapshotStats(), oErr
+					}
+					offerErrCh = nil
+				}
+				close(sess.sendCh)
+				sErr := <-sendErrCh
+				if sess.isQuiescent() && (sErr == nil || isBenignCloseErr(sErr)) {
+					_ = conn.Close()
+					return sess.snapshotStats(), nil
+				}
+			}
+			_ = conn.Close()
+			if rErr == nil || errors.Is(rErr, io.EOF) {
+				return sess.snapshotStats(), io.ErrUnexpectedEOF
+			}
+			return sess.snapshotStats(), rErr
+		case <-sess.doneCheckCh:
+		}
+	}
+}
+
+func (s *endpointSession) notifyProgress() {
+	select {
+	case s.doneCheckCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *endpointSession) isQuiescent() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.sentFinalOffer &&
+		len(s.pendingOutcomes) == 0 &&
+		s.inFlightFulfill == 0 &&
+		s.peerSentFinalOffer &&
+		len(s.incomingAttempts) == 0
+}
+
+func (s *endpointSession) abortUnfinishedAttempts() {
+	s.stateMu.Lock()
+	leftovers := make([]SinkAttempt, 0, len(s.incomingAttempts))
+	for id, st := range s.incomingAttempts {
+		leftovers = append(leftovers, st.attempt)
+		delete(s.incomingAttempts, id)
+	}
+	s.stateMu.Unlock()
+	for _, att := range leftovers {
+		_ = att.Abort()
+	}
+}
+
+func (s *endpointSession) snapshotStats() SessionStats {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	out := SessionStats{
+		PeerIdentity:    s.stats.PeerIdentity,
+		AgreedScopes:    append([]string(nil), s.stats.AgreedScopes...),
+		Accepted:        append([]ScopedKey(nil), s.stats.Accepted...),
+		Retired:         append([]ScopedKey(nil), s.stats.Retired...),
+		Refusals:        append([]RefusalEvent(nil), s.stats.Refusals...),
+		SentRefusals:    append([]RefusalEvent(nil), s.stats.SentRefusals...),
+		PutFramesSent:   s.putSentAtomic.Load(),
+		ChunkFramesSent: s.chunkSentAtomic.Load(),
+		ChunkBytesSent:  s.bytesSentAtomic.Load(),
+	}
+	return out
+}
+
+func (s *endpointSession) exchangeHello() error {
+	lim := s.ep.cfg.Limits
+	localHello, err := EncodeHelloFrame(HelloFrame{
+		WireVersion:         BrowserWireVersionV2,
+		ProfileID:           ProfileUMAIMTLS1,
+		EndpointID:          s.ep.cfg.LocalIdentity,
+		Scopes:              s.ep.cfg.AllowedScopes,
+		MaxMessageBytes:     lim.MaxMessageBytes,
+		MaxChunkBytes:       lim.MaxChunkBytes,
+		MaxChunksPerMessage: lim.MaxChunksPerMessage,
+		MaxInFlightChunks:   lim.MaxInFlightChunks,
+	})
+	if err != nil {
+		return err
+	}
+
+	writeErrCh := make(chan error, 1)
+	go func() {
+		writeErrCh <- s.writeRaw(localHello)
+	}()
+
+	ft, hdr, readErr := ReadFrameHeader(s.conn)
+	writeErr := <-writeErrCh
+	if readErr != nil {
+		return readErr
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	if ft != FrameHello {
+		return fmt.Errorf("%w: first frame must be HELLO (0x01), got 0x%02x", ErrWireProtocol, uint8(ft))
+	}
+	peerHello, err := DecodeHelloHeader(hdr)
+	if err != nil {
+		return err
+	}
+	if peerHello.WireVersion != BrowserWireVersionV2 || peerHello.ProfileID != ProfileUMAIMTLS1 {
+		return fmt.Errorf("%w: peer wire=%d profile=%q", ErrUnsupportedProfile, peerHello.WireVersion, peerHello.ProfileID)
+	}
+	if peerHello.EndpointID == s.ep.cfg.LocalIdentity {
+		return fmt.Errorf("%w: peer advertised identical endpoint identity %q", ErrPeerIdentityMismatch, peerHello.EndpointID)
+	}
+	if s.ep.cfg.PeerIdentity != "" && peerHello.EndpointID != s.ep.cfg.PeerIdentity {
+		return fmt.Errorf("%w: got %q, want %q", ErrPeerIdentityMismatch, peerHello.EndpointID, s.ep.cfg.PeerIdentity)
+	}
+
+	peerScopeSet := make(map[string]struct{}, len(peerHello.Scopes))
+	for _, sc := range peerHello.Scopes {
+		peerScopeSet[sc] = struct{}{}
+	}
+	var agreed []string
+	agreedSet := make(map[string]struct{})
+	for _, sc := range s.ep.cfg.AllowedScopes {
+		if _, ok := peerScopeSet[sc]; ok {
+			agreed = append(agreed, sc)
+			agreedSet[sc] = struct{}{}
+		}
+	}
+	if len(agreed) == 0 {
+		return ErrNoCommonScope
+	}
+
+	s.stateMu.Lock()
+	s.peerHello = peerHello
+	s.peerLimits = TransferLimits{
+		MaxMessageBytes:     peerHello.MaxMessageBytes,
+		MaxChunkBytes:       peerHello.MaxChunkBytes,
+		MaxChunksPerMessage: peerHello.MaxChunksPerMessage,
+		MaxInFlightChunks:   peerHello.MaxInFlightChunks,
+	}
+	s.agreedScopes = agreed
+	s.scopeSet = agreedSet
+	s.stats.PeerIdentity = peerHello.EndpointID
+	s.stats.AgreedScopes = append([]string(nil), agreed...)
+	s.stateMu.Unlock()
+	return nil
+}
+
+func (s *endpointSession) emitAllOfferPages(ctx context.Context) error {
+	if s.ep.cfg.Source == nil {
+		raw, err := EncodeOfferFrame(OfferFrame{PageIndex: 0, HasMore: false, Descriptors: nil})
+		if err != nil {
+			return err
+		}
+		s.stateMu.Lock()
+		s.sentFinalOffer = true
+		s.stateMu.Unlock()
+		if err := s.enqueueRaw(ctx, raw); err != nil {
+			return err
+		}
+		s.notifyProgress()
+		return nil
+	}
+
+	s.stateMu.Lock()
+	scopes := append([]string(nil), s.agreedScopes...)
+	peerID := s.peerHello.EndpointID
+	s.stateMu.Unlock()
+
+	cursor := ""
+	var pageIndex uint64
+	var pendingBatch []OfferedMessage
+	pendingBatchBytes := 0
+
+	flushPage := func(items []OfferedMessage, hasMore bool) error {
+		descs := make([][]byte, len(items))
+		s.stateMu.Lock()
+		for i, item := range items {
+			descs[i] = item.DescriptorBytes
+			s.offeredByRef[item.DescriptorRef] = item
+			s.pendingOutcomes[item.Key.CanonicalString()] = item.DescriptorRef
+		}
+		if !hasMore {
+			s.sentFinalOffer = true
+		}
+		s.stateMu.Unlock()
+
+		raw, err := EncodeOfferFrame(OfferFrame{
+			PageIndex:   pageIndex,
+			HasMore:     hasMore,
+			Descriptors: descs,
+		})
+		if err != nil {
+			return err
+		}
+		pageIndex++
+		if err := s.enqueueRaw(ctx, raw); err != nil {
+			return err
+		}
+		if !hasMore {
+			s.notifyProgress()
+		}
+		return nil
+	}
+
+	maxCnt := s.ep.cfg.OfferPageMaxCount
+	maxBytes := s.ep.cfg.OfferPageMaxBytes
+
+	for {
+		fetched, nextCursor, err := s.ep.cfg.Source.ListEligible(scopes, cursor, maxCnt, maxBytes)
+		if err != nil {
+			return err
+		}
+		for _, item := range fetched {
+			if item.Descriptor.SenderID != s.ep.cfg.LocalIdentity || item.Descriptor.ReceiverID != peerID {
+				continue
+			}
+			cost := len(item.DescriptorBytes) + 5
+			if len(pendingBatch) >= maxCnt || (len(pendingBatch) > 0 && pendingBatchBytes+cost > maxBytes) {
+				if err := flushPage(pendingBatch, true); err != nil {
+					return err
+				}
+				pendingBatch = pendingBatch[:0]
+				pendingBatchBytes = 0
+			}
+			pendingBatch = append(pendingBatch, item)
+			pendingBatchBytes += cost
+		}
+		if nextCursor == "" {
+			break
+		}
+		cursor = nextCursor
+	}
+
+	return flushPage(pendingBatch, false)
+}
+
+func (s *endpointSession) enqueueRaw(ctx context.Context, raw []byte) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case s.sendCh <- sendTask{rawFrame: raw}:
+		return nil
+	}
+}
+
+func (s *endpointSession) enqueueFulfill(ctx context.Context, g GetFrame) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case s.sendCh <- sendTask{fulfill: &g}:
+		return nil
+	}
+}
+
+func (s *endpointSession) sendLoop(ctx context.Context) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case task, ok := <-s.sendCh:
+			if !ok {
+				return nil
+			}
+			if len(task.rawFrame) > 0 {
+				if err := s.writeRaw(task.rawFrame); err != nil {
+					return err
+				}
+			} else if task.fulfill != nil {
+				err := s.fulfillGet(*task.fulfill)
+				s.stateMu.Lock()
+				if s.inFlightFulfill > 0 {
+					s.inFlightFulfill--
+				}
+				s.stateMu.Unlock()
+				s.notifyProgress()
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+}
+
+func (s *endpointSession) writeRaw(raw []byte) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.conn.Write(raw)
+	return err
+}
+
+func (s *endpointSession) fulfillGet(g GetFrame) error {
+	if s.ep.cfg.Source == nil {
+		return fmt.Errorf("%w: received unsolicited GET with nil Source", ErrWireProtocol)
+	}
+	s.stateMu.Lock()
+	offered, ok := s.offeredByRef[g.DescriptorRef]
+	peerLim := s.peerLimits
+	s.stateMu.Unlock()
+	if !ok {
+		return fmt.Errorf("%w: received GET for unoffered descriptorRef", ErrWireProtocol)
+	}
+
+	adm := AdmitTransfer(offered.Descriptor.TotalContentBytes, s.ep.cfg.Limits, peerLim, 0)
+	if !adm.Admitted {
+		return fmt.Errorf("%w: peer sent GET for descriptor exceeding agreed limits (%s)", ErrWireProtocol, adm.LimitName)
+	}
+	if g.AdmittedChunkBytes != adm.WorkingChunkBytes {
+		return fmt.Errorf("%w: GET admittedChunkBytes=%d != agreed %d", ErrWireProtocol, g.AdmittedChunkBytes, adm.WorkingChunkBytes)
+	}
+	totalChunks := adm.RequiredChunks
+	if totalChunks == 0 {
+		if g.StartChunkIdx != 0 || g.ChunkCount != 0 {
+			return fmt.Errorf("%w: 0-byte message GET must request start=0 count=0", ErrWireProtocol)
+		}
+	} else {
+		if g.ChunkCount == 0 || g.StartChunkIdx >= totalChunks || g.ChunkCount > totalChunks-g.StartChunkIdx {
+			return fmt.Errorf("%w: invalid GET chunk range [%d, %d) for totalChunks=%d", ErrWireProtocol, g.StartChunkIdx, g.StartChunkIdx+g.ChunkCount, totalChunks)
+		}
+	}
+
+	var sigBytes []byte
+	if offered.Signature != "" {
+		decoded, err := hex.DecodeString(offered.Signature)
+		if err != nil {
+			return err
+		}
+		sigBytes = decoded
+	}
+
+	putRaw, err := EncodePutFrame(PutFrame{
+		DescriptorRef:   g.DescriptorRef,
+		AttemptID:       g.AttemptID,
+		TotalChunks:     totalChunks,
+		ObjectSignature: sigBytes,
+	})
+	if err != nil {
+		return err
+	}
+	if err := s.writeRaw(putRaw); err != nil {
+		return err
+	}
+	s.putSentAtomic.Add(1)
+
+	for i := uint64(0); i < g.ChunkCount; i++ {
+		chunkIdx := g.StartChunkIdx + i
+		offset, chunkLen, err := ExpectedChunkRange(offered.Descriptor.TotalContentBytes, g.AdmittedChunkBytes, chunkIdx)
+		if err != nil {
+			return err
+		}
+		hdrRaw, err := EncodeChunkHeader(ChunkHeader{
+			DescriptorRef: g.DescriptorRef,
+			AttemptID:     g.AttemptID,
+			ChunkIndex:    chunkIdx,
+			ChunkByteLen:  chunkLen,
+		})
+		if err != nil {
+			return err
+		}
+
+		if err := s.writeStreamedChunk(hdrRaw, chunkLen, func(w io.Writer) error {
+			return s.ep.cfg.Source.StreamRange(offered.Key, g.DescriptorRef, offset, chunkLen, w)
+		}); err != nil {
+			return err
+		}
+		s.chunkSentAtomic.Add(1)
+		s.bytesSentAtomic.Add(chunkLen)
+	}
+	return nil
+}
+
+type countingWriter struct {
+	w io.Writer
+	n uint64
+}
+
+func (cw *countingWriter) Write(p []byte) (int, error) {
+	written, err := cw.w.Write(p)
+	cw.n += uint64(written)
+	return written, err
+}
+
+func (s *endpointSession) writeStreamedChunk(hdrRaw []byte, expectedLen uint64, streamFn func(w io.Writer) error) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if _, err := s.conn.Write(hdrRaw); err != nil {
+		return err
+	}
+	cw := &countingWriter{w: s.conn}
+	err := streamFn(cw)
+	if err != nil {
+		_ = s.conn.Close()
+		return err
+	}
+	if cw.n != expectedLen {
+		_ = s.conn.Close()
+		return fmt.Errorf("%w: source streamed %d bytes, declared %d", ErrLengthMismatch, cw.n, expectedLen)
+	}
+	return nil
+}
+
+func (s *endpointSession) readLoop(ctx context.Context) error {
+	for {
+		ft, hdr, err := ReadFrameHeader(s.conn)
+		if err != nil {
+			return err
+		}
+		switch ft {
+		case FrameHello:
+			return fmt.Errorf("%w: unexpected duplicate HELLO", ErrWireProtocol)
+		case FrameOffer:
+			f, err := DecodeOfferHeader(hdr)
+			if err != nil {
+				return err
+			}
+			if err := s.handleOffer(ctx, f); err != nil {
+				return err
+			}
+		case FrameGet:
+			f, err := DecodeGetHeader(hdr)
+			if err != nil {
+				return err
+			}
+			s.stateMu.Lock()
+			s.inFlightFulfill++
+			s.stateMu.Unlock()
+			if err := s.enqueueFulfill(ctx, f); err != nil {
+				return err
+			}
+		case FramePut:
+			f, err := DecodePutHeader(hdr)
+			if err != nil {
+				return err
+			}
+			if err := s.handlePut(ctx, f); err != nil {
+				return err
+			}
+		case FrameChunk:
+			ch, err := DecodeChunkHeader(hdr)
+			if err != nil {
+				return err
+			}
+			if err := s.handleChunk(ctx, ch); err != nil {
+				return err
+			}
+		case FrameAck:
+			f, err := DecodeAckHeader(hdr)
+			if err != nil {
+				return err
+			}
+			if err := s.handleAck(f); err != nil {
+				return err
+			}
+		case FrameRefuse:
+			f, err := DecodeRefuseHeader(hdr)
+			if err != nil {
+				return err
+			}
+			if err := s.handleRefuse(f); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("%w: unhandled frame 0x%02x", ErrWireProtocol, uint8(ft))
+		}
+	}
+}
+
+func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
+	s.stateMu.Lock()
+	if s.peerSentFinalOffer {
+		s.stateMu.Unlock()
+		return fmt.Errorf("%w: received OFFER after final OFFER page", ErrWireProtocol)
+	}
+	if f.PageIndex != s.nextPeerOfferPage {
+		s.stateMu.Unlock()
+		return fmt.Errorf("%w: expected OFFER page %d, got %d", ErrWireProtocol, s.nextPeerOfferPage, f.PageIndex)
+	}
+	s.nextPeerOfferPage++
+	peerID := s.peerHello.EndpointID
+	peerLim := s.peerLimits
+	s.stateMu.Unlock()
+
+	type parsedOffer struct {
+		desc Descriptor
+		raw  []byte
+		ref  [32]byte
+		key  ScopedKey
+	}
+
+	parsed := make([]parsedOffer, 0, len(f.Descriptors))
+	keys := make([]ScopedKey, 0, len(f.Descriptors))
+
+	for _, rawDesc := range f.Descriptors {
+		desc, err := DecodeDescriptor(rawDesc)
+		if err != nil {
+			return fmt.Errorf("%w: invalid offered descriptor: %v", ErrWireProtocol, err)
+		}
+		if desc.SenderID != peerID || desc.ReceiverID != s.ep.cfg.LocalIdentity {
+			return fmt.Errorf("%w: offered descriptor sender/receiver (%s -> %s) violates authenticated channel (%s -> %s)",
+				ErrWireProtocol, desc.SenderID, desc.ReceiverID, peerID, s.ep.cfg.LocalIdentity)
+		}
+		s.stateMu.Lock()
+		_, scopeOK := s.scopeSet[desc.ExchangeScope]
+		s.stateMu.Unlock()
+		if !scopeOK {
+			return fmt.Errorf("%w: offered descriptor scope %q outside agreed scopes", ErrWireProtocol, desc.ExchangeScope)
+		}
+
+		ref := computeDescriptorRefUnchecked(rawDesc)
+		k := desc.ScopedKey()
+		parsed = append(parsed, parsedOffer{desc: desc, raw: rawDesc, ref: ref, key: k})
+		keys = append(keys, k)
+	}
+
+	if s.ep.cfg.Sink == nil {
+		for _, po := range parsed {
+			if err := s.sendRefuse(ctx, RefuseFrame{
+				Key:           po.key,
+				DescriptorRef: po.ref,
+				Outcome:       OutcomePolicyRefused,
+				Retry:         RetryNever,
+			}); err != nil {
+				return err
+			}
+		}
+		if !f.HasMore {
+			s.stateMu.Lock()
+			s.peerSentFinalOffer = true
+			s.stateMu.Unlock()
+			s.notifyProgress()
+		}
+		return nil
+	}
+
+	// Batched scoped acceptance lookup across all offered descriptors on this page.
+	var lookupMap map[ScopedKey]LookupResult
+	if len(keys) > 0 {
+		var err error
+		lookupMap, err = s.ep.cfg.Sink.LookupAcceptance(keys)
+		if err != nil {
+			outCode := ClassifyOutcome(err)
+			retry := DefaultRetryClass(outCode)
+			for _, po := range parsed {
+				if rErr := s.sendRefuse(ctx, RefuseFrame{
+					Key:           po.key,
+					DescriptorRef: po.ref,
+					Outcome:       outCode,
+					Retry:         retry,
+				}); rErr != nil {
+					return rErr
+				}
+			}
+			if !f.HasMore {
+				s.stateMu.Lock()
+				s.peerSentFinalOffer = true
+				s.stateMu.Unlock()
+				s.notifyProgress()
+			}
+			return nil
+		}
+	}
+
+	for _, po := range parsed {
+		if found, ok := lookupMap[po.key]; ok && found.Accepted {
+			if found.DescriptorRef != po.ref {
+				if err := s.sendRefuse(ctx, RefuseFrame{
+					Key:           po.key,
+					DescriptorRef: po.ref,
+					Outcome:       OutcomeConflict,
+					Retry:         RetryNever,
+				}); err != nil {
+					return err
+				}
+				continue
+			}
+			// Rule 5 repeat ACK reconciliation (even if inbox payload was previously deleted!).
+			var recBytes []byte
+			if found.AckReceipt != "" {
+				if b, err := hex.DecodeString(found.AckReceipt); err == nil {
+					recBytes = b
+				}
+			}
+			ackRaw, err := EncodeAckFrame(AckFrame{
+				Key:           po.key,
+				DescriptorRef: po.ref,
+				Receipt:       recBytes,
+			})
+			if err != nil {
+				return err
+			}
+			if err := s.enqueueRaw(ctx, ackRaw); err != nil {
+				return err
+			}
+			continue
+		}
+
+		// Pre-body application admission policy check.
+		var appCeiling uint64
+		if s.ep.cfg.AdmissionPolicy != nil {
+			dec := s.ep.cfg.AdmissionPolicy(po.desc, po.ref)
+			if !dec.Admit {
+				code := dec.Outcome
+				if code == OutcomeOK {
+					code = OutcomePolicyRefused
+				}
+				if err := s.sendRefuse(ctx, RefuseFrame{
+					Key:           po.key,
+					DescriptorRef: po.ref,
+					Outcome:       code,
+					Retry:         DefaultRetryClass(code),
+				}); err != nil {
+					return err
+				}
+				continue
+			}
+			appCeiling = dec.MaxMessageBytes
+		}
+
+		// Pre-body transfer limit admission check (max_message_bytes, max_chunk_bytes, max_chunks_per_message).
+		adm := AdmitTransfer(po.desc.TotalContentBytes, peerLim, s.ep.cfg.Limits, appCeiling)
+		if !adm.Admitted {
+			if err := s.sendRefuse(ctx, RefuseFrame{
+				Key:            po.key,
+				DescriptorRef:  po.ref,
+				Outcome:        adm.Outcome,
+				Retry:          adm.Retry,
+				LimitName:      adm.LimitName,
+				PermittedValue: adm.PermittedValue,
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+
+		if s.ep.cfg.RequireSignedMessages && !po.desc.HasAllPartDigests() {
+			if err := s.sendRefuse(ctx, RefuseFrame{
+				Key:           po.key,
+				DescriptorRef: po.ref,
+				Outcome:       OutcomeInvalidData,
+				Retry:         RetryNever,
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+
+		var attemptID [16]byte
+		if _, err := rand.Read(attemptID[:]); err != nil {
+			return err
+		}
+
+		// Note: standalone object signature travels in PUT; BeginAttempt validates descriptor, per-part caps, and reserves quota.
+		attempt, beginErr := s.ep.cfg.Sink.BeginAttempt(attemptID, po.raw, adm.WorkingChunkBytes, "", false)
+		if beginErr != nil {
+			code := ClassifyOutcome(beginErr)
+			var limName string
+			var permVal *uint64
+			if errors.Is(beginErr, ErrFileTooLarge) {
+				if st, ok := s.ep.cfg.Sink.(*Storage); ok && st.MaxUploadSize() > 0 {
+					limName = "max_part_bytes"
+					v := uint64(st.MaxUploadSize())
+					permVal = &v
+				}
+			}
+			if err := s.sendRefuse(ctx, RefuseFrame{
+				Key:            po.key,
+				DescriptorRef:  po.ref,
+				Outcome:        code,
+				Retry:          DefaultRetryClass(code),
+				LimitName:      limName,
+				PermittedValue: permVal,
+			}); err != nil {
+				return err
+			}
+			continue
+		}
+
+		s.stateMu.Lock()
+		s.incomingAttempts[attemptID] = &incomingAttemptState{
+			attempt:    attempt,
+			gotPut:     false,
+			startIdx:   0,
+			grantCount: adm.RequiredChunks,
+		}
+		s.stateMu.Unlock()
+
+		getRaw, err := EncodeGetFrame(GetFrame{
+			DescriptorRef:      po.ref,
+			AttemptID:          attemptID,
+			AdmittedChunkBytes: adm.WorkingChunkBytes,
+			StartChunkIdx:      0,
+			ChunkCount:         adm.RequiredChunks,
+		})
+		if err != nil {
+			return err
+		}
+		if err := s.enqueueRaw(ctx, getRaw); err != nil {
+			return err
+		}
+	}
+
+	if !f.HasMore {
+		s.stateMu.Lock()
+		s.peerSentFinalOffer = true
+		s.stateMu.Unlock()
+		s.notifyProgress()
+	}
+	return nil
+}
+
+func (s *endpointSession) sendRefuse(ctx context.Context, rf RefuseFrame) error {
+	raw, err := EncodeRefuseFrame(rf)
+	if err != nil {
+		return err
+	}
+	ev := RefusalEvent{
+		Key:            rf.Key,
+		DescriptorRef:  rf.DescriptorRef,
+		AttemptID:      rf.AttemptID,
+		Outcome:        rf.Outcome,
+		Retry:          rf.Retry,
+		LimitName:      rf.LimitName,
+		PermittedValue: rf.PermittedValue,
+	}
+	s.stateMu.Lock()
+	s.stats.SentRefusals = append(s.stats.SentRefusals, ev)
+	s.stateMu.Unlock()
+	return s.enqueueRaw(ctx, raw)
+}
+
+func (s *endpointSession) handlePut(ctx context.Context, f PutFrame) error {
+	s.stateMu.Lock()
+	st, ok := s.incomingAttempts[f.AttemptID]
+	s.stateMu.Unlock()
+	if !ok {
+		return fmt.Errorf("%w: received unsolicited PUT for unknown attemptID", ErrWireProtocol)
+	}
+	if st.gotPut {
+		return fmt.Errorf("%w: duplicate PUT for attemptID", ErrWireProtocol)
+	}
+	if f.DescriptorRef != st.attempt.DescriptorRef() {
+		return fmt.Errorf("%w: PUT descriptorRef mismatch", ErrWireProtocol)
+	}
+	if f.TotalChunks != st.attempt.TotalChunks() {
+		return fmt.Errorf("%w: PUT totalChunks=%d != expected %d", ErrWireProtocol, f.TotalChunks, st.attempt.TotalChunks())
+	}
+
+	// Verify standalone object signature if required or supplied against Storage/MemorySink peer public key.
+	sigHex := ""
+	if len(f.ObjectSignature) > 0 {
+		sigHex = hex.EncodeToString(f.ObjectSignature)
+	}
+	if s.ep.cfg.RequireSignedMessages && sigHex == "" {
+		return s.abortAndRefuseAttempt(ctx, f.AttemptID, st, OutcomeInvalidData, RetryNever)
+	}
+	if sigHex != "" || s.ep.cfg.RequireSignedMessages {
+		if err := s.verifyAttemptObjectSignature(st.attempt, sigHex); err != nil {
+			return s.abortAndRefuseAttempt(ctx, f.AttemptID, st, ClassifyOutcome(err), RetryNever)
+		}
+	}
+
+	st.gotPut = true
+	if st.attempt.TotalChunks() == 0 {
+		return s.finalizeAttemptCommit(ctx, f.AttemptID, st)
+	}
+	return nil
+}
+
+func (s *endpointSession) verifyAttemptObjectSignature(att SinkAttempt, sigHex string) error {
+	desc := att.Descriptor()
+	switch sink := s.ep.cfg.Sink.(type) {
+	case *Storage:
+		sink.mu.RLock()
+		signing := sink.signingConfigured
+		peerPub := sink.peerPubKey
+		peerID := sink.peerIdentity
+		localID := sink.localIdentity
+		sink.mu.RUnlock()
+		if !signing {
+			if s.ep.cfg.RequireSignedMessages {
+				return ErrSigningNotConfigured
+			}
+			return nil
+		}
+		if sa, ok := att.(*storageAttempt); ok {
+			sa.sigTrimmed = sigHex
+		}
+		return VerifyDescriptor(peerPub, peerID, localID, att.DescriptorBytes(), sigHex)
+	case *MemorySink:
+		sink.mu.Lock()
+		peerPub := sink.cfg.PeerPublicKey
+		sink.mu.Unlock()
+		if len(peerPub) == 0 {
+			if s.ep.cfg.RequireSignedMessages {
+				return ErrSigningNotConfigured
+			}
+			return nil
+		}
+		return VerifyDescriptor(peerPub, desc.SenderID, desc.ReceiverID, att.DescriptorBytes(), sigHex)
+	default:
+		return nil
+	}
+}
+
+func (s *endpointSession) handleChunk(ctx context.Context, ch ChunkHeader) error {
+	// Validate (attemptID, descriptorRef, chunkIndex, chunkByteLen) BEFORE reading raw body bytes!
+	s.stateMu.Lock()
+	st, ok := s.incomingAttempts[ch.AttemptID]
+	s.stateMu.Unlock()
+	if !ok {
+		return fmt.Errorf("%w: received CHUNK for unknown attemptID", ErrWireProtocol)
+	}
+	if !st.gotPut {
+		return fmt.Errorf("%w: received CHUNK before PUT", ErrWireProtocol)
+	}
+	if ch.DescriptorRef != st.attempt.DescriptorRef() {
+		return fmt.Errorf("%w: CHUNK descriptorRef mismatch", ErrWireProtocol)
+	}
+	if ch.ChunkIndex < st.startIdx || ch.ChunkIndex >= st.startIdx+st.grantCount {
+		return fmt.Errorf("%w: CHUNK index %d outside admitted grant [%d, %d)", ErrWireProtocol, ch.ChunkIndex, st.startIdx, st.startIdx+st.grantCount)
+	}
+	_, expectedLen, err := ExpectedChunkRange(st.attempt.Descriptor().TotalContentBytes, st.attempt.ChunkSize(), ch.ChunkIndex)
+	if err != nil {
+		return err
+	}
+	if ch.ChunkByteLen != expectedLen {
+		return fmt.Errorf("%w: CHUNK %d declared %d bytes, expected %d", ErrWireProtocol, ch.ChunkIndex, ch.ChunkByteLen, expectedLen)
+	}
+
+	alreadyHad := st.attempt.HasChunk(ch.ChunkIndex)
+	bodyReader := &exactReadTracker{r: io.LimitReader(s.conn, int64(expectedLen))}
+	writeErr := st.attempt.WriteChunk(ch.ChunkIndex, bodyReader)
+	if writeErr != nil {
+		// If WriteChunk aborted before draining all expectedLen bytes from conn, drain remaining bytes
+		// only if small, otherwise close stream to avoid framing desynchronization.
+		rem := int64(expectedLen) - bodyReader.n
+		if rem > 0 {
+			if rem <= 64*1024 {
+				_, _ = io.CopyN(io.Discard, s.conn, rem)
+			} else {
+				return writeErr
+			}
+		}
+		code := ClassifyOutcome(writeErr)
+		return s.abortAndRefuseAttempt(ctx, ch.AttemptID, st, code, DefaultRetryClass(code))
+	}
+	if bodyReader.n != int64(expectedLen) {
+		return io.ErrUnexpectedEOF
+	}
+	if !alreadyHad {
+		st.receivedCnt++
+	}
+
+	if st.attempt.IsComplete() {
+		return s.finalizeAttemptCommit(ctx, ch.AttemptID, st)
+	}
+	return nil
+}
+
+type exactReadTracker struct {
+	r io.Reader
+	n int64
+}
+
+func (e *exactReadTracker) Read(p []byte) (int, error) {
+	readN, err := e.r.Read(p)
+	e.n += int64(readN)
+	return readN, err
+}
+
+func (s *endpointSession) abortAndRefuseAttempt(ctx context.Context, attemptID [16]byte, st *incomingAttemptState, code OutcomeCode, retry RetryClass) error {
+	s.stateMu.Lock()
+	delete(s.incomingAttempts, attemptID)
+	s.stateMu.Unlock()
+	_ = st.attempt.Abort()
+	attCopy := attemptID
+	err := s.sendRefuse(ctx, RefuseFrame{
+		Key:           st.attempt.Descriptor().ScopedKey(),
+		DescriptorRef: st.attempt.DescriptorRef(),
+		AttemptID:     &attCopy,
+		Outcome:       code,
+		Retry:         retry,
+	})
+	s.notifyProgress()
+	return err
+}
+
+func (s *endpointSession) finalizeAttemptCommit(ctx context.Context, attemptID [16]byte, st *incomingAttemptState) error {
+	s.stateMu.Lock()
+	delete(s.incomingAttempts, attemptID)
+	s.stateMu.Unlock()
+
+	key := st.attempt.Descriptor().ScopedKey()
+	ref := st.attempt.DescriptorRef()
+
+	commitRes, err := st.attempt.Commit()
+	if err != nil {
+		if !errors.Is(err, ErrAcceptanceUnknown) {
+			_ = st.attempt.Abort()
+		}
+		code := ClassifyOutcome(err)
+		attCopy := attemptID
+		rErr := s.sendRefuse(ctx, RefuseFrame{
+			Key:           key,
+			DescriptorRef: ref,
+			AttemptID:     &attCopy,
+			Outcome:       code,
+			Retry:         DefaultRetryClass(code),
+		})
+		s.notifyProgress()
+		return rErr
+	}
+
+	var recBytes []byte
+	if commitRes.AckReceipt != "" {
+		if b, dErr := hex.DecodeString(commitRes.AckReceipt); dErr == nil {
+			recBytes = b
+		}
+	}
+	ackRaw, err := EncodeAckFrame(AckFrame{
+		Key:           key,
+		DescriptorRef: ref,
+		Receipt:       recBytes,
+	})
+	if err != nil {
+		return err
+	}
+
+	s.stateMu.Lock()
+	s.stats.Accepted = append(s.stats.Accepted, key)
+	s.stateMu.Unlock()
+	if s.ep.cfg.OnAccepted != nil {
+		s.ep.cfg.OnAccepted(key, ref)
+	}
+
+	if err := s.enqueueRaw(ctx, ackRaw); err != nil {
+		return err
+	}
+	s.notifyProgress()
+	return nil
+}
+
+func (s *endpointSession) handleAck(f AckFrame) error {
+	if s.ep.cfg.Source == nil {
+		return fmt.Errorf("%w: received unsolicited ACK with nil Source", ErrWireProtocol)
+	}
+	recHex := ""
+	if len(f.Receipt) > 0 {
+		recHex = hex.EncodeToString(f.Receipt)
+	}
+
+	if err := s.ep.cfg.Source.Retire(AckConfirmation{
+		Key:           f.Key,
+		DescriptorRef: f.DescriptorRef,
+		AckReceipt:    recHex,
+	}); err != nil {
+		return err
+	}
+
+	canon := f.Key.CanonicalString()
+	s.stateMu.Lock()
+	if expRef, ok := s.pendingOutcomes[canon]; ok && expRef == f.DescriptorRef {
+		delete(s.pendingOutcomes, canon)
+	}
+	s.stats.Retired = append(s.stats.Retired, f.Key)
+	s.stateMu.Unlock()
+	if s.ep.cfg.OnRetired != nil {
+		s.ep.cfg.OnRetired(f.Key, f.DescriptorRef)
+	}
+	s.notifyProgress()
+	return nil
+}
+
+func (s *endpointSession) handleRefuse(f RefuseFrame) error {
+	ev := RefusalEvent{
+		Key:            f.Key,
+		DescriptorRef:  f.DescriptorRef,
+		AttemptID:      f.AttemptID,
+		Outcome:        f.Outcome,
+		Retry:          f.Retry,
+		LimitName:      f.LimitName,
+		PermittedValue: f.PermittedValue,
+	}
+	canon := f.Key.CanonicalString()
+	s.stateMu.Lock()
+	if expRef, ok := s.pendingOutcomes[canon]; ok && expRef == f.DescriptorRef {
+		delete(s.pendingOutcomes, canon)
+	}
+	s.stats.Refusals = append(s.stats.Refusals, ev)
+	s.stateMu.Unlock()
+	if s.ep.cfg.OnRefusal != nil {
+		s.ep.cfg.OnRefusal(ev)
+	}
+	s.notifyProgress()
+	return nil
+}
+
+func isBenignCloseErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe)
+}
+
+// netPipeCloser returns a bidirectional synchronous in-memory byte stream pair without socket dependencies.
+func netPipeCloser() (io.ReadWriteCloser, io.ReadWriteCloser) {
+	r1, w1 := io.Pipe()
+	r2, w2 := io.Pipe()
+	return &duplexPipeEnd{r: r1, w: w2, peerR: r2, peerW: w1},
+		&duplexPipeEnd{r: r2, w: w1, peerR: r1, peerW: w2}
+}
+
+type duplexPipeEnd struct {
+	r     *io.PipeReader
+	w     *io.PipeWriter
+	peerR *io.PipeReader
+	peerW *io.PipeWriter
+}
+
+func (d *duplexPipeEnd) Read(p []byte) (int, error)  { return d.r.Read(p) }
+func (d *duplexPipeEnd) Write(p []byte) (int, error) { return d.w.Write(p) }
+func (d *duplexPipeEnd) Close() error {
+	_ = d.w.Close()
+	_ = d.r.Close()
+	return nil
+}
