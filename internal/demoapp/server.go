@@ -226,8 +226,8 @@ func (s *Server) Auth() *AuthManager {
 }
 
 // CreateOutboxFromDocs snapshots the named documents from s.Docs() into an immutable
-// outbox message in s.Storage().
-func (s *Server) CreateOutboxFromDocs(payload any, docNames []string) (*umaispool.Message, error) {
+// outbox message in s.Storage() using an explicit principal PayloadSource.
+func (s *Server) CreateOutboxFromDocs(payload umaispool.PayloadSource, docNames []string) (*umaispool.Message, error) {
 	if len(docNames) > umaispool.MaxAttachmentsPerMessage {
 		return nil, umaispool.ErrTooManyAttachments
 	}
@@ -594,7 +594,19 @@ func (s *Server) handleCreateOutbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msg, err := s.CreateOutboxFromDocs(req.Payload, req.Documents)
+	var payloadSrc umaispool.PayloadSource
+	if req.Payload == nil {
+		payloadSrc = umaispool.EmptyPayload()
+	} else {
+		var pErr error
+		payloadSrc, pErr = umaispool.JSONPayload(req.Payload)
+		if pErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload JSON"})
+			return
+		}
+	}
+
+	msg, err := s.CreateOutboxFromDocs(payloadSrc, req.Documents)
 	if err != nil {
 		status := umaispool.HTTPStatusForError(err)
 		if status == http.StatusInternalServerError {

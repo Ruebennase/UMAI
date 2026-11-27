@@ -1,0 +1,175 @@
+{
+  "suite": "umai-0.2-descriptor-v1",
+  "domain_prefix_ascii": "UMAI descriptor 1",
+  "domain_separator_byte_hex": "00",
+  "max_descriptor_bytes": 65536,
+  "max_safe_content_bytes": 9007199254740991,
+  "max_parts": 51,
+  "valid_vectors": [
+    {
+      "name": "empty_principal_no_attachments",
+      "description": "Minimal message with explicit 0-byte principal and zero attachments (SPEC Section 3 Fixture 1)",
+      "version": 1,
+      "sender_id": "A",
+      "receiver_id": "B",
+      "exchange_scope": "x",
+      "message_id": "00000000-0000-4000-8000-000000000001",
+      "total_content_bytes": 0,
+      "parts": [
+        {
+          "byte_length": 0,
+          "display_name": null,
+          "media_type": null,
+          "sha256_hex": null
+        }
+      ],
+      "cbor_hex": "8701614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f6f6f6",
+      "descriptor_ref_hex": "74f4b1eb7781bb72be396dd923997f824e9c341412b58b1b93e45d7cd45c50b7"
+    },
+    {
+      "name": "binary_principal_and_case_distinct_attachments_with_digests",
+      "description": "Non-UTF-8 binary principal (00fffe80) plus two case-distinct attachments ('Report.pdf' and 0-byte 'report.pdf') with SHA-256 digests",
+      "version": 1,
+      "sender_id": "svc-alpha",
+      "receiver_id": "svc-beta",
+      "exchange_scope": "tenant-42",
+      "message_id": "msg-bin-0002",
+      "total_content_bytes": 9,
+      "parts": [
+        {
+          "byte_length": 4,
+          "display_name": null,
+          "media_type": "application/octet-stream",
+          "sha256_hex": "13d4f9fcd30a4862a0fde55022c8758b429e42a7c886250d002b8e1fa0d7b8c3"
+        },
+        {
+          "byte_length": 5,
+          "display_name": "Report.pdf",
+          "media_type": "application/pdf",
+          "sha256_hex": "38523c087796e5d5dd1cf9bad1fb026781a838dd9dd2cf8af58b9f6502a46778"
+        },
+        {
+          "byte_length": 0,
+          "display_name": "report.pdf",
+          "media_type": null,
+          "sha256_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      ],
+      "cbor_hex": "8701697376632d616c706861687376632d626574616974656e616e742d34326c6d73672d62696e2d3030303209838404f678186170706c69636174696f6e2f6f637465742d73747265616d582013d4f9fcd30a4862a0fde55022c8758b429e42a7c886250d002b8e1fa0d7b8c384056a5265706f72742e7064666f6170706c69636174696f6e2f706466582038523c087796e5d5dd1cf9bad1fb026781a838dd9dd2cf8af58b9f6502a4677884006a7265706f72742e706466f65820e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "descriptor_ref_hex": "80b53d388cac57ab049b30f83d6074fece18b922b81ca66c5d4ba5bb08e9d0a8"
+    },
+    {
+      "name": "large_64bit_offset_5gib",
+      "description": "5 GiB attachment exceeding 32-bit unsigned limits using canonical 9-byte CBOR uint64",
+      "version": 1,
+      "sender_id": "A",
+      "receiver_id": "B",
+      "exchange_scope": "large-transfer",
+      "message_id": "00000000-0000-4000-8000-000000000003",
+      "total_content_bytes": 5368709120,
+      "parts": [
+        {
+          "byte_length": 0,
+          "display_name": null,
+          "media_type": null,
+          "sha256_hex": null
+        },
+        {
+          "byte_length": 5368709120,
+          "display_name": "dataset.tar",
+          "media_type": "application/x-tar",
+          "sha256_hex": null
+        }
+      ],
+      "cbor_hex": "8701614161426e6c617267652d7472616e73666572782430303030303030302d303030302d343030302d383030302d3030303030303030303030331b0000000140000000828400f6f6f6841b00000001400000006b646174617365742e746172716170706c69636174696f6e2f782d746172f6",
+      "descriptor_ref_hex": "aa6197cbb6c2b3dfbd52942d0f1321c8a91b0733092aef2e83d8a669f56e1599"
+    }
+  ],
+  "invalid_vectors": [
+    {
+      "name": "empty_cbor_input",
+      "reason": "empty descriptor byte slice",
+      "cbor_hex": ""
+    },
+    {
+      "name": "overlong_uint_version",
+      "reason": "non-canonical 2-byte CBOR integer 0x18 0x01 for value 1",
+      "cbor_hex": "871801614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f6f6f6"
+    },
+    {
+      "name": "indefinite_length_array",
+      "reason": "indefinite-length CBOR array 0x9f ... 0xff is forbidden",
+      "cbor_hex": "9f01614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f6f6f6ff"
+    },
+    {
+      "name": "trailing_byte",
+      "reason": "trailing byte 0x00 after valid descriptor",
+      "cbor_hex": "8701614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f6f6f600"
+    },
+    {
+      "name": "unsupported_descriptor_version",
+      "reason": "descriptor version 2 is unsupported",
+      "cbor_hex": "8702614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f6f6f6"
+    },
+    {
+      "name": "missing_principal_part",
+      "reason": "empty parts array (principal is mandatory)",
+      "cbor_hex": "8701614161426178782430303030303030302d303030302d343030302d383030302d3030303030303030303030310080"
+    },
+    {
+      "name": "total_content_bytes_mismatch",
+      "reason": "totalContentBytes=1 does not equal sum(parts)=0",
+      "cbor_hex": "8701614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303101818400f6f6f6"
+    },
+    {
+      "name": "exceeds_max_safe_content_bytes",
+      "reason": "byteLength 2^53 exceeds MaxSafeContentBytes (2^53 - 1)",
+      "cbor_hex": "8701614161426178782430303030303030302d303030302d343030302d383030302d3030303030303030303030311b002000000000000081841b0020000000000000f6f6f6"
+    },
+    {
+      "name": "attachment_with_null_display_name",
+      "reason": "attachment parts[1] must have a non-null displayName",
+      "cbor_hex": "8701614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100828400f6f6f68400f6f6f6"
+    },
+    {
+      "name": "duplicate_attachment_name",
+      "reason": "two attachments share identical UTF-8 displayName 'a.bin'",
+      "cbor_hex": "8701614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100838400f6f6f6840065612e62696ef6f6840065612e62696ef6f6"
+    },
+    {
+      "name": "noncanonical_uppercase_media_type",
+      "reason": "mediaType in CBOR must already be canonical lowercase",
+      "cbor_hex": "8701614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f66a546578742f506c61696ef6"
+    },
+    {
+      "name": "parameterized_media_type",
+      "reason": "mediaType parameters (; charset=utf-8) are forbidden",
+      "cbor_hex": "8701614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f67819746578742f706c61696e3b20636861727365743d7574662d38f6"
+    },
+    {
+      "name": "empty_string_media_type",
+      "reason": "absent mediaType must encode as CBOR null (0xf6), never empty string",
+      "cbor_hex": "8701614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f660f6"
+    },
+    {
+      "name": "invalid_sha256_byte_length",
+      "reason": "sha256Bytes must be null or exactly 32 bytes (got 31 bytes)",
+      "cbor_hex": "8701614161426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f6f6581f00000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "name": "invalid_utf8_sender_id",
+      "reason": "senderID contains invalid UTF-8 byte 0xff",
+      "cbor_hex": "870161ff61426178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f6f6f6"
+    },
+    {
+      "name": "identical_sender_and_receiver",
+      "reason": "senderID must not equal receiverID",
+      "cbor_hex": "8701614161416178782430303030303030302d303030302d343030302d383030302d30303030303030303030303100818400f6f6f6"
+    },
+    {
+      "name": "traversal_message_id",
+      "reason": "messageID '../x' violates restricted ASCII Message ID syntax",
+      "cbor_hex": "8701614161426178642e2e2f7800818400f6f6f6"
+    }
+  ]
+}

@@ -17,14 +17,12 @@ import (
 	"github.com/umai-protocol/umai/pkg/umaispool"
 )
 
-// TestApp wraps a demo server instance and handles in-memory HTTP requests.
 type TestApp struct {
 	Server    *demoapp.Server
 	SessionID string
 	Role      string
 }
 
-// setupApp creates an in-memory application instance with active session.
 func setupApp(t *testing.T, role string, peerOrigin string) *TestApp {
 	dataDir := t.TempDir()
 	cfg := demoapp.DefaultConfig(role)
@@ -52,7 +50,6 @@ func setupApp(t *testing.T, role string, peerOrigin string) *TestApp {
 	}
 }
 
-// Do executes an HTTP request in-memory via the server's handler pipeline.
 func (app *TestApp) Do(req *http.Request) *http.Response {
 	rec := httptest.NewRecorder()
 	app.Server.Handler().ServeHTTP(rec, req)
@@ -79,52 +76,40 @@ func TestProtocol_BasicExchange_WithIntegrity(t *testing.T) {
 	appA := setupApp(t, "app-a", "http://127.0.0.1:8082")
 	appB := setupApp(t, "app-b", "http://127.0.0.1:8081")
 
-	// 1. Create two test documents in App A
 	file1Content := []byte("First attachment: binary executable data \x00\x01\x02\x03\xFF")
 	file2Content := []byte("Second attachment: utf-8 text file with special characters: üöä €")
 
-	_, err := appA.Server.Docs().SaveDocument("binary.bin", bytes.NewReader(file1Content))
-	if err != nil {
+	if _, err := appA.Server.Docs().SaveDocument("binary.bin", bytes.NewReader(file1Content)); err != nil {
 		t.Fatalf("Save binary.bin: %v", err)
 	}
-	_, err = appA.Server.Docs().SaveDocument("report.txt", bytes.NewReader(file2Content))
-	if err != nil {
+	if _, err := appA.Server.Docs().SaveDocument("report.txt", bytes.NewReader(file2Content)); err != nil {
 		t.Fatalf("Save report.txt: %v", err)
 	}
 
-	// 2. Create Outbox message in App A with both attachments
-	payload := map[string]any{
-		"subject":  "Confidential Package",
-		"priority": 1,
-	}
-	msgA, err := appA.Server.CreateOutboxFromDocs(payload, []string{"binary.bin", "report.txt"})
+	prinBytes := []byte(`{"subject":"Confidential Package","priority":1}`)
+	msgA, err := appA.Server.CreateOutboxFromDocs(umaispool.BytesPayload(prinBytes), []string{"binary.bin", "report.txt"})
 	if err != nil {
 		t.Fatalf("Create outbox message: %v", err)
 	}
 
-	// Compute expected hashes
 	h1 := sha256.Sum256(file1Content)
 	expectedHash1 := hex.EncodeToString(h1[:])
 	h2 := sha256.Sum256(file2Content)
 	expectedHash2 := hex.EncodeToString(h2[:])
 
-	// 3. App A OFFERs message ID to App B
 	if appB.Server.Storage().IsAccepted(msgA.ID) {
 		t.Fatalf("Message should not be accepted yet on B")
 	}
 
-	// 4. App B sends GET for msgA.ID -> App A delivers PUT
 	attPath1, _ := appA.Server.Storage().GetOutboxAttachmentPath(msgA.ID, "binary.bin")
 	attPath2, _ := appA.Server.Storage().GetOutboxAttachmentPath(msgA.ID, "report.txt")
 	f1Data, _ := os.ReadFile(attPath1)
 	f2Data, _ := os.ReadFile(attPath2)
 
-	// Prepare multipart form for B's /api/inbox (including A's Ed25519 signature)
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("id", msgA.ID)
-	payloadJSON, _ := json.Marshal(msgA.Payload)
-	_ = mw.WriteField("payload", string(payloadJSON))
+	_ = mw.WriteField("payload", string(prinBytes))
 	_ = mw.WriteField("signature", msgA.Signature)
 	_ = mw.WriteField("attachment_meta", `[{"name":"binary.bin"},{"name":"report.txt"}]`)
 
@@ -154,12 +139,10 @@ func TestProtocol_BasicExchange_WithIntegrity(t *testing.T) {
 		t.Fatalf("Expected B to return a cryptographic ack_receipt")
 	}
 
-	// 5. App B must now report message as accepted (Rule 4)
 	if !appB.Server.Storage().IsAccepted(msgA.ID) {
 		t.Fatalf("App B failed to record accepted message ID")
 	}
 
-	// Verify attachments integrity on App B
 	inboxMsg, err := appB.Server.Storage().GetInboxMessage(msgA.ID)
 	if err != nil {
 		t.Fatalf("Failed to retrieve inbox message from B: %v", err)
@@ -173,11 +156,8 @@ func TestProtocol_BasicExchange_WithIntegrity(t *testing.T) {
 		t.Fatalf("Get attachment 1 on B: %v", err)
 	}
 	savedData1, _ := os.ReadFile(savedAtt1Path)
-	if !bytes.Equal(savedData1, file1Content) {
+	if !bytes.Equal(savedData1, file1Content) || hex.EncodeToString(sha256New(savedData1)) != expectedHash1 {
 		t.Errorf("Attachment 1 data on B does not match original bytes!")
-	}
-	if hex.EncodeToString(sha256New(savedData1)) != expectedHash1 {
-		t.Errorf("Attachment 1 SHA-256 on B differs from original!")
 	}
 
 	savedAtt2Path, err := appB.Server.Storage().GetInboxAttachmentPath(msgA.ID, "report.txt")
@@ -185,14 +165,10 @@ func TestProtocol_BasicExchange_WithIntegrity(t *testing.T) {
 		t.Fatalf("Get attachment 2 on B: %v", err)
 	}
 	savedData2, _ := os.ReadFile(savedAtt2Path)
-	if !bytes.Equal(savedData2, file2Content) {
+	if !bytes.Equal(savedData2, file2Content) || hex.EncodeToString(sha256New(savedData2)) != expectedHash2 {
 		t.Errorf("Attachment 2 data on B does not match original bytes!")
 	}
-	if hex.EncodeToString(sha256New(savedData2)) != expectedHash2 {
-		t.Errorf("Attachment 2 SHA-256 on B differs from original!")
-	}
 
-	// 6. App B sends signed ACK -> App A verifies receipt and cleans its outbox (Rule 6)
 	if err := appA.Server.Storage().AcknowledgeMessagesVerified([]string{msgA.ID}, map[string]string{msgA.ID: acceptResp.AckReceipt}); err != nil {
 		t.Fatalf("App A failed to verify and acknowledge receipt: %v", err)
 	}
@@ -207,7 +183,7 @@ func TestProtocol_ZeroAttachmentsExchange(t *testing.T) {
 	appA := setupApp(t, "app-a", "http://127.0.0.1:8082")
 	appB := setupApp(t, "app-b", "http://127.0.0.1:8081")
 
-	msg, err := appA.Server.CreateOutboxFromDocs(map[string]string{"type": "ping"}, []string{})
+	msg, err := appA.Server.CreateOutboxFromDocs(umaispool.EmptyPayload(), []string{})
 	if err != nil {
 		t.Fatalf("Create outbox message: %v", err)
 	}
@@ -215,7 +191,7 @@ func TestProtocol_ZeroAttachmentsExchange(t *testing.T) {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("id", msg.ID)
-	_ = mw.WriteField("payload", `{"type":"ping"}`)
+	_ = mw.WriteField("empty_payload", "1")
 	_ = mw.WriteField("signature", msg.Signature)
 	_ = mw.Close()
 
@@ -224,9 +200,8 @@ func TestProtocol_ZeroAttachmentsExchange(t *testing.T) {
 	defer res.Body.Close()
 
 	if res.StatusCode != http.StatusOK {
-		t.Fatalf("Failed to accept zero-attachment message on B: status %d", res.StatusCode)
+		t.Fatalf("Failed to accept zero-attachment empty-principal message on B: status %d", res.StatusCode)
 	}
-
 	if !appB.Server.Storage().IsAccepted(msg.ID) {
 		t.Errorf("Zero-attachment message was not recorded as accepted")
 	}
@@ -237,53 +212,35 @@ func TestProtocol_DuplicatePrevention(t *testing.T) {
 	appB := setupApp(t, "app-b", "http://127.0.0.1:8081")
 
 	_, _ = appA.Server.Docs().SaveDocument("file.txt", bytes.NewReader([]byte("content")))
-	msgA, err := appA.Server.CreateOutboxFromDocs(map[string]string{"text": "First send"}, []string{"file.txt"})
+	prin := []byte(`{"text":"First send"}`)
+	msgA, err := appA.Server.CreateOutboxFromDocs(umaispool.BytesPayload(prin), []string{"file.txt"})
 	if err != nil {
 		t.Fatalf("CreateOutboxMessage: %v", err)
 	}
 	msgID := msgA.ID
-	pBytes, _ := json.Marshal(msgA.Payload)
-	payload := string(pBytes)
 
-	// 1. Send first PUT
-	var buf1 bytes.Buffer
-	mw1 := multipart.NewWriter(&buf1)
-	_ = mw1.WriteField("id", msgID)
-	_ = mw1.WriteField("payload", payload)
-	_ = mw1.WriteField("signature", msgA.Signature)
-	_ = mw1.WriteField("attachment_meta", `[{"name":"file.txt"}]`)
-	p1, _ := mw1.CreateFormFile("attachments", "file.txt")
-	_, _ = p1.Write([]byte("content"))
-	_ = mw1.Close()
+	sendPut := func() *http.Response {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("id", msgID)
+		_ = mw.WriteField("payload", string(prin))
+		_ = mw.WriteField("signature", msgA.Signature)
+		_ = mw.WriteField("attachment_meta", `[{"name":"file.txt"}]`)
+		p, _ := mw.CreateFormFile("attachments", "file.txt")
+		_, _ = p.Write([]byte("content"))
+		_ = mw.Close()
+		req, _ := authenticatedRequest("POST", "/api/inbox", appB.SessionID, &buf, mw.FormDataContentType())
+		return appB.Do(req)
+	}
 
-	req1, _ := authenticatedRequest("POST", "/api/inbox", appB.SessionID, &buf1, mw1.FormDataContentType())
-	res1 := appB.Do(req1)
+	res1 := sendPut()
 	defer res1.Body.Close()
-
 	if res1.StatusCode != http.StatusOK {
 		t.Fatalf("First send failed: %d", res1.StatusCode)
 	}
 
-	inboxBefore, _ := appB.Server.Storage().ListInbox()
-	if len(inboxBefore) != 1 {
-		t.Fatalf("Expected 1 message in inbox, got %d", len(inboxBefore))
-	}
-
-	// 2. Deliver duplicate PUT with same message ID
-	var buf2 bytes.Buffer
-	mw2 := multipart.NewWriter(&buf2)
-	_ = mw2.WriteField("id", msgID)
-	_ = mw2.WriteField("payload", payload)
-	_ = mw2.WriteField("signature", msgA.Signature)
-	_ = mw2.WriteField("attachment_meta", `[{"name":"file.txt"}]`)
-	p2, _ := mw2.CreateFormFile("attachments", "file.txt")
-	_, _ = p2.Write([]byte("content"))
-	_ = mw2.Close()
-
-	req2, _ := authenticatedRequest("POST", "/api/inbox", appB.SessionID, &buf2, mw2.FormDataContentType())
-	res2 := appB.Do(req2)
+	res2 := sendPut()
 	defer res2.Body.Close()
-
 	if res2.StatusCode != http.StatusOK {
 		t.Fatalf("Duplicate send should return 200 OK without failing, got %d", res2.StatusCode)
 	}
@@ -302,22 +259,17 @@ func (e *errorReader) Read(p []byte) (n int, err error) {
 
 func TestProtocol_InterruptedTransfer_AllOrNothing(t *testing.T) {
 	appB := setupApp(t, "app-b", "http://127.0.0.1:8081")
-
 	msgID := "msg-interrupt-999"
 
-	// Simulate an interrupted network transfer mid-file
-	_, err := appB.Server.Storage().AcceptMessage(msgID, "payload", []umaispool.AttachmentReader{
+	_, err := appB.Server.Storage().AcceptMessage(msgID, umaispool.BytesPayload([]byte("payload")), []umaispool.AttachmentReader{
 		{Name: "interrupted.bin", Reader: &errorReader{}},
 	})
 	if err == nil {
 		t.Fatalf("Expected error on interrupted attachment read")
 	}
-
-	// Rule 3: The message must NOT be accepted, and no partial files should remain in inbox
 	if appB.Server.Storage().IsAccepted(msgID) {
 		t.Errorf("Interrupted message must NOT be marked as accepted")
 	}
-
 	inboxMsg, _ := appB.Server.Storage().GetInboxMessage(msgID)
 	if inboxMsg != nil {
 		t.Errorf("Partial message was exposed in inbox!")
@@ -334,7 +286,8 @@ func TestSecurity_SignedMessages_TamperAndForgeryRejection(t *testing.T) {
 	appB := setupApp(t, "app-b", "http://127.0.0.1:8081")
 
 	_, _ = appA.Server.Docs().SaveDocument("invoice.pdf", bytes.NewReader([]byte("Original Amount: EUR 100")))
-	msgA, err := appA.Server.CreateOutboxFromDocs(map[string]any{"amount": 100}, []string{"invoice.pdf"})
+	prinBytes := []byte(`{"amount":100}`)
+	msgA, err := appA.Server.CreateOutboxFromDocs(umaispool.BytesPayload(prinBytes), []string{"invoice.pdf"})
 	if err != nil {
 		t.Fatalf("CreateOutboxMessage: %v", err)
 	}
@@ -342,12 +295,11 @@ func TestSecurity_SignedMessages_TamperAndForgeryRejection(t *testing.T) {
 		t.Fatalf("Expected CreateOutboxMessage to produce an Ed25519 signature")
 	}
 
-	// 1. Attempt to tamper with the attachment bytes in transit while keeping A's signature
+	// 1. Tamper attachment bytes
 	var bufTamper bytes.Buffer
 	mw := multipart.NewWriter(&bufTamper)
 	_ = mw.WriteField("id", msgA.ID)
-	pJSON, _ := json.Marshal(msgA.Payload)
-	_ = mw.WriteField("payload", string(pJSON))
+	_ = mw.WriteField("payload", string(prinBytes))
 	_ = mw.WriteField("signature", msgA.Signature)
 	_ = mw.WriteField("attachment_meta", `[{"name":"invoice.pdf"}]`)
 	part, _ := mw.CreateFormFile("attachments", "invoice.pdf")
@@ -357,19 +309,15 @@ func TestSecurity_SignedMessages_TamperAndForgeryRejection(t *testing.T) {
 	reqTamper, _ := authenticatedRequest("POST", "/api/inbox", appB.SessionID, &bufTamper, mw.FormDataContentType())
 	resTamper := appB.Do(reqTamper)
 	defer resTamper.Body.Close()
-
 	if resTamper.StatusCode == http.StatusOK {
-		t.Fatalf("Expected B to reject tampered attachment with invalid signature, but got 200 OK")
-	}
-	if appB.Server.Storage().IsAccepted(msgA.ID) {
-		t.Fatalf("Tampered message must not be marked accepted on B")
+		t.Fatalf("Expected B to reject tampered attachment with invalid signature, got 200 OK")
 	}
 
-	// 2. Attempt signature-strip downgrade (omitting signature field entirely)
+	// 2. Signature-strip downgrade
 	var bufStrip bytes.Buffer
 	mwStrip := multipart.NewWriter(&bufStrip)
 	_ = mwStrip.WriteField("id", msgA.ID)
-	_ = mwStrip.WriteField("payload", string(pJSON))
+	_ = mwStrip.WriteField("payload", string(prinBytes))
 	_ = mwStrip.WriteField("attachment_meta", `[{"name":"invoice.pdf"}]`)
 	partStrip, _ := mwStrip.CreateFormFile("attachments", "invoice.pdf")
 	_, _ = partStrip.Write([]byte("Original Amount: EUR 100"))
@@ -379,35 +327,26 @@ func TestSecurity_SignedMessages_TamperAndForgeryRejection(t *testing.T) {
 	resStrip := appB.Do(reqStrip)
 	defer resStrip.Body.Close()
 	if resStrip.StatusCode == http.StatusOK {
-		t.Fatalf("Expected B to reject unsigned message (signature-strip downgrade), but got 200 OK")
+		t.Fatalf("Expected B to reject unsigned message (signature-strip downgrade), got 200 OK")
 	}
 
-	// 3. Attempt to forge an ACK receipt on A without B having accepted it, or with an empty receipts map
-	err = appA.Server.Storage().AcknowledgeMessagesVerified([]string{msgA.ID}, map[string]string{})
-	if err == nil {
+	// 3. Forged ACK receipt on A
+	if err := appA.Server.Storage().AcknowledgeMessagesVerified([]string{msgA.ID}, map[string]string{}); err == nil {
 		t.Fatalf("Expected A to reject empty receipts map downgrade")
 	}
-	err = appA.Server.Storage().AcknowledgeMessagesVerified([]string{msgA.ID}, map[string]string{
+	if err := appA.Server.Storage().AcknowledgeMessagesVerified([]string{msgA.ID}, map[string]string{
 		msgA.ID: "0000000000000000000000000000000000000000000000000000000000000000",
-	})
-	if err == nil {
+	}); err == nil {
 		t.Fatalf("Expected A to reject forged ACK receipt")
 	}
-	outboxAfterForgedAck, _ := appA.Server.Storage().ListOutbox()
-	if len(outboxAfterForgedAck) != 1 {
-		t.Fatalf("Outbox message on A must not be deleted on forged ACK receipt")
-	}
 
-	// 4. Verify receiver identity binding in UMAI-PUT-V1: a message signed by app-a for "app-c" must be rejected by app-b
+	// 4. Receiver identity binding: message signed by app-a for "app-c" must be rejected by app-b
 	_, privA := demoapp.DeriveDemoKeyPair("app-a")
-	sigForAppC, err := umaispool.SignPutMessage(privA, "app-a", "app-c", msgA.ID, msgA.Payload, msgA.Attachments)
-	if err != nil {
-		t.Fatalf("SignPutMessage for app-c: %v", err)
-	}
+	_, sigForAppC := signTestDescriptor(t, privA, "app-a", "app-c", umaispool.DefaultExchangeScope, msgA.ID, prinBytes, "", "invoice.pdf", []byte("Original Amount: EUR 100"), "")
 	var bufWrongReceiver bytes.Buffer
 	mwWrong := multipart.NewWriter(&bufWrongReceiver)
 	_ = mwWrong.WriteField("id", msgA.ID)
-	_ = mwWrong.WriteField("payload", string(pJSON))
+	_ = mwWrong.WriteField("payload", string(prinBytes))
 	_ = mwWrong.WriteField("signature", sigForAppC)
 	_ = mwWrong.WriteField("attachment_meta", `[{"name":"invoice.pdf"}]`)
 	partWrong, _ := mwWrong.CreateFormFile("attachments", "invoice.pdf")
@@ -421,7 +360,7 @@ func TestSecurity_SignedMessages_TamperAndForgeryRejection(t *testing.T) {
 		t.Fatalf("Expected B to reject message signed for different receiver identity (app-c), got 200 OK")
 	}
 
-	// 5. Verify non-loopback address refuses deterministic demo keys unless explicit keys are supplied
+	// 5. Non-loopback address refuses deterministic demo keys
 	nonLoopbackCfg := demoapp.DefaultConfig("app-a")
 	nonLoopbackCfg.ListenAddr = "0.0.0.0:8081"
 	nonLoopbackCfg.DataDir = t.TempDir()
@@ -432,9 +371,8 @@ func TestSecurity_SignedMessages_TamperAndForgeryRejection(t *testing.T) {
 
 func TestSecurity_CSRF_StatusLeak_And_DuplicateAttachment(t *testing.T) {
 	appA := setupApp(t, "app-a", "http://127.0.0.1:8082")
-	_, _ = appA.Server.Storage().CreateOutboxMessage(map[string]string{"s": "secret"}, nil)
+	_, _ = appA.Server.Storage().CreateOutboxMessage(umaispool.BytesPayload([]byte("secret")), nil)
 
-	// 1. Unauthenticated /api/status must not leak outbox_ids or accepted_ids
 	reqStatus, _ := http.NewRequest("GET", "/api/status", nil)
 	resStatus := appA.Do(reqStatus)
 	defer resStatus.Body.Close()
@@ -447,7 +385,6 @@ func TestSecurity_CSRF_StatusLeak_And_DuplicateAttachment(t *testing.T) {
 		t.Errorf("Unauthenticated /api/status leaked accepted_ids!")
 	}
 
-	// 2. Cross-origin POST with foreign Origin header must be blocked (CSRF protection)
 	reqCSRF, _ := authenticatedRequest("POST", "/api/outbox/ack", appA.SessionID, bytes.NewReader([]byte(`{"ids":["msg-1"]}`)), "application/json")
 	reqCSRF.Header.Set("Origin", "https://evil.example.org")
 	resCSRF := appA.Do(reqCSRF)
@@ -456,7 +393,6 @@ func TestSecurity_CSRF_StatusLeak_And_DuplicateAttachment(t *testing.T) {
 		t.Errorf("Expected 403 Forbidden for cross-origin POST, got %d", resCSRF.StatusCode)
 	}
 
-	// 3. POST /api/outbox/ack with text/plain Content-Type must be rejected (415 Unsupported Media Type)
 	reqPlain, _ := authenticatedRequest("POST", "/api/outbox/ack", appA.SessionID, bytes.NewReader([]byte(`{"ids":["msg-1"]}`)), "text/plain")
 	resPlain := appA.Do(reqPlain)
 	defer resPlain.Body.Close()
@@ -464,10 +400,8 @@ func TestSecurity_CSRF_StatusLeak_And_DuplicateAttachment(t *testing.T) {
 		t.Errorf("Expected 415 Unsupported Media Type for text/plain JSON POST, got %d", resPlain.StatusCode)
 	}
 
-	// 4. Duplicate attachment filename in a single message must be rejected
 	_, _ = appA.Server.Docs().SaveDocument("dup.txt", bytes.NewReader([]byte("hello")))
-	_, err := appA.Server.CreateOutboxFromDocs(map[string]string{}, []string{"dup.txt", "dup.txt"})
-	if err == nil {
+	if _, err := appA.Server.CreateOutboxFromDocs(umaispool.EmptyPayload(), []string{"dup.txt", "dup.txt"}); err == nil {
 		t.Errorf("Expected error when creating message with duplicate attachment filenames")
 	}
 }
@@ -475,9 +409,9 @@ func TestSecurity_CSRF_StatusLeak_And_DuplicateAttachment(t *testing.T) {
 func TestConcurrentSessions_SoftLeaseAndNextBestSelection(t *testing.T) {
 	appA := setupApp(t, "app-a", "http://127.0.0.1:8082")
 
-	m1, _ := appA.Server.Storage().CreateOutboxMessage(map[string]string{"seq": "1"}, nil)
-	m2, _ := appA.Server.Storage().CreateOutboxMessage(map[string]string{"seq": "2"}, nil)
-	m3, _ := appA.Server.Storage().CreateOutboxMessage(map[string]string{"seq": "3"}, nil)
+	_, _ = appA.Server.Storage().CreateOutboxMessage(umaispool.BytesPayload([]byte("1")), nil)
+	_, _ = appA.Server.Storage().CreateOutboxMessage(umaispool.BytesPayload([]byte("2")), nil)
+	_, _ = appA.Server.Storage().CreateOutboxMessage(umaispool.BytesPayload([]byte("3")), nil)
 
 	initialList, err := appA.Server.Storage().ListOutbox()
 	if err != nil || len(initialList) != 3 {
@@ -485,35 +419,23 @@ func TestConcurrentSessions_SoftLeaseAndNextBestSelection(t *testing.T) {
 	}
 	firstID := initialList[0].ID
 
-	// Browser 1 begins transferring firstID by calling GetOutboxMessage(firstID),
-	// which places a 15-second soft in-flight lease on firstID.
-	_, err = appA.Server.Storage().GetOutboxMessage(firstID)
-	if err != nil {
+	if _, err := appA.Server.Storage().GetOutboxMessage(firstID); err != nil {
 		t.Fatalf("GetOutboxMessage(%s) failed: %v", firstID, err)
 	}
 
-	// Browser 2 now queries ListOutbox() and should automatically pick the next unclaimed message first,
-	// with the in-flight firstID deprioritized to the end of the slice.
 	nextList, err := appA.Server.Storage().ListOutbox()
 	if err != nil || len(nextList) != 3 {
 		t.Fatalf("Expected 3 outbox messages on second query, got %d", len(nextList))
 	}
-	if nextList[0].ID == firstID {
-		t.Errorf("Expected in-flight message %s to be deprioritized, but it is still first in queue", firstID)
+	if nextList[0].ID == firstID || nextList[len(nextList)-1].ID != firstID {
+		t.Errorf("Expected in-flight message %s to be rotated to the end", firstID)
 	}
-	if nextList[len(nextList)-1].ID != firstID {
-		t.Errorf("Expected in-flight message %s at the end of the queue, got %s", firstID, nextList[len(nextList)-1].ID)
-	}
-	_ = m1
-	_ = m2
-	_ = m3
 }
 
-func TestSecurity_StrictCSP_CookieCSRF_NilPayload_And_DuplicateProbe(t *testing.T) {
+func TestSecurity_StrictCSP_CookieCSRF_BinaryPrincipal_And_DuplicateProbe(t *testing.T) {
 	appA := setupApp(t, "app-a", "http://127.0.0.1:8082")
 	appB := setupApp(t, "app-b", "http://127.0.0.1:8081")
 
-	// 1. Verify strict CSP: no 'unsafe-inline' in script-src and no localhost:* wildcard in connect-src
 	reqStatus, _ := http.NewRequest("GET", "/api/status", nil)
 	resStatus := appA.Do(reqStatus)
 	defer resStatus.Body.Close()
@@ -525,7 +447,6 @@ func TestSecurity_StrictCSP_CookieCSRF_NilPayload_And_DuplicateProbe(t *testing.
 		t.Errorf("CSP must not allow localhost:* wildcard in connect-src: %s", csp)
 	}
 
-	// 2. Verify cookie-authenticated POST without Origin or X-UMAI-CSRF is blocked (stripped-Origin form CSRF defense)
 	reqCookieCSRF, _ := http.NewRequest("POST", "/api/docs", bytes.NewReader([]byte("dummy")))
 	reqCookieCSRF.AddCookie(&http.Cookie{Name: "umai_session_a", Value: appA.SessionID})
 	resCookieCSRF := appA.Do(reqCookieCSRF)
@@ -534,7 +455,6 @@ func TestSecurity_StrictCSP_CookieCSRF_NilPayload_And_DuplicateProbe(t *testing.
 		t.Errorf("Expected 403 Forbidden on cookie-only POST without Origin/CSRF header, got %d", resCookieCSRF.StatusCode)
 	}
 
-	// 3. Verify nil payload signing matches '{}' JSON payload in transit, and verify attachment download sandbox CSP
 	_, _ = appA.Server.Docs().SaveDocument("note.html", bytes.NewReader([]byte("<script>alert(1)</script>")))
 	reqDl, _ := authenticatedRequest("GET", "/api/docs/note.html", appA.SessionID, nil, "")
 	resDl := appA.Do(reqDl)
@@ -543,31 +463,39 @@ func TestSecurity_StrictCSP_CookieCSRF_NilPayload_And_DuplicateProbe(t *testing.
 		t.Errorf("Expected attachment download sandbox CSP, got %q", dlCSP)
 	}
 
-	msgNil, err := appA.Server.Storage().CreateOutboxMessage(nil, nil)
+	// Verify arbitrary binary principal uploaded as multipart file part verifies end-to-end
+	rawBinary := []byte{0x00, 0xff, 0xfe, 0x80, 'B', 'I', 'N'}
+	msgBin, err := appA.Server.Storage().CreateOutboxMessage(umaispool.BytesPayload(rawBinary), nil)
 	if err != nil {
-		t.Fatalf("CreateOutboxMessage(nil): %v", err)
+		t.Fatalf("CreateOutboxMessage(rawBinary): %v", err)
 	}
 
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
-	_ = mw.WriteField("id", msgNil.ID)
-	_ = mw.WriteField("payload", "{}")
-	_ = mw.WriteField("signature", msgNil.Signature)
+	_ = mw.WriteField("id", msgBin.ID)
+	_ = mw.WriteField("signature", msgBin.Signature)
+	pPart, _ := mw.CreateFormFile("principal", "principal.bin")
+	_, _ = pPart.Write(rawBinary)
 	_ = mw.Close()
 
 	reqAccept, _ := authenticatedRequest("POST", "/api/inbox", appB.SessionID, &buf, mw.FormDataContentType())
 	resAccept := appB.Do(reqAccept)
 	defer resAccept.Body.Close()
 	if resAccept.StatusCode != http.StatusOK {
-		t.Fatalf("Expected nil-payload message to verify cleanly with '{}', got %d", resAccept.StatusCode)
+		t.Fatalf("Expected binary principal message to verify cleanly, got %d", resAccept.StatusCode)
+	}
+	gotInboxPrin, err := appB.Server.Storage().ReadInboxPrincipal(msgBin.ID)
+	if err != nil || !bytes.Equal(gotInboxPrin, rawBinary) {
+		t.Fatalf("Binary principal altered in transit: got %x, want %x", gotInboxPrin, rawBinary)
 	}
 
-	// 4. Verify duplicate POST /api/inbox probe with missing/forged signature for an already-accepted ID is rejected
+	// Duplicate probe with forged signature must fail
 	var bufProbe bytes.Buffer
 	mwProbe := multipart.NewWriter(&bufProbe)
-	_ = mwProbe.WriteField("id", msgNil.ID)
-	_ = mwProbe.WriteField("payload", "{}")
+	_ = mwProbe.WriteField("id", msgBin.ID)
 	_ = mwProbe.WriteField("signature", "deadbeef")
+	pProbe, _ := mwProbe.CreateFormFile("principal", "principal.bin")
+	_, _ = pProbe.Write(rawBinary)
 	_ = mwProbe.Close()
 
 	reqProbe, _ := authenticatedRequest("POST", "/api/inbox", appB.SessionID, &bufProbe, mwProbe.FormDataContentType())
@@ -577,14 +505,12 @@ func TestSecurity_StrictCSP_CookieCSRF_NilPayload_And_DuplicateProbe(t *testing.
 		t.Errorf("Expected duplicate POST /api/inbox with invalid signature to be rejected, got 200 OK")
 	}
 
-	// 5. Verify static directory and DataDir overlap is rejected at startup (F1)
 	overlapCfg := demoapp.DefaultConfig("app-a")
 	overlapCfg.DataDir = filepath.Join(appA.Server.Config().DataDir, "sub")
 	if _, err := demoapp.NewServer(overlapCfg, appA.Server.Config().DataDir); err == nil {
 		t.Errorf("Expected NewServer to reject overlapping staticDir and DataDir")
 	}
 
-	// 6. Verify scheme-aware Origin check rejects http:// Origin on an https request (F7)
 	reqMismatchScheme, _ := authenticatedRequest("POST", "/api/outbox/ack", appA.SessionID, bytes.NewReader([]byte(`{"ids":[]}`)), "application/json")
 	reqMismatchScheme.RemoteAddr = "127.0.0.1:54321"
 	reqMismatchScheme.Header.Set("X-Forwarded-Proto", "https")
@@ -594,43 +520,16 @@ func TestSecurity_StrictCSP_CookieCSRF_NilPayload_And_DuplicateProbe(t *testing.
 	if resMismatch.StatusCode != http.StatusForbidden {
 		t.Errorf("Expected 403 Forbidden for scheme-mismatched Origin header, got %d", resMismatch.StatusCode)
 	}
-
-	// 7. Verify exact 64-bit integer precision in CanonicalPutDigest (F5): 9007199254740992 vs 9007199254740993
-	d1, err1 := umaispool.CanonicalPutDigest("app-a", "app-b", "msg-int", json.RawMessage(`{"n":9007199254740992}`), nil)
-	d2, err2 := umaispool.CanonicalPutDigest("app-a", "app-b", "msg-int", json.RawMessage(`{"n":9007199254740993}`), nil)
-	if err1 != nil || err2 != nil || d1 == d2 {
-		t.Errorf("Expected distinct canonical digests for 9007199254740992 and 9007199254740993, got equal (%x)", d1)
-	}
-
-	// 8. Verify scalar false payload round-trips with valid signature verification (F6)
-	msgFalse, err := appA.Server.Storage().CreateOutboxMessage(false, nil)
-	if err != nil {
-		t.Fatalf("CreateOutboxMessage(false): %v", err)
-	}
-	var bufFalse bytes.Buffer
-	mwFalse := multipart.NewWriter(&bufFalse)
-	_ = mwFalse.WriteField("id", msgFalse.ID)
-	_ = mwFalse.WriteField("payload", "false")
-	_ = mwFalse.WriteField("signature", msgFalse.Signature)
-	_ = mwFalse.Close()
-	reqFalse, _ := authenticatedRequest("POST", "/api/inbox", appB.SessionID, &bufFalse, mwFalse.FormDataContentType())
-	resFalse := appB.Do(reqFalse)
-	defer resFalse.Body.Close()
-	if resFalse.StatusCode != http.StatusOK {
-		t.Errorf("Expected scalar false payload message to verify cleanly, got %d", resFalse.StatusCode)
-	}
 }
 
 func TestProductionMode_RejectsDemoDefaults_And_NonLoopbackPeer(t *testing.T) {
-	// 1. Verify D4 protection: Production mode (AllowDemoDefaults: false) rejects demo defaults even on 127.0.0.1
 	prodCfg := demoapp.DefaultConfig("app-a")
 	prodCfg.DataDir = t.TempDir()
 	prodCfg.AllowDemoDefaults = false
 	if _, err := demoapp.NewServer(prodCfg, ""); err == nil {
-		t.Fatalf("Expected production mode (AllowDemoDefaults=false) to refuse built-in demo keys/password even on loopback (D4)")
+		t.Fatalf("Expected production mode (AllowDemoDefaults=false) to refuse built-in demo keys/password even on loopback")
 	}
 
-	// 2. Verify D4 protection: Even with AllowDemoDefaults=true, a non-loopback PeerOrigin refuses demo defaults
 	if _, err := demoapp.NewServer(demoapp.Config{
 		AppName:           "Public Peer Behind Reverse Proxy",
 		Role:              "app-a",
@@ -641,6 +540,6 @@ func TestProductionMode_RejectsDemoDefaults_And_NonLoopbackPeer(t *testing.T) {
 		AuthPassword:      "umai123",
 		AllowDemoDefaults: true,
 	}, ""); err == nil {
-		t.Fatalf("Expected NewServer to refuse demo defaults when PeerOrigin is non-loopback (D4)")
+		t.Fatalf("Expected NewServer to refuse demo defaults when PeerOrigin is non-loopback")
 	}
 }

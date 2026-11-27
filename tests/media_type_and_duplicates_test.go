@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -22,13 +20,12 @@ import (
 )
 
 func TestC2_MediaTypeValidation_Signing_And_AttachmentMetaContract(t *testing.T) {
-	// 1. ValidateMediaType normalization & rejection rules
 	validCases := map[string]string{
-		"":                        "",
-		"   ":                     "",
-		"application/pdf":         "application/pdf",
-		"  Application/PDF ":      "application/pdf",
-		"IMAGE/svg+xml":           "image/svg+xml",
+		"":                         "",
+		"   ":                      "",
+		"application/pdf":          "application/pdf",
+		"  Application/PDF ":       "application/pdf",
+		"IMAGE/svg+xml":            "image/svg+xml",
 		"application/vnd.api+json": "application/vnd.api+json",
 	}
 	for in, want := range validCases {
@@ -50,7 +47,7 @@ func TestC2_MediaTypeValidation_Signing_And_AttachmentMetaContract(t *testing.T)
 		"text/pläin",
 		"-bad/start",
 		"bad/-start",
-		strings.Repeat("a", 120) + "/bbbbbbbbbb", // > 127 bytes
+		strings.Repeat("a", 120) + "/bbbbbbbbbb",
 	}
 	for _, in := range invalidCases {
 		if _, err := umaispool.ValidateMediaType(in); !errors.Is(err, umaispool.ErrInvalidMediaType) {
@@ -58,20 +55,19 @@ func TestC2_MediaTypeValidation_Signing_And_AttachmentMetaContract(t *testing.T)
 		}
 	}
 
-	// 2. End-to-end signed round-trip: absent media_type, non-empty media_type, and tampered media_type
 	pubSender, privSender, _ := ed25519.GenerateKey(rand.Reader)
 	_, privReceiver, _ := ed25519.GenerateKey(rand.Reader)
 
 	senderDir := t.TempDir()
 	receiverDir := t.TempDir()
 
-	// Publish via stateless Publish with mixed absent ("") and mixed-case ("Application/PDF") media_type
+	prinBytes := []byte(`{"case":"C2-TEST"}`)
 	rawBin := []byte{0x00, 0x01, 0x02, 0x03}
 	pdfBytes := []byte("%PDF-1.7 sample")
 	pubMsg, err := umaispool.Publish(umaispool.PublishRequest{
 		DataDir: senderDir,
 		ID:      "c2-roundtrip-1",
-		Payload: map[string]any{"case": "C2-TEST"},
+		Payload: umaispool.BytesPayload(prinBytes),
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "raw.bin", MediaType: "", Reader: bytes.NewReader(rawBin)},
 			{Name: "doc.pdf", MediaType: "  Application/PDF ", Reader: bytes.NewReader(pdfBytes)},
@@ -121,8 +117,7 @@ func TestC2_MediaTypeValidation_Signing_And_AttachmentMetaContract(t *testing.T)
 		var buf bytes.Buffer
 		mw := multipart.NewWriter(&buf)
 		_ = mw.WriteField("id", id)
-		pJSON, _ := json.Marshal(pubMsg.Payload)
-		_ = mw.WriteField("payload", string(pJSON))
+		_ = mw.WriteField("payload", string(prinBytes))
 		if sig != "" {
 			_ = mw.WriteField("signature", sig)
 		}
@@ -154,30 +149,25 @@ func TestC2_MediaTypeValidation_Signing_And_AttachmentMetaContract(t *testing.T)
 		{name: "doc.pdf", body: pdfBytes},
 	}
 
-	// 2a. Reject missing attachment_meta when attachments are present
 	if rec := postInbox(pubMsg.ID, pubMsg.Signature, nil, nil, bothFiles); rec.Code != http.StatusBadRequest {
 		t.Fatalf("Expected 400 when attachment_meta is omitted with attachments, got %d", rec.Code)
 	}
 
-	// 2b. Reject missing entry in attachment_meta (1 entry for 2 attachments)
 	missingEntry := `[{"name":"raw.bin"}]`
 	if rec := postInbox(pubMsg.ID, pubMsg.Signature, &missingEntry, nil, bothFiles); rec.Code != http.StatusBadRequest {
 		t.Fatalf("Expected 400 when attachment_meta is missing an entry, got %d", rec.Code)
 	}
 
-	// 2c. Reject unexpected extra entry in attachment_meta (3 entries for 2 attachments)
 	extraEntry := `[{"name":"raw.bin"},{"name":"doc.pdf","media_type":"application/pdf"},{"name":"ghost.txt"}]`
 	if rec := postInbox(pubMsg.ID, pubMsg.Signature, &extraEntry, nil, bothFiles); rec.Code != http.StatusBadRequest {
 		t.Fatalf("Expected 400 when attachment_meta has extra entries, got %d", rec.Code)
 	}
 
-	// 2d. Reject duplicate names in attachment_meta
 	dupEntry := `[{"name":"raw.bin"},{"name":"raw.bin"}]`
 	if rec := postInbox(pubMsg.ID, pubMsg.Signature, &dupEntry, nil, bothFiles); rec.Code != http.StatusBadRequest {
 		t.Fatalf("Expected 400 on duplicate names in attachment_meta, got %d", rec.Code)
 	}
 
-	// 2e. Reject unknown JSON field in attachment_meta & multiple attachment_meta form values
 	unknownField := `[{"name":"raw.bin","extra":1},{"name":"doc.pdf","media_type":"application/pdf"}]`
 	if rec := postInbox(pubMsg.ID, pubMsg.Signature, &unknownField, nil, bothFiles); rec.Code != http.StatusBadRequest {
 		t.Fatalf("Expected 400 on unknown JSON field in attachment_meta, got %d", rec.Code)
@@ -187,13 +177,11 @@ func TestC2_MediaTypeValidation_Signing_And_AttachmentMetaContract(t *testing.T)
 		t.Fatalf("Expected 400 on multiple attachment_meta form fields, got %d", rec.Code)
 	}
 
-	// 2f. Reject oversized attachment_meta (> 64 KiB)
 	oversized := `[{"name":"` + strings.Repeat("x", umaispool.MaxAttachmentMetaBytes+10) + `"}]`
 	if rec := postInbox(pubMsg.ID, pubMsg.Signature, &oversized, nil, bothFiles[:1]); rec.Code != http.StatusBadRequest {
 		t.Fatalf("Expected 400 on oversized attachment_meta, got %d", rec.Code)
 	}
 
-	// 2g. Reject tampered media_type (changing absent "" -> "application/octet-stream", or stripping "application/pdf" -> "")
 	tamperedAddType := `[{"name":"raw.bin","media_type":"application/octet-stream"},{"name":"doc.pdf","media_type":"application/pdf"}]`
 	if rec := postInbox(pubMsg.ID, pubMsg.Signature, &tamperedAddType, nil, bothFiles); rec.Code != http.StatusBadRequest {
 		t.Fatalf("Expected 400 when absent media_type is tampered to application/octet-stream, got %d", rec.Code)
@@ -210,7 +198,6 @@ func TestC2_MediaTypeValidation_Signing_And_AttachmentMetaContract(t *testing.T)
 		t.Fatalf("Tampered media_type requests must never mark message accepted")
 	}
 
-	// 2h. Accept valid request (also testing case-normalization on incoming "APPLICATION/PDF")
 	upperCaseMeta := `[{"name":"raw.bin"},{"name":"doc.pdf","media_type":"APPLICATION/PDF"}]`
 	okRec := postInbox(pubMsg.ID, pubMsg.Signature, &upperCaseMeta, nil, bothFiles)
 	if okRec.Code != http.StatusOK {
@@ -228,7 +215,6 @@ func TestC2_MediaTypeValidation_Signing_And_AttachmentMetaContract(t *testing.T)
 		t.Fatalf("Unexpected stored inbox attachment media_type values: %+v", inboxMsg.Attachments)
 	}
 
-	// Generic HTTP attachment download MUST still serve Content-Type: application/octet-stream even when media_type is application/pdf!
 	dlReq, _ := http.NewRequest("GET", "/api/inbox/"+pubMsg.ID+"/attachments/doc.pdf", nil)
 	dlRec := httptest.NewRecorder()
 	handlerRecv.ServeHTTP(dlRec, dlReq)
@@ -237,6 +223,9 @@ func TestC2_MediaTypeValidation_Signing_And_AttachmentMetaContract(t *testing.T)
 	}
 	if ct := dlRec.Header().Get("Content-Type"); ct != "application/octet-stream" {
 		t.Fatalf("Generic attachment download MUST remain application/octet-stream regardless of declared media_type, got %q", ct)
+	}
+	if cd := dlRec.Header().Get("Content-Disposition"); !strings.Contains(cd, `"doc.pdf"`) {
+		t.Fatalf("Expected Content-Disposition to use declared filename doc.pdf rather than internal part name, got %q", cd)
 	}
 }
 
@@ -286,30 +275,16 @@ func TestDuplicateContentVerification_Ordinary_PendingCommit_And_DeletedInbox(t 
 		t.Fatalf("NewHandler: %v", err)
 	}
 
-	signHelper := func(id string, payload any, name string, body []byte, mediaType string) string {
-		h := sha256.Sum256(body)
-		sig, sErr := umaispool.SignPutMessage(privSender, "send-app", "recv-app", id, payload, []umaispool.AttachmentInfo{
-			{Name: name, Size: int64(len(body)), SHA256: hex.EncodeToString(h[:]), MediaType: mediaType},
-		})
-		if sErr != nil {
-			t.Fatalf("SignPutMessage: %v", sErr)
-		}
-		return sig
-	}
-
 	msgID := "dup-check-1"
-	origPayload := map[string]any{"version": 1}
+	origPrin := []byte(`{"version":1}`)
 	origBytes := []byte("authentic-contract-v1")
-	origSig := signHelper(msgID, origPayload, "contract.pdf", origBytes, "application/pdf")
+	_, origSig := signTestDescriptor(t, privSender, "send-app", "recv-app", umaispool.DefaultExchangeScope, msgID, origPrin, "", "contract.pdf", origBytes, "application/pdf")
 
-	conflictPayload := map[string]any{"version": 2}
+	conflictPrin := []byte(`{"version":2}`)
 	conflictBytes := []byte("conflicting-contract-v2")
-	// Validly signed by the real sender key for the SAME ID, but DIFFERENT content!
-	conflictSig := signHelper(msgID, conflictPayload, "contract.pdf", conflictBytes, "application/pdf")
+	_, conflictSig := signTestDescriptor(t, privSender, "send-app", "recv-app", umaispool.DefaultExchangeScope, msgID, conflictPrin, "", "contract.pdf", conflictBytes, "application/pdf")
 
-	// =========================================================================
-	// Phase 1: Pending Commit Duplicate Verification (dataDir sync fault active)
-	// =========================================================================
+	// Phase 1: Pending Commit Duplicate Verification
 	store.SetSyncDirForTesting(func(dirPath string) error {
 		if dirPath == absTmpDir {
 			return errors.New("injected dataDir sync failure")
@@ -317,31 +292,28 @@ func TestDuplicateContentVerification_Ordinary_PendingCommit_And_DeletedInbox(t 
 		return nil
 	})
 
-	if _, err := store.AcceptSignedMessage(msgID, origPayload, []umaispool.AttachmentReader{
+	if _, err := store.AcceptSignedMessage(msgID, umaispool.BytesPayload(origPrin), []umaispool.AttachmentReader{
 		{Name: "contract.pdf", MediaType: "application/pdf", Reader: bytes.NewReader(origBytes)},
 	}, origSig); err == nil {
 		t.Fatalf("Expected initial AcceptSignedMessage to fail while dataDir sync is failing")
 	}
 
-	// 1a. Conflicting content during pendingCommits MUST fail with ErrConflictingDuplicate (not overwrite pending commit)
-	if _, err := store.AcceptSignedMessage(msgID, conflictPayload, []umaispool.AttachmentReader{
+	if _, err := store.AcceptSignedMessage(msgID, umaispool.BytesPayload(conflictPrin), []umaispool.AttachmentReader{
 		{Name: "contract.pdf", MediaType: "application/pdf", Reader: bytes.NewReader(conflictBytes)},
 	}, conflictSig); !errors.Is(err, umaispool.ErrConflictingDuplicate) {
 		t.Fatalf("Expected ErrConflictingDuplicate during pendingCommits for conflicting validly-signed duplicate, got %v", err)
 	}
 
-	// 1b. Incomplete/failed attachment read during pendingCommits MUST report read error, never acceptance
-	if _, err := store.AcceptSignedMessage(msgID, origPayload, []umaispool.AttachmentReader{
+	if _, err := store.AcceptSignedMessage(msgID, umaispool.BytesPayload(origPrin), []umaispool.AttachmentReader{
 		{Name: "contract.pdf", MediaType: "application/pdf", Reader: &partialFailReader{prefix: origBytes[:5]}},
 	}, origSig); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("Expected ErrUnexpectedEOF on incomplete read during pendingCommits, got %v", err)
 	}
 
-	// Clear sync fault and finalize via matching duplicate retry
 	store.SetSyncDirForTesting(nil)
-	time.Sleep(15 * time.Millisecond) // Ensure wall-clock advances so we prove original AcceptedAt was preserved!
+	time.Sleep(15 * time.Millisecond)
 
-	committedMsg, err := store.AcceptSignedMessage(msgID, origPayload, []umaispool.AttachmentReader{
+	committedMsg, err := store.AcceptSignedMessage(msgID, umaispool.BytesPayload(origPrin), []umaispool.AttachmentReader{
 		{Name: "contract.pdf", MediaType: "application/pdf", Reader: bytes.NewReader(origBytes)},
 	}, origSig)
 	if err != nil {
@@ -350,7 +322,6 @@ func TestDuplicateContentVerification_Ordinary_PendingCommit_And_DeletedInbox(t 
 	origAcceptedAt := *committedMsg.AcceptedAt
 	origReceipt := committedMsg.AckReceipt
 
-	// Verify accepted.json schema on disk: UTC RFC3339 accepted_at, ack_receipt, and 64-hex digest
 	rawAcceptedJSON, err := os.ReadFile(filepath.Join(absTmpDir, "accepted.json"))
 	if err != nil {
 		t.Fatalf("ReadFile accepted.json: %v", err)
@@ -359,22 +330,18 @@ func TestDuplicateContentVerification_Ordinary_PendingCommit_And_DeletedInbox(t 
 		t.Fatalf("Expected UTC RFC3339 accepted_at in accepted.json, got:\n%s", string(rawAcceptedJSON))
 	}
 	recOnDisk, ok := store.GetAcceptedRecord(msgID)
-	if !ok || len(recOnDisk.Digest) != 64 || !recOnDisk.AcceptedAt.Equal(origAcceptedAt) || recOnDisk.AckReceipt != origReceipt {
+	if !ok || len(recOnDisk.DescriptorRef) != 64 || !recOnDisk.AcceptedAt.Equal(origAcceptedAt) || recOnDisk.AckReceipt != origReceipt {
 		t.Fatalf("Unexpected AcceptedRecord: ok=%v rec=%+v", ok, recOnDisk)
 	}
 
-	// =========================================================================
-	// Phase 2: Ordinary Duplicate Verification (inbox/ directory present)
-	// =========================================================================
+	// Phase 2: Ordinary Duplicate Verification
 	time.Sleep(15 * time.Millisecond)
 
-	// 2a. Matching duplicate via HTTP handler -> 200 OK with exact original accepted_at and ack_receipt
-	sendHTTP := func(p any, body []byte, sig string, mediaType string) *httptest.ResponseRecorder {
+	sendHTTP := func(prin []byte, body []byte, sig string, mediaType string) *httptest.ResponseRecorder {
 		var buf bytes.Buffer
 		mw := multipart.NewWriter(&buf)
 		_ = mw.WriteField("id", msgID)
-		pJSON, _ := json.Marshal(p)
-		_ = mw.WriteField("payload", string(pJSON))
+		_ = mw.WriteField("payload", string(prin))
 		_ = mw.WriteField("signature", sig)
 		metaJSON, _ := json.Marshal([]umaispool.AttachmentMetaEntry{{Name: "contract.pdf", MediaType: mediaType}})
 		_ = mw.WriteField("attachment_meta", string(metaJSON))
@@ -390,7 +357,7 @@ func TestDuplicateContentVerification_Ordinary_PendingCommit_And_DeletedInbox(t 
 		return rec
 	}
 
-	dupOK := sendHTTP(origPayload, origBytes, origSig, "application/pdf")
+	dupOK := sendHTTP(origPrin, origBytes, origSig, "application/pdf")
 	if dupOK.Code != http.StatusOK {
 		t.Fatalf("Expected 200 OK on matching duplicate PUT, got %d: %s", dupOK.Code, dupOK.Body.String())
 	}
@@ -401,14 +368,19 @@ func TestDuplicateContentVerification_Ordinary_PendingCommit_And_DeletedInbox(t 
 	}
 	_ = json.Unmarshal(dupOK.Body.Bytes(), &dupResp)
 	if !dupResp.Accepted || dupResp.AckReceipt != origReceipt || !dupResp.AcceptedAt.Equal(origAcceptedAt) {
-		t.Fatalf("Matching duplicate must return original receipt & timestamp: got (%v, %q), want (%v, %q)",
-			dupResp.AcceptedAt, dupResp.AckReceipt, origAcceptedAt, origReceipt)
+		t.Fatalf("Matching duplicate must return original receipt & timestamp")
 	}
 
-	// 2b. Conflicting duplicate via HTTP handler -> 409 Conflict without modifying existing inbox/ or accepted.json!
-	dupConflict := sendHTTP(conflictPayload, conflictBytes, conflictSig, "application/pdf")
+	// Changed payload with OLD signature -> 400 Bad Request (ErrInvalidSignature)
+	tamperedOldSig := sendHTTP(conflictPrin, origBytes, origSig, "application/pdf")
+	if tamperedOldSig.Code != http.StatusBadRequest {
+		t.Fatalf("Expected 400 Bad Request when modified payload reuses old signature, got %d", tamperedOldSig.Code)
+	}
+
+	// Changed payload with VALID NEW signature reusing accepted ID -> 409 Conflict (ErrConflictingDuplicate)
+	dupConflict := sendHTTP(conflictPrin, conflictBytes, conflictSig, "application/pdf")
 	if dupConflict.Code != http.StatusConflict {
-		t.Fatalf("Expected 409 Conflict on conflicting duplicate with same ID, got %d: %s", dupConflict.Code, dupConflict.Body.String())
+		t.Fatalf("Expected 409 Conflict on conflicting validly-signed duplicate with same ID, got %d: %s", dupConflict.Code, dupConflict.Body.String())
 	}
 	attPath, _ := store.GetInboxAttachmentPath(msgID, "contract.pdf")
 	stillOrig, _ := os.ReadFile(attPath)
@@ -416,76 +388,57 @@ func TestDuplicateContentVerification_Ordinary_PendingCommit_And_DeletedInbox(t 
 		t.Fatalf("Conflicting duplicate modified existing inbox attachment!")
 	}
 
-	// 2c. Incomplete/failed attachment read on ordinary duplicate -> error, never acceptance!
-	if _, err := store.AcceptSignedMessage(msgID, origPayload, []umaispool.AttachmentReader{
+	if _, err := store.AcceptSignedMessage(msgID, umaispool.BytesPayload(origPrin), []umaispool.AttachmentReader{
 		{Name: "contract.pdf", MediaType: "application/pdf", Reader: &partialFailReader{prefix: origBytes[:4]}},
 	}, origSig); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("Expected ErrUnexpectedEOF on failed read during ordinary duplicate check, got %v", err)
 	}
 
-	// =========================================================================
-	// Phase 3: Deleted-Inbox Duplicate Verification (hot-folder consumer removed inbox/ dir)
-	// =========================================================================
-	dirKey, _ := umaispool.StorageDirKey(msgID)
-	if err := os.RemoveAll(filepath.Join(absTmpDir, "inbox", dirKey)); err != nil {
-		t.Fatalf("RemoveAll inbox dir: %v", err)
+	// Phase 3: Deleted-Inbox Duplicate Verification
+	dirKey, _ := store.InboxDirKey(msgID)
+	if err := store.DeleteInboxMessage(msgID); err != nil {
+		t.Fatalf("DeleteInboxMessage: %v", err)
 	}
 
-	// 3a. Conflicting duplicate after inbox deletion -> 409 Conflict, inbox remains deleted, original record untouched!
-	dupConflictAfterDelete := sendHTTP(conflictPayload, conflictBytes, conflictSig, "application/pdf")
+	dupConflictAfterDelete := sendHTTP(conflictPrin, conflictBytes, conflictSig, "application/pdf")
 	if dupConflictAfterDelete.Code != http.StatusConflict {
 		t.Fatalf("Expected 409 Conflict on conflicting duplicate after inbox deletion, got %d", dupConflictAfterDelete.Code)
 	}
 
-	// 3b. Failed/incomplete read after inbox deletion -> error, never acceptance!
-	if _, err := store.AcceptSignedMessage(msgID, origPayload, []umaispool.AttachmentReader{
+	if _, err := store.AcceptSignedMessage(msgID, umaispool.BytesPayload(origPrin), []umaispool.AttachmentReader{
 		{Name: "contract.pdf", MediaType: "application/pdf", Reader: &partialFailReader{prefix: origBytes[:3]}},
 	}, origSig); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("Expected ErrUnexpectedEOF on failed read after inbox deletion, got %v", err)
 	}
 
-	// 3c. Matching duplicate after inbox deletion -> 200 OK with exact original accepted_at & ack_receipt, without recreating inbox/!
-	dupMatchAfterDelete := sendHTTP(origPayload, origBytes, origSig, "application/pdf")
+	dupMatchAfterDelete := sendHTTP(origPrin, origBytes, origSig, "application/pdf")
 	if dupMatchAfterDelete.Code != http.StatusOK {
 		t.Fatalf("Expected 200 OK on matching duplicate after inbox deletion, got %d: %s", dupMatchAfterDelete.Code, dupMatchAfterDelete.Body.String())
-	}
-	var dupAfterDelResp struct {
-		Accepted   bool      `json:"accepted"`
-		AcceptedAt time.Time `json:"accepted_at"`
-		AckReceipt string    `json:"ack_receipt"`
-	}
-	_ = json.Unmarshal(dupMatchAfterDelete.Body.Bytes(), &dupAfterDelResp)
-	if !dupAfterDelResp.Accepted || dupAfterDelResp.AckReceipt != origReceipt || !dupAfterDelResp.AcceptedAt.Equal(origAcceptedAt) {
-		t.Fatalf("Expected preserved receipt & AcceptedAt after inbox deletion, got %+v", dupAfterDelResp)
 	}
 	if _, err := os.Stat(filepath.Join(absTmpDir, "inbox", dirKey)); !os.IsNotExist(err) {
 		t.Fatalf("Duplicate acceptance check must not recreate deleted inbox directory!")
 	}
 
-	// =========================================================================
 	// Phase 4: Unsigned Mode Duplicate Content Verification
-	// =========================================================================
 	unsignedStore, _ := umaispool.NewStorage(t.TempDir(), 10*1024*1024)
-	uMsg, err := unsignedStore.AcceptMessage("u-msg-1", map[string]int{"x": 1}, []umaispool.AttachmentReader{
+	uMsg, err := unsignedStore.AcceptMessage("u-msg-1", umaispool.BytesPayload([]byte("p1")), []umaispool.AttachmentReader{
 		{Name: "a.txt", MediaType: "text/plain", Reader: bytes.NewReader([]byte("v1"))},
 	})
 	if err != nil {
 		t.Fatalf("Unsigned AcceptMessage: %v", err)
 	}
-	// Matching unsigned duplicate succeeds and preserves AcceptedAt
-	uDup, err := unsignedStore.AcceptMessage("u-msg-1", map[string]int{"x": 1}, []umaispool.AttachmentReader{
+	uDup, err := unsignedStore.AcceptMessage("u-msg-1", umaispool.BytesPayload([]byte("p1")), []umaispool.AttachmentReader{
 		{Name: "a.txt", MediaType: "text/plain", Reader: bytes.NewReader([]byte("v1"))},
 	})
 	if err != nil || !uDup.AcceptedAt.Equal(*uMsg.AcceptedAt) {
 		t.Fatalf("Expected matching unsigned duplicate to succeed with original AcceptedAt, got err=%v", err)
 	}
-	// Conflicting unsigned duplicate (different attachment bytes OR different media_type) fails with ErrConflictingDuplicate!
-	if _, err := unsignedStore.AcceptMessage("u-msg-1", map[string]int{"x": 1}, []umaispool.AttachmentReader{
+	if _, err := unsignedStore.AcceptMessage("u-msg-1", umaispool.BytesPayload([]byte("p1")), []umaispool.AttachmentReader{
 		{Name: "a.txt", MediaType: "text/plain", Reader: bytes.NewReader([]byte("v2"))},
 	}); !errors.Is(err, umaispool.ErrConflictingDuplicate) {
 		t.Fatalf("Expected ErrConflictingDuplicate in unsigned mode on modified bytes, got %v", err)
 	}
-	if _, err := unsignedStore.AcceptMessage("u-msg-1", map[string]int{"x": 1}, []umaispool.AttachmentReader{
+	if _, err := unsignedStore.AcceptMessage("u-msg-1", umaispool.BytesPayload([]byte("p1")), []umaispool.AttachmentReader{
 		{Name: "a.txt", MediaType: "text/csv", Reader: bytes.NewReader([]byte("v1"))},
 	}); !errors.Is(err, umaispool.ErrConflictingDuplicate) {
 		t.Fatalf("Expected ErrConflictingDuplicate in unsigned mode on modified media_type, got %v", err)

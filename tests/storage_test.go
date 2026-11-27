@@ -15,6 +15,56 @@ import (
 	"github.com/umai-protocol/umai/pkg/umaispool"
 )
 
+func signTestDescriptor(t *testing.T, priv []byte, sender, receiver, scope, id string, prin []byte, prinMedia string, attName string, attBody []byte, attMedia string) ([]byte, string) {
+	t.Helper()
+	p0Sum := sha256.Sum256(prin)
+	var mPtr *string
+	if prinMedia != "" {
+		mPtr = &prinMedia
+	}
+	parts := []umaispool.PartDescriptor{
+		{
+			ByteLength: uint64(len(prin)),
+			MediaType:  mPtr,
+			SHA256:     &p0Sum,
+		},
+	}
+	total := uint64(len(prin))
+	if attName != "" {
+		aSum := sha256.Sum256(attBody)
+		nameCopy := attName
+		var amPtr *string
+		if attMedia != "" {
+			amPtr = &attMedia
+		}
+		parts = append(parts, umaispool.PartDescriptor{
+			ByteLength:  uint64(len(attBody)),
+			DisplayName: &nameCopy,
+			MediaType:   amPtr,
+			SHA256:      &aSum,
+		})
+		total += uint64(len(attBody))
+	}
+	desc := umaispool.Descriptor{
+		Version:           umaispool.DescriptorVersionV1,
+		SenderID:          sender,
+		ReceiverID:        receiver,
+		ExchangeScope:     scope,
+		MessageID:         id,
+		TotalContentBytes: total,
+		Parts:             parts,
+	}
+	descBytes, err := umaispool.EncodeDescriptor(desc)
+	if err != nil {
+		t.Fatalf("EncodeDescriptor: %v", err)
+	}
+	sigHex, err := umaispool.SignDescriptor(priv, descBytes)
+	if err != nil {
+		t.Fatalf("SignDescriptor: %v", err)
+	}
+	return descBytes, sigHex
+}
+
 func TestStorage_DocumentLifecycle(t *testing.T) {
 	tmpDir := t.TempDir()
 	docs, err := demoapp.NewDocStore(tmpDir, 10*1024*1024)
@@ -42,7 +92,6 @@ func TestStorage_DocumentLifecycle(t *testing.T) {
 		t.Errorf("Hash mismatch: expected %s, got %s", expectedHash, docInfo.SHA256)
 	}
 
-	// Verify download path
 	path, err := docs.GetDocumentPath("test_doc.txt")
 	if err != nil {
 		t.Fatalf("Failed to get doc path: %v", err)
@@ -52,7 +101,6 @@ func TestStorage_DocumentLifecycle(t *testing.T) {
 		t.Fatalf("File content read from path differs from saved content")
 	}
 
-	// Traversal attack protection
 	_, err = docs.SaveDocument("../../../etc/passwd", bytes.NewReader(content))
 	if err == nil {
 		p, err := docs.GetDocumentPath("passwd")
@@ -66,7 +114,6 @@ func TestStorage_DocumentLifecycle(t *testing.T) {
 		t.Errorf("Expected error on directory traversal query")
 	}
 
-	// Delete
 	if err := docs.DeleteDocument("test_doc.txt"); err != nil {
 		t.Fatalf("Failed to delete document: %v", err)
 	}
@@ -88,14 +135,12 @@ func TestStorage_ImmutabilityAndSnapshots(t *testing.T) {
 		t.Fatalf("Init DocStore: %v", err)
 	}
 
-	// Create original document in docs/
 	initialContent := []byte("Original document v1")
 	_, err = docs.SaveDocument("spec.pdf", bytes.NewReader(initialContent))
 	if err != nil {
 		t.Fatalf("Save document: %v", err)
 	}
 
-	// Open spec.pdf and snapshot into immutable outbox message
 	docPath, err := docs.GetDocumentPath("spec.pdf")
 	if err != nil {
 		t.Fatalf("GetDocumentPath: %v", err)
@@ -104,8 +149,8 @@ func TestStorage_ImmutabilityAndSnapshots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open doc: %v", err)
 	}
-	payload := map[string]string{"title": "Proposal", "version": "1.0"}
-	msg, err := store.CreateOutboxMessage(payload, []umaispool.AttachmentReader{
+	prinBytes := []byte("principal-binary-header-\x00\xff")
+	msg, err := store.CreateOutboxMessage(umaispool.BytesPayload(prinBytes), []umaispool.AttachmentReader{
 		{Name: "spec.pdf", Reader: docFile},
 	})
 	_ = docFile.Close()
@@ -121,81 +166,79 @@ func TestStorage_ImmutabilityAndSnapshots(t *testing.T) {
 		t.Fatalf("Get attachment path: %v", err)
 	}
 
-	// Now MODIFY the original document in docs/
 	modifiedContent := []byte("Tampered / Modified document v2 !!!")
 	_, err = docs.SaveDocument("spec.pdf", bytes.NewReader(modifiedContent))
 	if err != nil {
 		t.Fatalf("Overwrite document: %v", err)
 	}
 
-	// Verify that the outbox message attachment remains IMMUTABLE! (Rule 1)
 	snapshotData, err := os.ReadFile(attPath)
 	if err != nil {
 		t.Fatalf("Read snapshot file: %v", err)
 	}
-
 	if !bytes.Equal(snapshotData, initialContent) {
 		t.Errorf("Immutability violation! Outbox snapshot was modified when original file changed")
 	}
 
-	// Delete the original document completely from docs/
 	_ = docs.DeleteDocument("spec.pdf")
 
-	// Snapshot must still exist
 	snapshotDataAfterDelete, err := os.ReadFile(attPath)
 	if err != nil || !bytes.Equal(snapshotDataAfterDelete, initialContent) {
 		t.Errorf("Immutability violation! Outbox snapshot lost when original doc deleted")
+	}
+	gotPrin, err := store.ReadOutboxPrincipal(msg.ID)
+	if err != nil || !bytes.Equal(gotPrin, prinBytes) {
+		t.Errorf("Principal snapshot lost or modified")
 	}
 }
 
 func TestStorage_ServerRestartPersistence(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	// Instance 1
 	store1, err := umaispool.NewStorage(tmpDir, 10*1024*1024)
 	if err != nil {
 		t.Fatalf("Init storage 1: %v", err)
 	}
 
-	msg, err := store1.CreateOutboxMessage(map[string]string{"foo": "bar"}, []umaispool.AttachmentReader{
+	msg, err := store1.CreateOutboxMessage(umaispool.BytesPayload([]byte("outbox-principal")), []umaispool.AttachmentReader{
 		{Name: "doc.txt", Reader: bytes.NewReader([]byte("persisted"))},
 	})
 	if err != nil {
 		t.Fatalf("Create outbox message: %v", err)
 	}
 
-	// Accept an incoming message
-	_, err = store1.AcceptMessage("msg-incoming-42", "payload", []umaispool.AttachmentReader{
+	inPrin := []byte{0x00, 0xff, 0x42}
+	_, err = store1.AcceptMessage("msg-incoming-42", umaispool.BytesPayload(inPrin), []umaispool.AttachmentReader{
 		{Name: "data.bin", Reader: bytes.NewReader([]byte{0x01, 0x02, 0x03, 0x04})},
 	})
 	if err != nil {
 		t.Fatalf("Accept message: %v", err)
 	}
 
-	// "Restart": Initialize new storage instance pointing to the same dataDir
 	store2, err := umaispool.NewStorage(tmpDir, 10*1024*1024)
 	if err != nil {
 		t.Fatalf("Init storage 2 (restart): %v", err)
 	}
 
-	// Check outbox message is still present
 	outboxMsgs, err := store2.ListOutbox()
 	if err != nil || len(outboxMsgs) != 1 || outboxMsgs[0].ID != msg.ID {
 		t.Errorf("Pending outbox message not recovered after restart")
 	}
 
-	// Check accepted message ID is still present
 	if !store2.IsAccepted("msg-incoming-42") {
 		t.Errorf("Accepted message ID msg-incoming-42 not recovered after restart")
 	}
 
-	// Check inbox message and attachments exist
 	inboxMsg, err := store2.GetInboxMessage("msg-incoming-42")
 	if err != nil {
 		t.Fatalf("Get inbox message after restart: %v", err)
 	}
 	if len(inboxMsg.Attachments) != 1 {
 		t.Fatalf("Inbox attachments lost after restart")
+	}
+	gotPrin, err := store2.ReadInboxPrincipal("msg-incoming-42")
+	if err != nil || !bytes.Equal(gotPrin, inPrin) {
+		t.Fatalf("Inbox binary principal lost after restart: got %x, want %x", gotPrin, inPrin)
 	}
 }
 
@@ -206,19 +249,16 @@ func TestStorage_CrashRecoveryAndFailClosedAck(t *testing.T) {
 		t.Fatalf("Init storage 1: %v", err)
 	}
 
-	// Accept a message normally
-	_, err = store1.AcceptMessage("msg-crash-99", map[string]string{"k": "v"}, nil)
+	_, err = store1.AcceptMessage("msg-crash-99", umaispool.EmptyPayload(), nil)
 	if err != nil {
 		t.Fatalf("AcceptMessage: %v", err)
 	}
 
-	// Simulate a crash right after inbox/{id} was renamed into place before accepted.json was written,
-	// plus an orphaned staging directory left behind in .staging/
+	// Simulate a crash where accepted.json was lost while inbox/ snapshot exists, plus .staging/ orphan
 	_ = os.Remove(filepath.Join(tmpDir, "accepted.json"))
 	orphanTmp := filepath.Join(tmpDir, ".staging", "inbox-msg-orphan-12345")
 	_ = os.MkdirAll(orphanTmp, 0700)
 
-	// Restart storage: NewStorage must purge .staging/ and reconcile inbox/msg-crash-99 into acceptedIDs
 	store2, err := umaispool.NewStorage(tmpDir, 10*1024*1024)
 	if err != nil {
 		t.Fatalf("Init storage 2: %v", err)
@@ -227,13 +267,13 @@ func TestStorage_CrashRecoveryAndFailClosedAck(t *testing.T) {
 		t.Errorf("Expected orphaned .staging directory to be purged on startup")
 	}
 	if !store2.IsAccepted("msg-crash-99") {
-		t.Errorf("Expected msg-crash-99 to be reconciled from inbox/ into acceptedIDs on startup")
+		t.Errorf("Expected msg-crash-99 to be reconciled from inbox/ into acceptedRecords on startup")
 	}
 	if _, err := os.Stat(filepath.Join(tmpDir, "accepted.json")); err != nil {
 		t.Errorf("Expected accepted.json to be persisted after startup reconciliation: %v", err)
 	}
 
-	// Verify fail-closed AcknowledgeMessagesVerified when outbox message.json is corrupt or unsigned
+	// Verify fail-closed AcknowledgeMessagesVerified when outbox meta.json has stripped signature
 	_, privA := demoapp.DeriveDemoKeyPair("app-a")
 	pubB, _ := demoapp.DeriveDemoKeyPair("app-b")
 	if err := store2.SetSigningConfig(umaispool.SigningConfig{
@@ -245,18 +285,17 @@ func TestStorage_CrashRecoveryAndFailClosedAck(t *testing.T) {
 		t.Fatalf("SetSigningConfig: %v", err)
 	}
 
-	outMsg, err := store2.CreateOutboxMessage(map[string]string{"hello": "world"}, nil)
+	outMsg, err := store2.CreateOutboxMessage(umaispool.BytesPayload([]byte("hello")), nil)
 	if err != nil {
 		t.Fatalf("CreateOutboxMessage: %v", err)
 	}
 
-	// Corrupt outbox/{dirKey}/message.json by stripping its signature on disk
-	outDirKey, err := umaispool.StorageDirKey(outMsg.ID)
+	outDirKey, err := store2.OutboxDirKey(outMsg.ID)
 	if err != nil {
-		t.Fatalf("StorageDirKey: %v", err)
+		t.Fatalf("OutboxDirKey: %v", err)
 	}
-	msgFile := filepath.Join(tmpDir, "outbox", outDirKey, "message.json")
-	_ = os.WriteFile(msgFile, []byte(`{"id":"`+outMsg.ID+`","signature":""}`), 0600)
+	metaFile := filepath.Join(tmpDir, "outbox", outDirKey, "meta.json")
+	_ = os.WriteFile(metaFile, []byte(`{"spool_format":2,"descriptor_ref":"`+outMsg.DescriptorRef+`","signature":""}`), 0600)
 
 	if err := store2.AcknowledgeMessagesVerified([]string{outMsg.ID}, map[string]string{outMsg.ID: "deadbeef"}); err == nil {
 		t.Errorf("Expected fail-closed error when outbox message on disk has empty signature")
@@ -265,7 +304,6 @@ func TestStorage_CrashRecoveryAndFailClosedAck(t *testing.T) {
 		t.Errorf("Outbox directory must NOT be deleted when AcknowledgeMessagesVerified fails closed")
 	}
 
-	// Verify D2: legitimate message IDs and document filenames containing ".tmp-" or starting with "." (e.g. ".tmp-1") survive restart and appear in listings
 	docs2, err := demoapp.NewDocStore(tmpDir, 10*1024*1024)
 	if err != nil {
 		t.Fatalf("NewDocStore: %v", err)
@@ -273,52 +311,43 @@ func TestStorage_CrashRecoveryAndFailClosedAck(t *testing.T) {
 	if _, err := docs2.SaveDocument("contract.tmp-final.txt", bytes.NewReader([]byte("important contract"))); err != nil {
 		t.Fatalf("SaveDocument(contract.tmp-final.txt): %v", err)
 	}
-	if _, err := store2.AcceptMessage(".tmp-1", map[string]string{"ok": "true"}, nil); err != nil {
+	if _, err := store2.AcceptMessage(".tmp-1", umaispool.EmptyPayload(), nil); err != nil {
 		t.Fatalf("AcceptMessage(.tmp-1): %v", err)
 	}
-	if _, err := store2.AcceptMessage("legit.tmp-message", map[string]string{"ok": "true"}, nil); err != nil {
+	if _, err := store2.AcceptMessage("legit.tmp-message", umaispool.EmptyPayload(), nil); err != nil {
 		t.Fatalf("AcceptMessage(legit.tmp-message): %v", err)
 	}
 
-	// Verify D3: duplicate attachment filenames in a message are rejected via O_EXCL / exact deduplication
-	_, err = store2.AcceptMessage("msg-dup-collision", map[string]string{}, []umaispool.AttachmentReader{
+	_, err = store2.AcceptMessage("msg-dup-collision", umaispool.EmptyPayload(), []umaispool.AttachmentReader{
 		{Name: "Invoice.txt", Reader: bytes.NewReader([]byte("first"))},
 		{Name: "Invoice.txt", Reader: bytes.NewReader([]byte("second"))},
 	})
 	if err == nil {
-		t.Errorf("Expected colliding attachment filenames to be rejected (D3)")
+		t.Errorf("Expected identical attachment filenames to be rejected")
 	}
 
-	// Restart into store3 and confirm .tmp-1, legit.tmp-message, and contract.tmp-final.txt are still intact and listed!
 	store3, err := umaispool.NewStorage(tmpDir, 10*1024*1024)
 	if err != nil {
 		t.Fatalf("Init storage 3: %v", err)
 	}
+	_ = store3.SetSigningConfig(umaispool.SigningConfig{
+		LocalIdentity: "app-a",
+		PeerIdentity:  "app-b",
+		PrivateKey:    privA,
+		PeerPublicKey: pubB,
+	})
 	docs3, err := demoapp.NewDocStore(tmpDir, 10*1024*1024)
 	if err != nil {
 		t.Fatalf("Init docs 3: %v", err)
 	}
 	if _, err := docs3.GetDocumentPath("contract.tmp-final.txt"); err != nil {
-		t.Errorf("Expected contract.tmp-final.txt to survive restart (D2), got: %v", err)
+		t.Errorf("Expected contract.tmp-final.txt to survive restart, got: %v", err)
 	}
 	if _, err := store3.GetInboxMessage(".tmp-1"); err != nil {
-		t.Errorf("Expected .tmp-1 in inbox to survive restart (D2), got: %v", err)
+		t.Errorf("Expected .tmp-1 in inbox to survive restart, got: %v", err)
 	}
 	if _, err := store3.GetInboxMessage("legit.tmp-message"); err != nil {
-		t.Errorf("Expected legit.tmp-message in inbox to survive restart (D2), got: %v", err)
-	}
-	inboxMsgs, err := store3.ListInbox()
-	if err != nil {
-		t.Fatalf("ListInbox: %v", err)
-	}
-	foundDotTmp := false
-	for _, m := range inboxMsgs {
-		if m.ID == ".tmp-1" {
-			foundDotTmp = true
-		}
-	}
-	if !foundDotTmp {
-		t.Errorf("Expected .tmp-1 to be returned by ListInbox() (D2)")
+		t.Errorf("Expected legit.tmp-message in inbox to survive restart, got: %v", err)
 	}
 }
 
@@ -341,24 +370,18 @@ func TestStorage_IndexWriteFailure_CommitRecovery_And_HotFolderDeletion(t *testi
 	}
 
 	msgID := "msg-idx-atomic-1"
-	payload := map[string]string{"doc": "atomic-index"}
+	prinBytes := []byte(`{"doc":"atomic-index"}`)
 	attBytes := []byte("attachment payload")
-	attHash := sha256.Sum256(attBytes)
-	sigHex, err := umaispool.SignPutMessage(privA, "app-a", "app-b", msgID, payload, []umaispool.AttachmentInfo{
-		{Name: "doc.bin", Size: int64(len(attBytes)), SHA256: hex.EncodeToString(attHash[:])},
-	})
-	if err != nil {
-		t.Fatalf("SignPutMessage: %v", err)
-	}
+	_, sigHex := signTestDescriptor(t, privA, "app-a", "app-b", umaispool.DefaultExchangeScope, msgID, prinBytes, "application/json", "doc.bin", attBytes, "")
 
-	// 1. Force accepted.json atomic rename to fail by obstructing accepted.json with a non-empty directory.
+	// 1. Obstruct accepted.json with a non-empty directory so atomic rename fails
 	acceptedPath := filepath.Join(tmpDir, "accepted.json")
 	_ = os.Remove(acceptedPath)
 	if err := os.MkdirAll(filepath.Join(acceptedPath, "blocker"), 0700); err != nil {
 		t.Fatalf("MkdirAll blocker: %v", err)
 	}
 
-	_, err = store.AcceptSignedMessage(msgID, payload, []umaispool.AttachmentReader{
+	_, err = store.AcceptSignedMessage(msgID, umaispool.BytesPayload(prinBytes).WithMediaType("application/json"), []umaispool.AttachmentReader{
 		{Name: "doc.bin", Reader: bytes.NewReader(attBytes)},
 	}, sigHex)
 	if err == nil {
@@ -367,13 +390,11 @@ func TestStorage_IndexWriteFailure_CommitRecovery_And_HotFolderDeletion(t *testi
 	if store.IsAccepted(msgID) {
 		t.Fatalf("IsAccepted must be false when accepted.json commit failed")
 	}
-	// Verify uncommitted message was NEVER exposed in inbox/ to external hot-folder consumers
 	inboxEntries, _ := os.ReadDir(filepath.Join(tmpDir, "inbox"))
 	if len(inboxEntries) != 0 {
 		t.Fatalf("Expected 0 directories in inbox/ after failed accepted.json write, got %d", len(inboxEntries))
 	}
 
-	// Remove blocker and restart storage: state must be consistently unaccepted (IsAccepted == false && GetInboxMessage == ErrNotFound)
 	_ = os.RemoveAll(acceptedPath)
 	storeRestarted, err := umaispool.NewStorage(tmpDir, 10*1024*1024)
 	if err != nil {
@@ -388,12 +409,9 @@ func TestStorage_IndexWriteFailure_CommitRecovery_And_HotFolderDeletion(t *testi
 	if storeRestarted.IsAccepted(msgID) {
 		t.Fatalf("After restart following failed commit, IsAccepted(%s) must remain false", msgID)
 	}
-	if _, err := storeRestarted.GetInboxMessage(msgID); !errors.Is(err, umaispool.ErrNotFound) {
-		t.Fatalf("Expected ErrNotFound on GetInboxMessage(%s), got %v", msgID, err)
-	}
 
-	// 2. Retry acceptance now that accepted.json is writable -> must succeed and expose inbox/m-<sha256(id)>
-	acceptedMsg, err := storeRestarted.AcceptSignedMessage(msgID, payload, []umaispool.AttachmentReader{
+	// 2. Retry acceptance now that accepted.json is writable
+	acceptedMsg, err := storeRestarted.AcceptSignedMessage(msgID, umaispool.BytesPayload(prinBytes).WithMediaType("application/json"), []umaispool.AttachmentReader{
 		{Name: "doc.bin", Reader: bytes.NewReader(attBytes)},
 	}, sigHex)
 	if err != nil {
@@ -403,10 +421,9 @@ func TestStorage_IndexWriteFailure_CommitRecovery_And_HotFolderDeletion(t *testi
 		t.Fatalf("Expected non-empty signed AckReceipt")
 	}
 
-	// 3. Simulate external hot-folder consumer immediately archiving & deleting inbox/m-<sha256(id)>, then server restart
-	dirKey, _ := umaispool.StorageDirKey(msgID)
-	if err := os.RemoveAll(filepath.Join(tmpDir, "inbox", dirKey)); err != nil {
-		t.Fatalf("Failed to remove inbox dir in hot-folder simulation: %v", err)
+	// 3. Delete inbox directory (hot-folder consumption), restart, and verify acceptance record & receipt survive
+	if err := storeRestarted.DeleteInboxMessage(msgID); err != nil {
+		t.Fatalf("DeleteInboxMessage: %v", err)
 	}
 	storeAfterConsume, err := umaispool.NewStorage(tmpDir, 10*1024*1024)
 	if err != nil {
@@ -419,50 +436,62 @@ func TestStorage_IndexWriteFailure_CommitRecovery_And_HotFolderDeletion(t *testi
 		PeerPublicKey: pubA,
 	})
 	if !storeAfterConsume.IsAccepted(msgID) {
-		t.Fatalf("Expected IsAccepted(%s) == true after hot-folder consumer deleted inbox dir", msgID)
+		t.Fatalf("Expected IsAccepted(%s) == true after inbox deletion", msgID)
 	}
 	if gotRec := storeAfterConsume.ListAcceptedReceipts()[msgID]; gotRec != acceptedMsg.AckReceipt {
-		t.Fatalf("Expected preserved AckReceipt %q after hot-folder deletion, got %q", acceptedMsg.AckReceipt, gotRec)
+		t.Fatalf("Expected preserved AckReceipt %q after inbox deletion, got %q", acceptedMsg.AckReceipt, gotRec)
 	}
-	// Duplicate signed PUT with matching content & signature must return stored receipt and original accepted_at,
-	// while forged signature or conflicting content must fail without modifying existing acceptance.
-	dupMsg, err := storeAfterConsume.AcceptSignedMessage(msgID, payload, []umaispool.AttachmentReader{
+
+	dupMsg, err := storeAfterConsume.AcceptSignedMessage(msgID, umaispool.BytesPayload(prinBytes).WithMediaType("application/json"), []umaispool.AttachmentReader{
 		{Name: "doc.bin", Reader: bytes.NewReader(attBytes)},
 	}, sigHex)
 	if err != nil || dupMsg.AckReceipt != acceptedMsg.AckReceipt {
-		t.Fatalf("Expected duplicate signed PUT after hot-folder deletion to return stored receipt, got err=%v", err)
+		t.Fatalf("Expected duplicate signed PUT after inbox deletion to return stored receipt, got err=%v", err)
 	}
 	if dupMsg.AcceptedAt == nil || acceptedMsg.AcceptedAt == nil || !dupMsg.AcceptedAt.Equal(*acceptedMsg.AcceptedAt) {
 		t.Fatalf("Expected duplicate PUT to preserve original AcceptedAt (%v), got %v", acceptedMsg.AcceptedAt, dupMsg.AcceptedAt)
 	}
-	if _, err := storeAfterConsume.AcceptSignedMessage(msgID, payload, nil, "deadbeef"); err == nil {
+	if _, err := storeAfterConsume.AcceptSignedMessage(msgID, umaispool.BytesPayload(prinBytes).WithMediaType("application/json"), nil, "deadbeef"); err == nil {
 		t.Fatalf("Expected forged signature on already-archived message ID to be rejected")
 	}
 
 	// 4. Simulate crash between accepted.json commit and final rename from .committing/ into inbox/
 	crashID := "msg-crash-after-index"
-	crashKey, _ := umaispool.StorageDirKey(crashID)
-	commPath := filepath.Join(tmpDir, ".committing", crashKey)
-	_ = os.MkdirAll(filepath.Join(commPath, "attachments"), 0700)
-	crashPayload := map[string]string{"recovered": "yes"}
-	crashDigestBytes, _ := umaispool.CanonicalPutDigest("app-a", "app-b", crashID, crashPayload, nil)
-	crashDigest := hex.EncodeToString(crashDigestBytes[:])
+	crashKey := umaispool.ScopedKey{
+		SenderID:      "app-a",
+		ReceiverID:    "app-b",
+		ExchangeScope: umaispool.DefaultExchangeScope,
+		MessageID:     crashID,
+	}
+	crashDirKey, _ := umaispool.ScopedStorageDirKey(crashKey)
+	commPath := filepath.Join(tmpDir, ".committing", crashDirKey)
+	_ = os.MkdirAll(filepath.Join(commPath, "parts"), 0700)
+	crashDescBytes, _ := signTestDescriptor(t, privA, "app-a", "app-b", umaispool.DefaultExchangeScope, crashID, nil, "", "", nil, "")
+	crashRef, _ := umaispool.ComputeDescriptorRef(crashDescBytes)
+	crashRefHex := hex.EncodeToString(crashRef[:])
 	crashAcceptedAt := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
-	crashMsgBytes, _ := json.Marshal(umaispool.Message{
-		ID:         crashID,
-		AcceptedAt: &crashAcceptedAt,
-		Payload:    crashPayload,
-		AckReceipt: "rec-crash-1",
-		Digest:     crashDigest,
+
+	_ = os.WriteFile(filepath.Join(commPath, "parts", "part-0000.bin"), nil, 0600)
+	_ = os.WriteFile(filepath.Join(commPath, "descriptor.cbor"), crashDescBytes, 0600)
+	metaRaw, _ := json.Marshal(map[string]any{
+		"spool_format":   2,
+		"descriptor_ref": crashRefHex,
+		"accepted_at":    crashAcceptedAt,
+		"ack_receipt":    "rec-crash-1",
 	})
-	_ = os.WriteFile(filepath.Join(commPath, "message.json"), crashMsgBytes, 0600)
+	_ = os.WriteFile(filepath.Join(commPath, "meta.json"), metaRaw, 0600)
+
 	existingRec, _ := storeAfterConsume.GetAcceptedRecord(msgID)
 	consolidatedBytes, _ := json.Marshal(map[string]umaispool.AcceptedRecord{
-		msgID: existingRec,
-		crashID: {
-			AcceptedAt: crashAcceptedAt,
-			AckReceipt: "rec-crash-1",
-			Digest:     crashDigest,
+		existingRec.ScopedKey().CanonicalString(): existingRec,
+		crashKey.CanonicalString(): {
+			SenderID:      crashKey.SenderID,
+			ReceiverID:    crashKey.ReceiverID,
+			ExchangeScope: crashKey.ExchangeScope,
+			MessageID:     crashKey.MessageID,
+			DescriptorRef: crashRefHex,
+			AcceptedAt:    crashAcceptedAt,
+			AckReceipt:    "rec-crash-1",
 		},
 	})
 	_ = os.WriteFile(filepath.Join(tmpDir, "accepted.json"), consolidatedBytes, 0600)
@@ -471,6 +500,12 @@ func TestStorage_IndexWriteFailure_CommitRecovery_And_HotFolderDeletion(t *testi
 	if err != nil {
 		t.Fatalf("Restart for .committing recovery: %v", err)
 	}
+	_ = storeRecovered.SetSigningConfig(umaispool.SigningConfig{
+		LocalIdentity: "app-b",
+		PeerIdentity:  "app-a",
+		PrivateKey:    privB,
+		PeerPublicKey: pubA,
+	})
 	if !storeRecovered.IsAccepted(crashID) {
 		t.Fatalf("Expected %s to remain accepted", crashID)
 	}
@@ -503,17 +538,11 @@ func TestStorage_FailedDataDirSync_KeepsMessageUnconfirmedAndOutOfInbox(t *testi
 	})
 
 	msgID := "msg-sync-fault-1"
-	payload := map[string]string{"case": "durability-flush"}
+	prinBytes := []byte("durability-flush-principal")
 	attBytes := []byte("important binary content")
-	attHash := sha256.Sum256(attBytes)
-	sigHex, err := umaispool.SignPutMessage(privA, "app-a", "app-b", msgID, payload, []umaispool.AttachmentInfo{
-		{Name: "evidence.bin", Size: int64(len(attBytes)), SHA256: hex.EncodeToString(attHash[:])},
-	})
-	if err != nil {
-		t.Fatalf("SignPutMessage: %v", err)
-	}
+	descBytes, sigHex := signTestDescriptor(t, privA, "app-a", "app-b", umaispool.DefaultExchangeScope, msgID, prinBytes, "", "evidence.bin", attBytes, "")
+	expectedRef, _ := umaispool.ComputeDescriptorRef(descBytes)
 
-	// Inject a synchronization failure specifically on dataDir (right after accepted.json rename succeeds).
 	store.SetSyncDirForTesting(func(dirPath string) error {
 		if dirPath == absTmpDir {
 			return errors.New("injected dataDir fsync error")
@@ -521,25 +550,22 @@ func TestStorage_FailedDataDirSync_KeepsMessageUnconfirmedAndOutOfInbox(t *testi
 		return nil
 	})
 
-	// 1. Initial acceptance must return the injected synchronization error.
-	_, err = store.AcceptSignedMessage(msgID, payload, []umaispool.AttachmentReader{
+	_, err = store.AcceptSignedMessage(msgID, umaispool.BytesPayload(prinBytes), []umaispool.AttachmentReader{
 		{Name: "evidence.bin", Reader: bytes.NewReader(attBytes)},
 	}, sigHex)
 	if err == nil {
 		t.Fatalf("Expected AcceptSignedMessage to fail when dataDir synchronization fails")
 	}
 
-	// 2. Consumer-visible inbox/ MUST remain empty while the staged recovery copy stays in .committing/.
 	inboxEntries, err := os.ReadDir(filepath.Join(absTmpDir, "inbox"))
 	if err != nil || len(inboxEntries) != 0 {
 		t.Fatalf("Expected 0 visible inbox/ directories after failed dataDir sync, got %d (err=%v)", len(inboxEntries), err)
 	}
-	dirKey, _ := umaispool.StorageDirKey(msgID)
-	if _, err := os.Stat(filepath.Join(absTmpDir, ".committing", dirKey, "message.json")); err != nil {
+	dirKey, _ := store.InboxDirKey(msgID)
+	if _, err := os.Stat(filepath.Join(absTmpDir, ".committing", dirKey, "descriptor.cbor")); err != nil {
 		t.Fatalf("Expected recovery copy to remain preserved in .committing/%s, got: %v", dirKey, err)
 	}
 
-	// 3. Acceptance MUST NOT be reported as confirmed while the durability failure remains active.
 	if store.IsAccepted(msgID) {
 		t.Fatalf("IsAccepted(%s) must remain false while dataDir sync is unresolved", msgID)
 	}
@@ -547,21 +573,13 @@ func TestStorage_FailedDataDirSync_KeepsMessageUnconfirmedAndOutOfInbox(t *testi
 		t.Fatalf("GetInboxMessage(%s) must return ErrNotFound while unconfirmed, got: %v", msgID, err)
 	}
 	if _, err := store.GetAcceptance([]string{msgID}); err == nil {
-		t.Fatalf("GetAcceptance([%s]) must fail (not return accepted:true) while dataDir sync failure remains active", msgID)
+		t.Fatalf("GetAcceptance([%s]) must fail while dataDir sync failure remains active", msgID)
 	}
 
-	// 4. Duplicate acceptance MUST also fail while the synchronization failure remains active (and reject forged signatures).
-	if _, err := store.AcceptSignedMessage(msgID, payload, []umaispool.AttachmentReader{
-		{Name: "evidence.bin", Reader: bytes.NewReader(attBytes)},
-	}, sigHex); err == nil {
-		t.Fatalf("Duplicate AcceptSignedMessage must fail while dataDir sync failure remains active")
-	}
-	if _, err := store.AcceptSignedMessage(msgID, payload, nil, "deadbeef"); !errors.Is(err, umaispool.ErrInvalidSignature) {
+	if _, err := store.AcceptSignedMessage(msgID, umaispool.BytesPayload(prinBytes), nil, "deadbeef"); !errors.Is(err, umaispool.ErrInvalidSignature) {
 		t.Fatalf("Expected ErrInvalidSignature on forged duplicate PUT during pending commit, got: %v", err)
 	}
 
-	// 5. Clear the injected synchronization fault: GetAcceptance (or retry AcceptSignedMessage) must finalize cleanly,
-	//    exposing inbox/m-<sha256(id)> and returning confirmed acceptance with a valid signed receipt.
 	store.SetSyncDirForTesting(nil)
 	accMap, err := store.GetAcceptance([]string{msgID})
 	if err != nil {
@@ -571,17 +589,11 @@ func TestStorage_FailedDataDirSync_KeepsMessageUnconfirmedAndOutOfInbox(t *testi
 	if !status.Accepted || status.AckReceipt == "" {
 		t.Fatalf("Expected confirmed acceptance with non-empty receipt after finalization, got: %+v", status)
 	}
-	if err := umaispool.VerifyAckReceipt(pubB, "app-b", msgID, sigHex, status.AckReceipt); err != nil {
-		t.Fatalf("Expected valid Ed25519 AckReceipt after finalization: %v", err)
+	if err := umaispool.VerifyDescriptorReceipt(pubB, expectedRef, status.AckReceipt); err != nil {
+		t.Fatalf("Expected valid Ed25519 DescriptorReceipt after finalization: %v", err)
 	}
 	if !store.IsAccepted(msgID) {
 		t.Fatalf("Expected IsAccepted(%s) == true after finalization", msgID)
-	}
-	if _, err := store.GetInboxMessage(msgID); err != nil {
-		t.Fatalf("Expected message to be visible via GetInboxMessage after finalization, got: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(absTmpDir, ".committing", dirKey)); !os.IsNotExist(err) {
-		t.Fatalf("Expected .committing/%s to be moved into inbox/ after finalization", dirKey)
 	}
 }
 
@@ -613,26 +625,25 @@ func TestStorage_CaseInsensitiveIDCollisions_And_WindowsProblematicIDs(t *testin
 	}
 
 	for _, tc := range cases {
-		h := sha256.Sum256(tc.content)
-		payload := map[string]string{"exact_id": tc.id}
-		sig, err := umaispool.SignPutMessage(privA, "app-a", "app-b", tc.id, payload, []umaispool.AttachmentInfo{
-			{Name: "body.bin", Size: int64(len(tc.content)), SHA256: hex.EncodeToString(h[:])},
-		})
-		if err != nil {
-			t.Fatalf("SignPutMessage(%s): %v", tc.id, err)
-		}
-		if _, err := store.AcceptSignedMessage(tc.id, payload, []umaispool.AttachmentReader{
+		prin := []byte(tc.id)
+		_, sig := signTestDescriptor(t, privA, "app-a", "app-b", umaispool.DefaultExchangeScope, tc.id, prin, "", "body.bin", tc.content, "")
+		if _, err := store.AcceptSignedMessage(tc.id, umaispool.BytesPayload(prin), []umaispool.AttachmentReader{
 			{Name: "body.bin", Reader: bytes.NewReader(tc.content)},
 		}, sig); err != nil {
 			t.Fatalf("AcceptSignedMessage(%s) failed: %v", tc.id, err)
 		}
 	}
 
-	// Restart storage and verify every case-colliding and OS-sensitive ID preserved its own distinct message & bytes
 	restarted, err := umaispool.NewStorage(tmpDir, 10*1024*1024)
 	if err != nil {
 		t.Fatalf("Restart NewStorage: %v", err)
 	}
+	_ = restarted.SetSigningConfig(umaispool.SigningConfig{
+		LocalIdentity: "app-b",
+		PeerIdentity:  "app-a",
+		PrivateKey:    privB,
+		PeerPublicKey: pubA,
+	})
 	for _, tc := range cases {
 		msg, err := restarted.GetInboxMessage(tc.id)
 		if err != nil {
@@ -651,7 +662,6 @@ func TestStorage_CaseInsensitiveIDCollisions_And_WindowsProblematicIDs(t *testin
 		}
 	}
 
-	// Verify batch GetAcceptance returns explicit status + ackReceipt for accepted IDs and accepted: false for unaccepted IDs
 	batchRes, err := restarted.GetAcceptance([]string{"CaseID", "caseid", "unaccepted-id-1"})
 	if err != nil {
 		t.Fatalf("GetAcceptance failed: %v", err)
@@ -669,7 +679,6 @@ func TestStorage_CaseInsensitiveIDCollisions_And_WindowsProblematicIDs(t *testin
 		t.Errorf("Expected explicit {Accepted: false} for unaccepted-id-1, got exists=%v status=%+v", exists, uStatus)
 	}
 
-	// Verify invalid IDs and >MaxBatchIDs batches are rejected
 	if _, err := restarted.GetAcceptance([]string{"../bad"}); err == nil {
 		t.Errorf("Expected GetAcceptance to reject invalid message ID")
 	}

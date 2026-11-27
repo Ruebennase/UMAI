@@ -22,16 +22,23 @@ const (
 	MaxBatchIDs              = 1000
 	DefaultMaxUploadSize     = 100 * 1024 * 1024
 	OutboxLeaseDuration      = 15 * time.Second
+
+	formatFileName         = "format.json"
+	descriptorFileName     = "descriptor.cbor"
+	metaFileName           = "meta.json"
+	partsSubdirName        = "parts"
+	unsignedDefaultSender  = "umai:unsigned:sender"
+	unsignedDefaultReceive = "umai:unsigned:receiver"
 )
 
 var (
 	ErrNotFound              = errors.New("not found")
 	ErrInvalidID             = errors.New("invalid identifier")
 	ErrAlreadyAccepted       = errors.New("message already accepted")
-	ErrConflictingDuplicate  = errors.New("conflicting message content for already-accepted ID")
+	ErrConflictingDuplicate  = errors.New("conflicting message descriptor or content for already-accepted ID")
 	ErrInvalidAttachmentMeta = errors.New("invalid attachment_meta: must match uploaded attachments 1:1 without duplicates")
 	ErrTraversal             = errors.New("invalid file path / directory traversal detected")
-	ErrFileTooLarge          = errors.New("file exceeds maximum allowed size")
+	ErrFileTooLarge          = errors.New("part or file exceeds maximum allowed size")
 	ErrDuplicateAttachment   = errors.New("duplicate attachment filename in message")
 	ErrTooManyAttachments    = errors.New("too many attachments in message")
 	ErrTooManyIDs            = errors.New("batch exceeds maximum allowed message IDs")
@@ -39,36 +46,100 @@ var (
 	ErrAlreadyPublished      = errors.New("message ID already published in outbox")
 )
 
-const (
-	unsignedDigestSender   = "umai:unsigned:sender"
-	unsignedDigestReceiver = "umai:unsigned:receiver"
-)
+type spoolFormatMarker struct {
+	SpoolFormat int `json:"spool_format"`
+}
 
-// AttachmentInfo describes a binary attachment belonging to a message.
+type spoolMetaJSON struct {
+	SpoolFormat   int        `json:"spool_format"`
+	DescriptorRef string     `json:"descriptor_ref"`
+	CreatedAt     *time.Time `json:"created_at,omitempty"`
+	AcceptedAt    *time.Time `json:"accepted_at,omitempty"`
+	Signature     string     `json:"signature,omitempty"`
+	AckReceipt    string     `json:"ack_receipt,omitempty"`
+}
+
+// PartInfo summarizes the principal payload part of a stored message.
+type PartInfo struct {
+	Size        int64  `json:"size"`
+	DisplayName string `json:"display_name,omitempty"`
+	MediaType   string `json:"media_type,omitempty"`
+	SHA256      string `json:"sha256,omitempty"`
+}
+
+// AttachmentInfo summarizes a named attachment part of a stored message.
 type AttachmentInfo struct {
 	Name      string `json:"name"`
 	Size      int64  `json:"size"`
-	SHA256    string `json:"sha256"`
+	SHA256    string `json:"sha256,omitempty"`
 	MediaType string `json:"media_type,omitempty"`
 }
 
-// AcceptedRecord is the durable per-ID acceptance entry persisted in accepted.json.
+// AcceptedRecord is the durable scoped acceptance entry persisted in accepted.json.
 type AcceptedRecord struct {
-	AcceptedAt time.Time `json:"accepted_at"`
-	AckReceipt string    `json:"ack_receipt,omitempty"`
-	Digest     string    `json:"digest"`
+	SenderID      string    `json:"sender_id"`
+	ReceiverID    string    `json:"receiver_id"`
+	ExchangeScope string    `json:"exchange_scope"`
+	MessageID     string    `json:"message_id"`
+	DescriptorRef string    `json:"descriptor_ref"`
+	AcceptedAt    time.Time `json:"accepted_at"`
+	AckReceipt    string    `json:"ack_receipt,omitempty"`
 }
 
-// Message represents an immutable UMAI message stored in outbox or inbox.
+// ScopedKey returns the logical 4-tuple identity of r.
+func (r AcceptedRecord) ScopedKey() ScopedKey {
+	return ScopedKey{
+		SenderID:      r.SenderID,
+		ReceiverID:    r.ReceiverID,
+		ExchangeScope: r.ExchangeScope,
+		MessageID:     r.MessageID,
+	}
+}
+
+// Message represents an immutable UMAI 0.2 byte message stored in outbox or inbox.
+// Raw principal and attachment bytes live exclusively in parts/part-XXXX.bin on disk.
 type Message struct {
-	ID          string           `json:"id"`
-	CreatedAt   *time.Time       `json:"created_at,omitempty"`
-	AcceptedAt  *time.Time       `json:"accepted_at,omitempty"`
-	Payload     any              `json:"payload"`
-	Attachments []AttachmentInfo `json:"attachments"`
-	Signature   string           `json:"signature,omitempty"`
-	AckReceipt  string           `json:"ack_receipt,omitempty"`
-	Digest      string           `json:"digest,omitempty"`
+	ID                string           `json:"id"`
+	SenderID          string           `json:"sender_id"`
+	ReceiverID        string           `json:"receiver_id"`
+	ExchangeScope     string           `json:"exchange_scope"`
+	DescriptorRef     string           `json:"descriptor_ref"`
+	DescriptorBytes   []byte           `json:"-"`
+	Descriptor        Descriptor       `json:"-"`
+	TotalContentBytes int64            `json:"total_content_bytes"`
+	Principal         PartInfo         `json:"principal"`
+	Attachments       []AttachmentInfo `json:"attachments"`
+	CreatedAt         *time.Time       `json:"created_at,omitempty"`
+	AcceptedAt        *time.Time       `json:"accepted_at,omitempty"`
+	Signature         string           `json:"signature,omitempty"`
+	AckReceipt        string           `json:"ack_receipt,omitempty"`
+}
+
+// ScopedKey returns the logical 4-tuple identity of m.
+func (m *Message) ScopedKey() ScopedKey {
+	if m == nil {
+		return ScopedKey{}
+	}
+	return ScopedKey{
+		SenderID:      m.SenderID,
+		ReceiverID:    m.ReceiverID,
+		ExchangeScope: m.ExchangeScope,
+		MessageID:     m.ID,
+	}
+}
+
+// DescriptorRefBytes returns the 32-byte DescriptorRef of m.
+func (m *Message) DescriptorRefBytes() ([32]byte, error) {
+	if m == nil {
+		return [32]byte{}, ErrInvalidDescriptor
+	}
+	raw, err := hex.DecodeString(m.DescriptorRef)
+	if err != nil || len(raw) != 32 {
+		return [32]byte{}, ErrInvalidDescriptor
+	}
+	var out [32]byte
+	copy(out[:], raw)
+	return out, nil
 }
 
 // AttachmentReader encapsulates an attachment stream for outbox publication or inbox acceptance.
@@ -78,28 +149,51 @@ type AttachmentReader struct {
 	Reader    io.Reader
 }
 
-// SigningConfig configures the explicit local/peer logical identities and Ed25519 keys for a spool instance.
+// OutboxRequest configures outbox publication via Storage.CreateOutbox.
+type OutboxRequest struct {
+	ID              string // Optional; UUIDv4 generated if empty
+	SenderID        string // Optional; defaults to Storage LocalIdentity
+	ReceiverID      string // Optional; defaults to Storage PeerIdentity
+	ExchangeScope   string // Optional; defaults to Storage DefaultScope ("default")
+	Payload         PayloadSource
+	Attachments     []AttachmentReader
+	OmitPartDigests bool
+}
+
+// AckConfirmation binds an incoming ACK to both the ScopedKey and the exact published DescriptorRef.
+type AckConfirmation struct {
+	Key           ScopedKey
+	DescriptorRef [32]byte
+	AckReceipt    string
+}
+
+// LookupResult reports durable acceptance state for a ScopedKey.
+type LookupResult struct {
+	Accepted      bool       `json:"accepted"`
+	DescriptorRef [32]byte   `json:"-"`
+	DescriptorHex string     `json:"descriptor_ref,omitempty"`
+	AcceptedAt    *time.Time `json:"accepted_at,omitempty"`
+	AckReceipt    string     `json:"ack_receipt,omitempty"`
+}
+
+// AcceptanceStatus represents the HTTP JSON acceptance lookup entry for a message ID.
+type AcceptanceStatus struct {
+	Accepted      bool       `json:"accepted"`
+	DescriptorRef string     `json:"descriptor_ref,omitempty"`
+	AcceptedAt    *time.Time `json:"accepted_at,omitempty"`
+	AckReceipt    string     `json:"ack_receipt,omitempty"`
+}
+
+// SigningConfig configures explicit local/peer logical identities and Ed25519 keys for standalone object signing.
 type SigningConfig struct {
 	LocalIdentity string
 	PeerIdentity  string
+	ExchangeScope string // Optional; defaults to "default" when empty
 	PrivateKey    ed25519.PrivateKey
 	PeerPublicKey ed25519.PublicKey
 }
 
-// Storage manages immutable outbox snapshots, atomic inbox commits, and durable accepted ID records.
-//
-// Process Ownership & Directory Model:
-//   - A single spool server process per `dataDir` opens `Storage` and exclusively owns `.staging/`,
-//     `.committing/`, `accepted.json`, `inbox/` commits, and startup crash recovery.
-//   - External producers (see `Publish` and `cmd/umai-spool`) stage outgoing messages exclusively inside
-//     the producer-owned `prepare/` directory and atomically rename completed directories into `outbox/m-<sha256(id)>/`.
-//     Server startup (`NewStorage`) never purges or modifies `prepare/`.
-//   - Incoming commit sequence:
-//     1. Incoming files and message.json are written and fsynced in `.staging/`.
-//     2. The staged directory is atomically renamed to `.committing/m-<sha256(id)>/` (invisible to `inbox/` consumers).
-//     3. `accepted.json` (`id -> {accepted_at, ack_receipt, digest}`) is atomically updated and its parent directory (`dataDir`) is fsynced.
-//     4. Only AFTER both `accepted.json` and `dataDir` are durable on disk is `.committing/m-<sha256(id)>/` renamed
-//     into `inbox/m-<sha256(id)>/` and `inboxDir` fsynced, promoting the ID from `pendingCommits` to `acceptedRecords`.
+// Storage manages versioned UMAI 0.2 outbox snapshots, atomic inbox commits, and durable scoped acceptance records.
 type Storage struct {
 	mu                sync.RWMutex
 	dataDir           string
@@ -109,9 +203,10 @@ type Storage struct {
 	inboxDir          string
 	acceptedFile      string
 	maxUploadSize     int64
-	acceptedRecords   map[string]AcceptedRecord
-	pendingCommits    map[string]*Message
-	inFlightUntil     map[string]time.Time
+	defaultScope      string
+	acceptedRecords   map[string]AcceptedRecord // keyed by ScopedKey.CanonicalString()
+	pendingCommits    map[string]*Message       // keyed by ScopedKey.CanonicalString()
+	inFlightUntil     map[string]time.Time      // keyed by ScopedKey.CanonicalString()
 	syncDirFn         func(string) error
 	signingConfigured bool
 	localIdentity     string
@@ -121,8 +216,142 @@ type Storage struct {
 	peerPubKey        ed25519.PublicKey
 }
 
-// NewStorage initializes spool directories and recovers durable accepted message IDs.
+// EnsureSpoolDirV2 verifies that dataDir either already carries a valid format.json (spool_format = 2)
+// or is new/completely empty (in which case format.json is atomically initialized).
+// If dataDir is non-empty and lacks format.json (e.g. a legacy UMAI 0.1 directory or an unrelated directory)
+// or declares an unsupported spool_format, EnsureSpoolDirV2 stops before writing and returns a format error.
+func EnsureSpoolDirV2(dataDir string) error {
+	if strings.TrimSpace(dataDir) == "" {
+		return ErrMissingDataDir
+	}
+	absDataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return fmt.Errorf("resolving data directory: %w", err)
+	}
+	formatPath := filepath.Join(absDataDir, formatFileName)
+
+	fi, statErr := os.Stat(absDataDir)
+	if statErr == nil {
+		if !fi.IsDir() {
+			return fmt.Errorf("%w: %s is not a directory", ErrUnsupportedStoreFormat, absDataDir)
+		}
+		if ver, fErr := readFormatMarker(formatPath); fErr == nil {
+			if ver != SpoolFormatVersionV2 {
+				return fmt.Errorf("%w: got spool_format=%d, want %d", ErrUnsupportedStoreFormat, ver, SpoolFormatVersionV2)
+			}
+			return nil
+		} else if !errors.Is(fErr, os.ErrNotExist) {
+			return fErr
+		}
+
+		entries, rErr := os.ReadDir(absDataDir)
+		if rErr != nil {
+			return rErr
+		}
+		hasNonInitEntry := false
+		hasLegacyName := false
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, ".init-format-") && strings.HasSuffix(name, ".tmp") {
+				continue
+			}
+			hasNonInitEntry = true
+			switch name {
+			case "accepted.json", "outbox", "inbox", ".staging", ".committing", "prepare":
+				hasLegacyName = true
+			}
+		}
+		if hasNonInitEntry {
+			// Re-check format.json once in case a concurrent publisher finished initializing it microseconds ago.
+			if ver, fErr := readFormatMarker(formatPath); fErr == nil {
+				if ver != SpoolFormatVersionV2 {
+					return fmt.Errorf("%w: got spool_format=%d, want %d", ErrUnsupportedStoreFormat, ver, SpoolFormatVersionV2)
+				}
+				return nil
+			}
+			if hasLegacyName {
+				return fmt.Errorf("%w: %s", ErrLegacyStoreFormat, absDataDir)
+			}
+			return fmt.Errorf("%w: non-empty directory %s has no %s", ErrUnsupportedStoreFormat, absDataDir, formatFileName)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+
+	if err := os.MkdirAll(absDataDir, 0700); err != nil {
+		return fmt.Errorf("creating data directory %s: %w", absDataDir, err)
+	}
+	if ver, fErr := readFormatMarker(formatPath); fErr == nil {
+		if ver != SpoolFormatVersionV2 {
+			return fmt.Errorf("%w: got spool_format=%d, want %d", ErrUnsupportedStoreFormat, ver, SpoolFormatVersionV2)
+		}
+		return nil
+	}
+
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	tmpInit := filepath.Join(absDataDir, fmt.Sprintf(".init-format-%s.tmp", hex.EncodeToString(nonce[:])))
+	markerBytes := []byte("{\n  \"spool_format\": 2\n}\n")
+	f, err := os.OpenFile(tmpInit, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(markerBytes); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpInit)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpInit)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpInit)
+		return err
+	}
+	if err := os.Rename(tmpInit, formatPath); err != nil {
+		_ = os.Remove(tmpInit)
+		return err
+	}
+	if err := SyncDir(absDataDir); err != nil {
+		return err
+	}
+	ver, err := readFormatMarker(formatPath)
+	if err != nil {
+		return err
+	}
+	if ver != SpoolFormatVersionV2 {
+		return fmt.Errorf("%w: got spool_format=%d, want %d", ErrUnsupportedStoreFormat, ver, SpoolFormatVersionV2)
+	}
+	return nil
+}
+
+func readFormatMarker(formatPath string) (int, error) {
+	raw, err := os.ReadFile(formatPath)
+	if err != nil {
+		return 0, err
+	}
+	var marker spoolFormatMarker
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&marker); err != nil {
+		return 0, fmt.Errorf("%w: malformed %s: %v", ErrUnsupportedStoreFormat, formatFileName, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return 0, fmt.Errorf("%w: trailing data in %s", ErrUnsupportedStoreFormat, formatFileName)
+	}
+	return marker.SpoolFormat, nil
+}
+
+// NewStorage initializes a version 2 spool directory and recovers durable accepted message records.
 func NewStorage(dataDir string, maxUploadSize int64) (*Storage, error) {
+	if err := EnsureSpoolDirV2(dataDir); err != nil {
+		return nil, err
+	}
 	absDataDir, err := filepath.Abs(dataDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolving data directory: %w", err)
@@ -152,16 +381,16 @@ func NewStorage(dataDir string, maxUploadSize int64) (*Storage, error) {
 		inboxDir:        inboxDir,
 		acceptedFile:    acceptedFile,
 		maxUploadSize:   maxUploadSize,
+		defaultScope:    DefaultExchangeScope,
 		acceptedRecords: make(map[string]AcceptedRecord),
 		pendingCommits:  make(map[string]*Message),
 		inFlightUntil:   make(map[string]time.Time),
 		syncDirFn:       SyncDir,
 	}
 
-	if err := s.loadAcceptedIDs(); err != nil {
-		return nil, fmt.Errorf("loading accepted IDs: %w", err)
+	if err := s.loadAcceptedRecords(); err != nil {
+		return nil, fmt.Errorf("loading accepted records: %w", err)
 	}
-
 	return s, nil
 }
 
@@ -170,12 +399,30 @@ func (s *Storage) DataDir() string {
 	return s.dataDir
 }
 
-// MaxUploadSize returns the configured per-attachment byte limit.
+// MaxUploadSize returns the configured per-part byte limit.
 func (s *Storage) MaxUploadSize() int64 {
 	return s.maxUploadSize
 }
 
-// SetSyncDirForTesting overrides the directory-synchronization function (pass nil to restore default os.File.Sync).
+// DefaultScope returns the default bilateral exchange scope used by single-scope helpers.
+func (s *Storage) DefaultScope() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.defaultScope
+}
+
+// SetDefaultScope configures the default bilateral exchange scope for single-scope helpers.
+func (s *Storage) SetDefaultScope(scope string) error {
+	if err := ValidateExchangeScope(scope); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.defaultScope = scope
+	return nil
+}
+
+// SetSyncDirForTesting overrides the directory-synchronization function (pass nil to restore default SyncDir).
 func (s *Storage) SetSyncDirForTesting(fn func(string) error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -186,6 +433,15 @@ func (s *Storage) SetSyncDirForTesting(fn func(string) error) {
 	}
 }
 
+func (s *Storage) getSyncDirFn() func(string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.syncDirFn != nil {
+		return s.syncDirFn
+	}
+	return SyncDir
+}
+
 func (s *Storage) syncDirLocked(dirPath string) error {
 	if s.syncDirFn != nil {
 		return s.syncDirFn(dirPath)
@@ -193,15 +449,23 @@ func (s *Storage) syncDirLocked(dirPath string) error {
 	return SyncDir(dirPath)
 }
 
-// SetSigningConfig configures the explicit local and peer identities and Ed25519 keys.
+// SetSigningConfig configures explicit local and peer identities, optional default scope, and Ed25519 keys.
 func (s *Storage) SetSigningConfig(cfg SigningConfig) error {
-	localTrim := strings.TrimSpace(cfg.LocalIdentity)
-	peerTrim := strings.TrimSpace(cfg.PeerIdentity)
-	if localTrim == "" || peerTrim == "" {
-		return ErrMissingIdentity
+	if err := ValidateEndpointIdentity(cfg.LocalIdentity); err != nil {
+		return err
 	}
-	if localTrim != cfg.LocalIdentity || peerTrim != cfg.PeerIdentity || localTrim == peerTrim {
+	if err := ValidateEndpointIdentity(cfg.PeerIdentity); err != nil {
+		return err
+	}
+	if cfg.LocalIdentity == cfg.PeerIdentity {
 		return ErrInvalidIdentity
+	}
+	scope := s.DefaultScope()
+	if cfg.ExchangeScope != "" {
+		if err := ValidateExchangeScope(cfg.ExchangeScope); err != nil {
+			return err
+		}
+		scope = cfg.ExchangeScope
 	}
 	if len(cfg.PrivateKey) != ed25519.PrivateKeySize || len(cfg.PeerPublicKey) != ed25519.PublicKeySize {
 		return ErrSigningNotConfigured
@@ -216,42 +480,17 @@ func (s *Storage) SetSigningConfig(cfg SigningConfig) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.localIdentity = localTrim
-	s.peerIdentity = peerTrim
+	s.localIdentity = cfg.LocalIdentity
+	s.peerIdentity = cfg.PeerIdentity
+	s.defaultScope = scope
 	s.ownPubKey = ownPub
 	s.ownPrivKey = ownPriv
 	s.peerPubKey = peerPub
 	s.signingConfigured = true
-
-	// Backfill any recovered record whose Digest was empty at startup (before identities were configured).
-	for id, rec := range s.acceptedRecords {
-		if rec.Digest == "" {
-			if _, existing, err := s.resolveInboxDirLocked(id); err == nil && existing != nil {
-				if d, dErr := s.computeIncomingDigestLocked(id, existing.Payload, existing.Attachments); dErr == nil {
-					rec.Digest = d
-					s.acceptedRecords[id] = rec
-				}
-			}
-		}
-	}
 	return nil
 }
 
-func (s *Storage) computeIncomingDigestLocked(cleanID string, payload any, attInfos []AttachmentInfo) (string, error) {
-	sender := s.peerIdentity
-	receiver := s.localIdentity
-	if !s.signingConfigured {
-		sender = unsignedDigestSender
-		receiver = unsignedDigestReceiver
-	}
-	digest, err := CanonicalPutDigest(sender, receiver, cleanID, payload, attInfos)
-	if err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(digest[:]), nil
-}
-
-// HasSigningConfig reports whether explicit identities and Ed25519 signing/verification keys are configured.
+// HasSigningConfig reports whether explicit identities and Ed25519 keys are configured.
 func (s *Storage) HasSigningConfig() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -286,20 +525,68 @@ func (s *Storage) PeerPublicKeyHex() string {
 	return hex.EncodeToString(s.peerPubKey)
 }
 
-// StorageDirKey returns the collision-resistant internal directory key ("m-<sha256_hex>")
-// for a valid protocol Message ID, keeping protocol IDs independent of case-insensitive
-// or OS-reserved filesystem naming rules.
-func StorageDirKey(id string) (string, error) {
+func (s *Storage) defaultOutboxKeyLocked(cleanID string) ScopedKey {
+	sender := s.localIdentity
+	receiver := s.peerIdentity
+	if !s.signingConfigured {
+		if sender == "" {
+			sender = unsignedDefaultSender
+		}
+		if receiver == "" {
+			receiver = unsignedDefaultReceive
+		}
+	}
+	return ScopedKey{
+		SenderID:      sender,
+		ReceiverID:    receiver,
+		ExchangeScope: s.defaultScope,
+		MessageID:     cleanID,
+	}
+}
+
+func (s *Storage) defaultInboxKeyLocked(cleanID string) ScopedKey {
+	sender := s.peerIdentity
+	receiver := s.localIdentity
+	if !s.signingConfigured {
+		if sender == "" {
+			sender = unsignedDefaultSender
+		}
+		if receiver == "" {
+			receiver = unsignedDefaultReceive
+		}
+	}
+	return ScopedKey{
+		SenderID:      sender,
+		ReceiverID:    receiver,
+		ExchangeScope: s.defaultScope,
+		MessageID:     cleanID,
+	}
+}
+
+// OutboxDirKey returns the on-disk directory name ("m-<sha256_hex>") for an outbox message ID
+// under this Storage's default sender/receiver/scope context.
+func (s *Storage) OutboxDirKey(id string) (string, error) {
 	cleanID, err := SanitizeID(id)
 	if err != nil {
 		return "", err
 	}
-	return storageDirKey(cleanID), nil
+	s.mu.RLock()
+	k := s.defaultOutboxKeyLocked(cleanID)
+	s.mu.RUnlock()
+	return ScopedStorageDirKey(k)
 }
 
-func storageDirKey(cleanID string) string {
-	sum := sha256.Sum256([]byte(cleanID))
-	return "m-" + hex.EncodeToString(sum[:])
+// InboxDirKey returns the on-disk directory name ("m-<sha256_hex>") for an inbox message ID
+// under this Storage's default peer/local/scope context.
+func (s *Storage) InboxDirKey(id string) (string, error) {
+	cleanID, err := SanitizeID(id)
+	if err != nil {
+		return "", err
+	}
+	s.mu.RLock()
+	k := s.defaultInboxKeyLocked(cleanID)
+	s.mu.RUnlock()
+	return ScopedStorageDirKey(k)
 }
 
 // SanitizeFilename strips directory elements and keeps only a safe base filename (rejecting ".", "..", and ".DS_Store").
@@ -309,7 +596,7 @@ func SanitizeFilename(name string) (string, error) {
 		return "", ErrTraversal
 	}
 	clean := strings.Map(func(r rune) rune {
-		if r == 0 || r < 32 {
+		if r == 0 || r < 32 || r == 0x7f {
 			return -1
 		}
 		return r
@@ -324,11 +611,12 @@ func SanitizeFilename(name string) (string, error) {
 // 1..128 ASCII characters in [a-zA-Z0-9._-], excluding ".", "..", and any ".." sequence.
 func SanitizeID(id string) (string, error) {
 	clean := strings.TrimSpace(id)
-	if clean == "" || len(clean) > 128 || clean == "." || clean == ".." || strings.Contains(clean, "..") {
+	if clean == "" || len(clean) > MaxMessageIDBytes || clean == "." || clean == ".." || strings.Contains(clean, "..") {
 		return "", ErrInvalidID
 	}
-	for _, r := range clean {
-		if !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9') && r != '-' && r != '_' && r != '.' {
+	for i := 0; i < len(clean); i++ {
+		c := clean[i]
+		if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.' {
 			return "", ErrInvalidID
 		}
 	}
@@ -349,239 +637,516 @@ func SyncDir(dirPath string) error {
 	return closeErr
 }
 
-// GenerateMessageID generates a cryptographically random, globally unique message ID.
+// GenerateMessageID generates an RFC 9562 UUIDv4 string (36 lowercase ASCII characters, 122 random bits).
 func GenerateMessageID() string {
-	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	return fmt.Sprintf("msg-%d-%s", time.Now().UTC().UnixMilli(), hex.EncodeToString(b))
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant 10xx
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-func readMessageJSON(dirPath string) (*Message, error) {
-	data, err := os.ReadFile(filepath.Join(dirPath, "message.json"))
+func partFileName(partIndex int) string {
+	return fmt.Sprintf("part-%04d.bin", partIndex)
+}
+
+func writeNewSyncedFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func streamAndHashPart(dstPath string, src io.Reader, maxBytes int64, expectedLen *uint64, expectedSHA *[32]byte, computeDigest bool) (uint64, *[32]byte, error) {
+	if src == nil {
+		return 0, nil, ErrMissingPayload
+	}
+	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	needHash := computeDigest || expectedSHA != nil
+	var hasher io.Writer
+	var shaObj = sha256.New()
+	writer := io.Writer(f)
+	if needHash {
+		hasher = shaObj
+		writer = io.MultiWriter(f, hasher)
+	}
+
+	limit := maxBytes + 1
+	if expectedLen != nil && *expectedLen < uint64(maxBytes) {
+		limit = int64(*expectedLen) + 1
+	}
+	n, copyErr := io.Copy(writer, io.LimitReader(src, limit))
+	if copyErr != nil {
+		_ = f.Close()
+		return 0, nil, copyErr
+	}
+	if n > maxBytes || uint64(n) > MaxSafeContentBytes {
+		_ = f.Close()
+		return 0, nil, ErrFileTooLarge
+	}
+	if expectedLen != nil && uint64(n) != *expectedLen {
+		_ = f.Close()
+		return 0, nil, fmt.Errorf("%w: got %d bytes, expected %d", ErrLengthMismatch, n, *expectedLen)
+	}
+
+	var digestPtr *[32]byte
+	if needHash {
+		var sum [32]byte
+		shaObj.Sum(sum[:0])
+		if expectedSHA != nil && sum != *expectedSHA {
+			_ = f.Close()
+			return 0, nil, ErrDigestMismatch
+		}
+		if computeDigest || expectedSHA != nil {
+			digestPtr = &sum
+		}
+	}
+
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return 0, nil, err
+	}
+	if err := f.Close(); err != nil {
+		return 0, nil, err
+	}
+	return uint64(n), digestPtr, nil
+}
+
+func buildMessageModel(desc Descriptor, descBytes []byte, descRef [32]byte, meta spoolMetaJSON) *Message {
+	refHex := hex.EncodeToString(descRef[:])
+	var prin PartInfo
+	if len(desc.Parts) > 0 {
+		p0 := desc.Parts[0]
+		prin.Size = int64(p0.ByteLength)
+		if p0.DisplayName != nil {
+			prin.DisplayName = *p0.DisplayName
+		}
+		if p0.MediaType != nil {
+			prin.MediaType = *p0.MediaType
+		}
+		if p0.SHA256 != nil {
+			prin.SHA256 = hex.EncodeToString(p0.SHA256[:])
+		}
+	}
+
+	atts := make([]AttachmentInfo, 0, len(desc.Parts)-1)
+	for i := 1; i < len(desc.Parts); i++ {
+		pi := desc.Parts[i]
+		var info AttachmentInfo
+		if pi.DisplayName != nil {
+			info.Name = *pi.DisplayName
+		}
+		info.Size = int64(pi.ByteLength)
+		if pi.MediaType != nil {
+			info.MediaType = *pi.MediaType
+		}
+		if pi.SHA256 != nil {
+			info.SHA256 = hex.EncodeToString(pi.SHA256[:])
+		}
+		atts = append(atts, info)
+	}
+
+	descCopy := make([]byte, len(descBytes))
+	copy(descCopy, descBytes)
+
+	msg := &Message{
+		ID:                desc.MessageID,
+		SenderID:          desc.SenderID,
+		ReceiverID:        desc.ReceiverID,
+		ExchangeScope:     desc.ExchangeScope,
+		DescriptorRef:     refHex,
+		DescriptorBytes:   descCopy,
+		Descriptor:        desc,
+		TotalContentBytes: int64(desc.TotalContentBytes),
+		Principal:         prin,
+		Attachments:       atts,
+		Signature:         meta.Signature,
+		AckReceipt:        meta.AckReceipt,
+	}
+	if meta.CreatedAt != nil {
+		utc := meta.CreatedAt.UTC()
+		msg.CreatedAt = &utc
+	}
+	if meta.AcceptedAt != nil {
+		utc := meta.AcceptedAt.UTC()
+		msg.AcceptedAt = &utc
+	}
+	return msg
+}
+
+func readMessageSnapshot(dirPath string) (*Message, error) {
+	descBytes, err := os.ReadFile(filepath.Join(dirPath, descriptorFileName))
 	if err != nil {
 		return nil, err
 	}
-	var msg Message
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	if err := dec.Decode(&msg); err != nil {
+	desc, err := DecodeDescriptor(descBytes)
+	if err != nil {
 		return nil, err
 	}
-	cleanID, err := SanitizeID(msg.ID)
-	if err != nil || cleanID != msg.ID {
-		return nil, ErrInvalidID
-	}
-	for i := range msg.Attachments {
-		cleanMedia, mErr := ValidateMediaType(msg.Attachments[i].MediaType)
-		if mErr != nil {
-			return nil, mErr
-		}
-		msg.Attachments[i].MediaType = cleanMedia
-	}
-	if msg.CreatedAt != nil {
-		utc := msg.CreatedAt.UTC()
-		msg.CreatedAt = &utc
-	}
-	if msg.AcceptedAt != nil {
-		utc := msg.AcceptedAt.UTC()
-		msg.AcceptedAt = &utc
-	}
-	return &msg, nil
-}
+	ref := computeDescriptorRefUnchecked(descBytes)
+	refHex := hex.EncodeToString(ref[:])
 
-func (s *Storage) resolveOutboxDirLocked(cleanID string) (string, *Message, error) {
-	dirKey := storageDirKey(cleanID)
-	primaryDir := filepath.Join(s.outboxDir, dirKey)
-	if fi, err := os.Stat(primaryDir); err == nil && fi.IsDir() {
-		msg, readErr := readMessageJSON(primaryDir)
-		if readErr != nil {
-			return primaryDir, nil, readErr
-		}
-		if msg.ID != cleanID {
-			return primaryDir, nil, ErrStorageCollision
-		}
-		return primaryDir, msg, nil
-	} else if err != nil && !os.IsNotExist(err) {
-		return primaryDir, nil, err
+	metaBytes, err := os.ReadFile(filepath.Join(dirPath, metaFileName))
+	if err != nil {
+		return nil, err
 	}
-	return "", nil, ErrNotFound
-}
-
-func (s *Storage) resolveInboxDirLocked(cleanID string) (string, *Message, error) {
-	dirKey := storageDirKey(cleanID)
-	primaryDir := filepath.Join(s.inboxDir, dirKey)
-	if fi, err := os.Stat(primaryDir); err == nil && fi.IsDir() {
-		msg, readErr := readMessageJSON(primaryDir)
-		if readErr != nil {
-			return primaryDir, nil, readErr
-		}
-		if msg.ID != cleanID {
-			return primaryDir, nil, ErrStorageCollision
-		}
-		return primaryDir, msg, nil
-	} else if err != nil && !os.IsNotExist(err) {
-		return primaryDir, nil, err
+	var meta spoolMetaJSON
+	dec := json.NewDecoder(bytes.NewReader(metaBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&meta); err != nil {
+		return nil, err
 	}
-	return "", nil, ErrNotFound
-}
-
-// -----------------------------------------------------------------------------
-// Outbox Management (Rule 1: Immutability & Snapshots)
-// -----------------------------------------------------------------------------
-
-// CreateOutboxMessage creates an immutable message snapshot in outboxDir from attachment readers.
-func (s *Storage) CreateOutboxMessage(payload any, attachments []AttachmentReader) (*Message, error) {
-	return s.CreateOutboxMessageWithID("", payload, attachments)
-}
-
-// CreateOutboxMessageWithID creates an immutable message snapshot in outboxDir using an explicit
-// Message ID (or auto-generating one if id is empty). Never overwrites an existing outbox message.
-func (s *Storage) CreateOutboxMessageWithID(id string, payload any, attachments []AttachmentReader) (*Message, error) {
-	if len(attachments) > MaxAttachmentsPerMessage {
-		return nil, ErrTooManyAttachments
-	}
-	if payload == nil {
-		payload = map[string]any{}
+	if meta.SpoolFormat != SpoolFormatVersionV2 || !strings.EqualFold(meta.DescriptorRef, refHex) {
+		return nil, fmt.Errorf("%w: meta.json descriptor_ref mismatch", ErrInvalidDescriptor)
 	}
 
-	var msgID string
-	if strings.TrimSpace(id) == "" {
-		msgID = GenerateMessageID()
-	} else {
-		cleanID, err := SanitizeID(id)
+	partsDir := filepath.Join(dirPath, partsSubdirName)
+	for i, part := range desc.Parts {
+		partPath := filepath.Join(partsDir, partFileName(i))
+		fi, err := os.Lstat(partPath)
 		if err != nil {
 			return nil, err
 		}
+		if !fi.Mode().IsRegular() || fi.Size() != int64(part.ByteLength) {
+			return nil, fmt.Errorf("%w: part %d size mismatch on disk", ErrLengthMismatch, i)
+		}
+	}
+
+	return buildMessageModel(desc, descBytes, ref, meta), nil
+}
+
+type stageBuildParams struct {
+	parentTempDir     string
+	prefix            string
+	key               ScopedKey
+	payload           PayloadSource
+	attachments       []AttachmentReader
+	maxPayloadBytes   int64
+	maxAttachBytes    int64
+	computeDigests    bool
+	signPrivKey       ed25519.PrivateKey
+	verifyPeerPub     ed25519.PublicKey
+	incomingSigHex    string
+	requireIncomingSg bool
+	createdAt         *time.Time
+	acceptedAt        *time.Time
+	receiptPrivKey    ed25519.PrivateKey
+	syncDir           func(string) error
+}
+
+func stageFromReaders(p stageBuildParams) (string, *Message, [32]byte, error) {
+	if !p.payload.IsConfigured() {
+		return "", nil, [32]byte{}, ErrMissingPayload
+	}
+	if len(p.attachments) > MaxAttachmentsPerMessage {
+		return "", nil, [32]byte{}, ErrTooManyAttachments
+	}
+	if err := p.key.Validate(); err != nil {
+		return "", nil, [32]byte{}, err
+	}
+
+	var prinNamePtr *string
+	if p.payload.displayName != "" {
+		if err := ValidatePartDisplayName(p.payload.displayName); err != nil {
+			return "", nil, [32]byte{}, err
+		}
+		n := p.payload.displayName
+		prinNamePtr = &n
+	}
+	var prinMediaPtr *string
+	if p.payload.mediaType != "" {
+		cleanMedia, err := ValidateMediaType(p.payload.mediaType)
+		if err != nil {
+			return "", nil, [32]byte{}, err
+		}
+		if cleanMedia != "" {
+			prinMediaPtr = &cleanMedia
+		}
+	}
+
+	type prepAtt struct {
+		name      string
+		mediaType *string
+		reader    io.Reader
+	}
+	prepAtts := make([]prepAtt, 0, len(p.attachments))
+	seenNames := make(map[string]struct{}, len(p.attachments))
+	for _, att := range p.attachments {
+		if err := ValidatePartDisplayName(att.Name); err != nil {
+			return "", nil, [32]byte{}, err
+		}
+		if _, dup := seenNames[att.Name]; dup {
+			return "", nil, [32]byte{}, fmt.Errorf("%w: %s", ErrDuplicateAttachment, att.Name)
+		}
+		seenNames[att.Name] = struct{}{}
+		if att.Reader == nil {
+			return "", nil, [32]byte{}, fmt.Errorf("nil reader for attachment %s", att.Name)
+		}
+		cleanMedia, err := ValidateMediaType(att.MediaType)
+		if err != nil {
+			return "", nil, [32]byte{}, err
+		}
+		var mPtr *string
+		if cleanMedia != "" {
+			mPtr = &cleanMedia
+		}
+		prepAtts = append(prepAtts, prepAtt{
+			name:      att.Name,
+			mediaType: mPtr,
+			reader:    att.Reader,
+		})
+	}
+
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", nil, [32]byte{}, err
+	}
+	dirKey := scopedStorageDirKeyUnchecked(p.key)
+	tmpDir := filepath.Join(p.parentTempDir, fmt.Sprintf("%s-%s-%s", p.prefix, dirKey, hex.EncodeToString(nonce[:])))
+	partsDir := filepath.Join(tmpDir, partsSubdirName)
+	if err := os.Mkdir(tmpDir, 0700); err != nil {
+		return "", nil, [32]byte{}, err
+	}
+	if err := os.Mkdir(partsDir, 0700); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, [32]byte{}, err
+	}
+
+	parts := make([]PartDescriptor, 0, 1+len(prepAtts))
+	var totalBytes uint64
+
+	p0Len, p0SHA, err := streamAndHashPart(filepath.Join(partsDir, partFileName(0)), p.payload.reader, p.maxPayloadBytes, nil, nil, p.computeDigests)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, [32]byte{}, err
+	}
+	totalBytes = p0Len
+	parts = append(parts, PartDescriptor{
+		ByteLength:  p0Len,
+		DisplayName: prinNamePtr,
+		MediaType:   prinMediaPtr,
+		SHA256:      p0SHA,
+	})
+
+	for idx, att := range prepAtts {
+		pLen, pSHA, err := streamAndHashPart(filepath.Join(partsDir, partFileName(idx+1)), att.reader, p.maxAttachBytes, nil, nil, p.computeDigests)
+		if err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", nil, [32]byte{}, err
+		}
+		if pLen > MaxSafeContentBytes-totalBytes {
+			_ = os.RemoveAll(tmpDir)
+			return "", nil, [32]byte{}, ErrFileTooLarge
+		}
+		totalBytes += pLen
+		nameCopy := att.name
+		parts = append(parts, PartDescriptor{
+			ByteLength:  pLen,
+			DisplayName: &nameCopy,
+			MediaType:   att.mediaType,
+			SHA256:      pSHA,
+		})
+	}
+
+	if err := p.syncDir(partsDir); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, [32]byte{}, err
+	}
+
+	desc := Descriptor{
+		Version:           DescriptorVersionV1,
+		SenderID:          p.key.SenderID,
+		ReceiverID:        p.key.ReceiverID,
+		ExchangeScope:     p.key.ExchangeScope,
+		MessageID:         p.key.MessageID,
+		TotalContentBytes: totalBytes,
+		Parts:             parts,
+	}
+	descBytes, err := EncodeDescriptor(desc)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, [32]byte{}, err
+	}
+	descRef := computeDescriptorRefUnchecked(descBytes)
+
+	sigHex := strings.TrimSpace(p.incomingSigHex)
+	if len(p.signPrivKey) == ed25519.PrivateKeySize {
+		sigHex, err = SignDescriptor(p.signPrivKey, descBytes)
+		if err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", nil, [32]byte{}, err
+		}
+	} else if (p.requireIncomingSg || sigHex != "") && len(p.verifyPeerPub) == ed25519.PublicKeySize {
+		if err := VerifyDescriptor(p.verifyPeerPub, p.key.SenderID, p.key.ReceiverID, descBytes, sigHex); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", nil, [32]byte{}, err
+		}
+	}
+
+	ackReceipt := ""
+	if len(p.receiptPrivKey) == ed25519.PrivateKeySize {
+		ackReceipt, err = SignDescriptorReceipt(p.receiptPrivKey, descRef)
+		if err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", nil, [32]byte{}, err
+		}
+	}
+
+	meta := spoolMetaJSON{
+		SpoolFormat:   SpoolFormatVersionV2,
+		DescriptorRef: hex.EncodeToString(descRef[:]),
+		CreatedAt:     p.createdAt,
+		AcceptedAt:    p.acceptedAt,
+		Signature:     sigHex,
+		AckReceipt:    ackReceipt,
+	}
+	metaBytes, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, [32]byte{}, err
+	}
+
+	if err := writeNewSyncedFile(filepath.Join(tmpDir, descriptorFileName), descBytes); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, [32]byte{}, err
+	}
+	if err := writeNewSyncedFile(filepath.Join(tmpDir, metaFileName), metaBytes); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, [32]byte{}, err
+	}
+	if err := p.syncDir(tmpDir); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", nil, [32]byte{}, err
+	}
+
+	msg := buildMessageModel(desc, descBytes, descRef, meta)
+	return tmpDir, msg, descRef, nil
+}
+
+// -----------------------------------------------------------------------------
+// Outbox Management (Source Operations)
+// -----------------------------------------------------------------------------
+
+// CreateOutbox creates an immutable message snapshot in outboxDir with explicit principal bytes and attachments.
+func (s *Storage) CreateOutbox(req OutboxRequest) (*Message, error) {
+	if !req.Payload.IsConfigured() {
+		return nil, ErrMissingPayload
+	}
+	if len(req.Attachments) > MaxAttachmentsPerMessage {
+		return nil, ErrTooManyAttachments
+	}
+
+	var msgID string
+	if strings.TrimSpace(req.ID) == "" {
+		msgID = GenerateMessageID()
+	} else {
+		cleanID, err := SanitizeID(req.ID)
+		if err != nil || cleanID != req.ID {
+			return nil, ErrInvalidID
+		}
 		msgID = cleanID
+	}
+
+	s.mu.RLock()
+	defKey := s.defaultOutboxKeyLocked(msgID)
+	signing := s.signingConfigured
+	var privKey ed25519.PrivateKey
+	if signing {
+		privKey = s.ownPrivKey
+	}
+	syncFn := s.syncDirFn
+	s.mu.RUnlock()
+	if syncFn == nil {
+		syncFn = SyncDir
+	}
+
+	key := ScopedKey{
+		SenderID:      defKey.SenderID,
+		ReceiverID:    defKey.ReceiverID,
+		ExchangeScope: defKey.ExchangeScope,
+		MessageID:     msgID,
+	}
+	if req.SenderID != "" {
+		key.SenderID = req.SenderID
+	}
+	if req.ReceiverID != "" {
+		key.ReceiverID = req.ReceiverID
+	}
+	if req.ExchangeScope != "" {
+		key.ExchangeScope = req.ExchangeScope
+	}
+	if err := key.Validate(); err != nil {
+		return nil, err
+	}
+	if signing && req.OmitPartDigests {
+		return nil, ErrMissingPartDigests
+	}
+
+	dirKey := scopedStorageDirKeyUnchecked(key)
+	msgDir := filepath.Join(s.outboxDir, dirKey)
+
+	// Fast pre-check before streaming parts
+	s.mu.RLock()
+	if _, err := os.Stat(msgDir); err == nil {
+		existing, rErr := readMessageSnapshot(msgDir)
+		s.mu.RUnlock()
+		if rErr == nil && existing.ScopedKey() != key {
+			return nil, ErrStorageCollision
+		}
+		return nil, ErrAlreadyPublished
+	}
+	s.mu.RUnlock()
+
+	now := time.Now().UTC()
+	tmpDir, msg, _, err := stageFromReaders(stageBuildParams{
+		parentTempDir:   s.stagingDir,
+		prefix:          "outbox",
+		key:             key,
+		payload:         req.Payload,
+		attachments:     req.Attachments,
+		maxPayloadBytes: s.maxUploadSize,
+		maxAttachBytes:  s.maxUploadSize,
+		computeDigests:  !req.OmitPartDigests,
+		signPrivKey:     privKey,
+		createdAt:       &now,
+		syncDir:         syncFn,
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	dirKey := storageDirKey(msgID)
-	msgDir := filepath.Join(s.outboxDir, dirKey)
 	if _, err := os.Stat(msgDir); err == nil {
-		if existing, rErr := readMessageJSON(msgDir); rErr == nil && existing.ID != msgID {
+		_ = os.RemoveAll(tmpDir)
+		if existing, rErr := readMessageSnapshot(msgDir); rErr == nil && existing.ScopedKey() != key {
 			return nil, ErrStorageCollision
 		}
 		return nil, ErrAlreadyPublished
-	} else if !os.IsNotExist(err) {
-		return nil, err
-	}
-
-	tmpDir := filepath.Join(s.stagingDir, fmt.Sprintf("outbox-%s-%d", dirKey, time.Now().UTC().UnixNano()))
-	attachmentsDir := filepath.Join(tmpDir, "attachments")
-	if err := os.MkdirAll(attachmentsDir, 0700); err != nil {
-		return nil, err
-	}
-
-	var attInfos []AttachmentInfo
-	seenNames := make(map[string]bool)
-
-	for _, att := range attachments {
-		cleanName, err := SanitizeFilename(att.Name)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		cleanMedia, err := ValidateMediaType(att.MediaType)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		if seenNames[cleanName] {
-			_ = os.RemoveAll(tmpDir)
-			return nil, fmt.Errorf("%w: %s", ErrDuplicateAttachment, cleanName)
-		}
-		seenNames[cleanName] = true
-		if att.Reader == nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, fmt.Errorf("nil reader for attachment %s", cleanName)
-		}
-
-		dstPath := filepath.Join(attachmentsDir, cleanName)
-		dstFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			if errors.Is(err, os.ErrExist) {
-				return nil, fmt.Errorf("%w: %s", ErrDuplicateAttachment, cleanName)
-			}
-			return nil, err
-		}
-
-		hasher := sha256.New()
-		writer := io.MultiWriter(dstFile, hasher)
-		limitReader := io.LimitReader(att.Reader, s.maxUploadSize+1)
-		n, err := io.Copy(writer, limitReader)
-		if err != nil {
-			_ = dstFile.Close()
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		if n > s.maxUploadSize {
-			_ = dstFile.Close()
-			_ = os.RemoveAll(tmpDir)
-			return nil, ErrFileTooLarge
-		}
-		if err := dstFile.Sync(); err != nil {
-			_ = dstFile.Close()
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		if err := dstFile.Close(); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-
-		attInfos = append(attInfos, AttachmentInfo{
-			Name:      cleanName,
-			Size:      n,
-			SHA256:    hex.EncodeToString(hasher.Sum(nil)),
-			MediaType: cleanMedia,
-		})
-	}
-
-	if err := s.syncDirLocked(attachmentsDir); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-
-	sigHex := ""
-	if s.signingConfigured {
-		var err error
-		sigHex, err = SignPutMessage(s.ownPrivKey, s.localIdentity, s.peerIdentity, msgID, payload, attInfos)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-	}
-
-	createdAt := time.Now().UTC()
-	msg := &Message{
-		ID:          msgID,
-		CreatedAt:   &createdAt,
-		Payload:     payload,
-		Attachments: attInfos,
-		Signature:   sigHex,
-	}
-
-	if _, err := s.writeAtomicJSONWithCommitState(filepath.Join(tmpDir, "message.json"), msg); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-	if err := s.syncDirLocked(tmpDir); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
 	}
 	if err := s.syncDirLocked(s.stagingDir); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
-
 	if err := os.Rename(tmpDir, msgDir); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		if _, statErr := os.Stat(msgDir); statErr == nil {
-			if existing, rErr := readMessageJSON(msgDir); rErr == nil && existing.ID != msgID {
+			if existing, rErr := readMessageSnapshot(msgDir); rErr == nil && existing.ScopedKey() != key {
 				return nil, ErrStorageCollision
 			}
 			return nil, ErrAlreadyPublished
@@ -591,19 +1156,92 @@ func (s *Storage) CreateOutboxMessageWithID(id string, payload any, attachments 
 	if err := s.syncDirLocked(s.outboxDir); err != nil {
 		return nil, err
 	}
-
 	return msg, nil
 }
 
-// ListOutbox returns all active messages in outbox, prioritizing unclaimed messages ahead of
-// messages that have an active soft in-flight lease.
+// CreateOutboxMessage creates an immutable message snapshot using the configured default scope and auto-generated UUIDv4 ID.
+func (s *Storage) CreateOutboxMessage(payload PayloadSource, attachments []AttachmentReader) (*Message, error) {
+	return s.CreateOutbox(OutboxRequest{
+		Payload:     payload,
+		Attachments: attachments,
+	})
+}
+
+// CreateOutboxMessageWithID creates an immutable message snapshot using an explicit Message ID.
+func (s *Storage) CreateOutboxMessageWithID(id string, payload PayloadSource, attachments []AttachmentReader) (*Message, error) {
+	return s.CreateOutbox(OutboxRequest{
+		ID:          id,
+		Payload:     payload,
+		Attachments: attachments,
+	})
+}
+
+func (s *Storage) resolveOutboxScopedLocked(key ScopedKey) (string, *Message, error) {
+	if err := key.Validate(); err != nil {
+		return "", nil, err
+	}
+	dirKey := scopedStorageDirKeyUnchecked(key)
+	primaryDir := filepath.Join(s.outboxDir, dirKey)
+	if fi, err := os.Stat(primaryDir); err == nil && fi.IsDir() {
+		msg, readErr := readMessageSnapshot(primaryDir)
+		if readErr != nil {
+			return primaryDir, nil, readErr
+		}
+		if msg.ScopedKey() != key {
+			return primaryDir, nil, ErrStorageCollision
+		}
+		return primaryDir, msg, nil
+	} else if err != nil && !os.IsNotExist(err) {
+		return primaryDir, nil, err
+	}
+	return "", nil, ErrNotFound
+}
+
+func (s *Storage) resolveInboxScopedLocked(key ScopedKey) (string, *Message, error) {
+	if err := key.Validate(); err != nil {
+		return "", nil, err
+	}
+	dirKey := scopedStorageDirKeyUnchecked(key)
+	primaryDir := filepath.Join(s.inboxDir, dirKey)
+	if fi, err := os.Stat(primaryDir); err == nil && fi.IsDir() {
+		msg, readErr := readMessageSnapshot(primaryDir)
+		if readErr != nil {
+			return primaryDir, nil, readErr
+		}
+		if msg.ScopedKey() != key {
+			return primaryDir, nil, ErrStorageCollision
+		}
+		return primaryDir, msg, nil
+	} else if err != nil && !os.IsNotExist(err) {
+		return primaryDir, nil, err
+	}
+	return "", nil, ErrNotFound
+}
+
+// ListOutbox returns all active messages in outbox, prioritizing unclaimed messages first.
 func (s *Storage) ListOutbox() ([]*Message, error) {
 	return s.ListOutboxForSession("")
 }
 
-// ListOutboxForSession returns all active messages in outbox, prioritizing unclaimed messages first
-// and deterministically rotating the unclaimed list based on sessionKey so multiple concurrent
-// browser sessions naturally pick different messages first without UI flicker.
+// ListOutboxByScope returns all active outbox messages matching exchangeScope.
+func (s *Storage) ListOutboxByScope(exchangeScope string) ([]*Message, error) {
+	if err := ValidateExchangeScope(exchangeScope); err != nil {
+		return nil, err
+	}
+	all, err := s.ListOutbox()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*Message, 0, len(all))
+	for _, m := range all {
+		if m.ExchangeScope == exchangeScope {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+// ListOutboxForSession returns active outbox messages, deterministically rotating unclaimed items per sessionKey.
 func (s *Storage) ListOutboxForSession(sessionKey string) ([]*Message, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -616,7 +1254,7 @@ func (s *Storage) ListOutboxForSession(sessionKey string) ([]*Message, error) {
 	now := time.Now().UTC()
 	var unclaimed []*Message
 	var inFlight []*Message
-	seenIDs := make(map[string]bool)
+	seen := make(map[string]bool)
 
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -624,37 +1262,19 @@ func (s *Storage) ListOutboxForSession(sessionKey string) ([]*Message, error) {
 		}
 		dirName := entry.Name()
 		msgDir := filepath.Join(s.outboxDir, dirName)
-		msg, err := readMessageJSON(msgDir)
+		msg, err := readMessageSnapshot(msgDir)
 		if err != nil {
 			continue
 		}
-		if dirName != storageDirKey(msg.ID) {
+		if dirName != scopedStorageDirKeyUnchecked(msg.ScopedKey()) {
 			continue
 		}
-		if seenIDs[msg.ID] {
+		canon := msg.ScopedKey().CanonicalString()
+		if seen[canon] {
 			continue
 		}
-
-		// Supplementary sanity check: verify all declared attachments exist as regular files with matching size.
-		complete := true
-		for _, att := range msg.Attachments {
-			cleanAtt, err := SanitizeFilename(att.Name)
-			if err != nil {
-				complete = false
-				break
-			}
-			attPath := filepath.Join(msgDir, "attachments", cleanAtt)
-			fi, err := os.Lstat(attPath)
-			if err != nil || !fi.Mode().IsRegular() || fi.Size() != att.Size {
-				complete = false
-				break
-			}
-		}
-		if !complete {
-			continue
-		}
-		seenIDs[msg.ID] = true
-		if leaseUntil, ok := s.inFlightUntil[msg.ID]; ok && now.Before(leaseUntil) {
+		seen[canon] = true
+		if leaseUntil, ok := s.inFlightUntil[canon]; ok && now.Before(leaseUntil) {
 			inFlight = append(inFlight, msg)
 		} else {
 			unclaimed = append(unclaimed, msg)
@@ -678,66 +1298,225 @@ func (s *Storage) ListOutboxForSession(sessionKey string) ([]*Message, error) {
 	return messages, nil
 }
 
-// ListOutboxIDs returns only the IDs of messages in the outbox.
+// ListOutboxIDs returns message IDs currently in the outbox.
 func (s *Storage) ListOutboxIDs() ([]string, error) {
 	msgs, err := s.ListOutbox()
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
+	ids := make([]string, 0, len(msgs))
 	for _, m := range msgs {
 		ids = append(ids, m.ID)
 	}
 	return ids, nil
 }
 
-// GetOutboxMessage retrieves a specific message from outbox and places a soft in-flight lease
-// on it so other concurrent browser sessions prioritize unclaimed messages first.
+// GetOutboxMessageScoped retrieves a specific outbox message by ScopedKey and places a soft lease on it.
+func (s *Storage) GetOutboxMessageScoped(key ScopedKey) (*Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, msg, err := s.resolveOutboxScopedLocked(key)
+	if err != nil {
+		return nil, err
+	}
+	s.inFlightUntil[key.CanonicalString()] = time.Now().UTC().Add(OutboxLeaseDuration)
+	return msg, nil
+}
+
+// GetOutboxMessage retrieves an outbox message by ID under the default sender/receiver/scope context
+// (falling back to unique ID match in outbox if published externally with custom identities).
 func (s *Storage) GetOutboxMessage(id string) (*Message, error) {
 	cleanID, err := SanitizeID(id)
 	if err != nil {
 		return nil, err
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	_, msg, err := s.resolveOutboxDirLocked(cleanID)
+	defKey := s.defaultOutboxKeyLocked(cleanID)
+	if _, msg, err := s.resolveOutboxScopedLocked(defKey); err == nil {
+		s.inFlightUntil[defKey.CanonicalString()] = time.Now().UTC().Add(OutboxLeaseDuration)
+		return msg, nil
+	}
+
+	// Fallback scan for single-ID lookup when external CLI published under explicit identities in this spool.
+	_, msg, err := s.findUniqueDirByIDLocked(s.outboxDir, cleanID)
 	if err != nil {
 		return nil, err
 	}
-	s.inFlightUntil[cleanID] = time.Now().UTC().Add(OutboxLeaseDuration)
+	s.inFlightUntil[msg.ScopedKey().CanonicalString()] = time.Now().UTC().Add(OutboxLeaseDuration)
 	return msg, nil
 }
 
-// GetOutboxAttachmentPath returns path to an attachment file in outbox snapshot.
-func (s *Storage) GetOutboxAttachmentPath(id, filename string) (string, error) {
+func (s *Storage) findUniqueDirByIDLocked(parentDir, cleanID string) (string, *Message, error) {
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return "", nil, err
+	}
+	var matchDir string
+	var matchMsg *Message
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		dirPath := filepath.Join(parentDir, entry.Name())
+		msg, rErr := readMessageSnapshot(dirPath)
+		if rErr != nil {
+			continue
+		}
+		if entry.Name() != scopedStorageDirKeyUnchecked(msg.ScopedKey()) {
+			continue
+		}
+		if msg.ID == cleanID {
+			if matchMsg != nil {
+				return "", nil, ErrConflictingDuplicate
+			}
+			matchDir = dirPath
+			matchMsg = msg
+		}
+	}
+	if matchMsg == nil {
+		return "", nil, ErrNotFound
+	}
+	return matchDir, matchMsg, nil
+}
+
+// OpenOutboxPart opens a read-only handle to partIndex (0 = principal, 1..N = attachments) of an outbox message.
+func (s *Storage) OpenOutboxPart(key ScopedKey, partIndex int) (io.ReadCloser, error) {
+	if partIndex < 0 {
+		return nil, ErrNotFound
+	}
+	s.mu.RLock()
+	msgDir, msg, err := s.resolveOutboxScopedLocked(key)
+	s.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	if partIndex >= len(msg.Descriptor.Parts) {
+		return nil, ErrNotFound
+	}
+	return os.Open(filepath.Join(msgDir, partsSubdirName, partFileName(partIndex)))
+}
+
+// ReadOutboxPrincipalScoped reads the exact principal bytes of an outbox message identified by ScopedKey.
+func (s *Storage) ReadOutboxPrincipalScoped(key ScopedKey) ([]byte, error) {
+	rc, err := s.OpenOutboxPart(key, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(rc)
+}
+
+// ReadOutboxPrincipal reads the exact principal bytes of an outbox message by ID.
+func (s *Storage) ReadOutboxPrincipal(id string) ([]byte, error) {
+	cleanID, err := SanitizeID(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	msgDir, _, err := s.resolveOutboxScopedLocked(s.defaultOutboxKeyLocked(cleanID))
+	if err != nil {
+		msgDir, _, err = s.findUniqueDirByIDLocked(s.outboxDir, cleanID)
+	}
+	s.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(filepath.Join(msgDir, partsSubdirName, partFileName(0)))
+}
+
+// GetOutboxAttachmentPath returns the generated part file path for a named attachment in an outbox snapshot.
+func (s *Storage) GetOutboxAttachmentPath(id, attachmentName string) (string, error) {
 	cleanID, err := SanitizeID(id)
 	if err != nil {
 		return "", err
 	}
-	cleanFile, err := SanitizeFilename(filename)
-	if err != nil {
+	if err := ValidatePartDisplayName(attachmentName); err != nil {
 		return "", err
 	}
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	msgDir, _, err := s.resolveOutboxDirLocked(cleanID)
+	msgDir, msg, err := s.resolveOutboxScopedLocked(s.defaultOutboxKeyLocked(cleanID))
+	if err != nil {
+		msgDir, msg, err = s.findUniqueDirByIDLocked(s.outboxDir, cleanID)
+	}
+	s.mu.RUnlock()
 	if err != nil {
 		return "", err
 	}
 
-	filePath := filepath.Join(msgDir, "attachments", cleanFile)
-	if fi, err := os.Lstat(filePath); err != nil || !fi.Mode().IsRegular() {
-		return "", ErrNotFound
+	for i, att := range msg.Attachments {
+		if att.Name == attachmentName {
+			p := filepath.Join(msgDir, partsSubdirName, partFileName(i+1))
+			if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+				return "", ErrNotFound
+			}
+			return p, nil
+		}
 	}
-	return filePath, nil
+	return "", ErrNotFound
 }
 
-// AcknowledgeMessages removes acknowledged messages from outbox (Rule 6) without cryptographic receipt verification
-// (used only when unsigned mode is explicitly selected).
+// AcknowledgeOutbox retires acknowledged outbox snapshots ONLY when both ScopedKey and DescriptorRef match
+// (and verifies the cryptographic receipt when requireSignedReceipt is true).
+func (s *Storage) AcknowledgeOutbox(acks []AckConfirmation, requireSignedReceipt bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if requireSignedReceipt && !s.signingConfigured {
+		return ErrSigningNotConfigured
+	}
+
+	removedAny := false
+	for _, ack := range acks {
+		if err := ack.Key.Validate(); err != nil {
+			return err
+		}
+		canon := ack.Key.CanonicalString()
+		msgDir, outMsg, resolveErr := s.resolveOutboxScopedLocked(ack.Key)
+		if resolveErr != nil {
+			if errors.Is(resolveErr, ErrNotFound) {
+				delete(s.inFlightUntil, canon)
+				continue
+			}
+			return fmt.Errorf("reading outbox message %s for ACK verification: %w", ack.Key.MessageID, resolveErr)
+		}
+
+		outRef, err := outMsg.DescriptorRefBytes()
+		if err != nil {
+			return err
+		}
+		if outRef != ack.DescriptorRef {
+			return fmt.Errorf("ACK descriptor_ref mismatch for %s: %w", ack.Key.MessageID, ErrConflictingDuplicate)
+		}
+
+		if requireSignedReceipt {
+			if strings.TrimSpace(outMsg.Signature) == "" {
+				return fmt.Errorf("unsigned outbox message %s cannot be verified: %w", ack.Key.MessageID, ErrInvalidSignature)
+			}
+			if err := VerifyDescriptorReceipt(s.peerPubKey, outRef, ack.AckReceipt); err != nil {
+				return fmt.Errorf("ACK receipt verification failed for %s: %w", ack.Key.MessageID, err)
+			}
+		}
+
+		delete(s.inFlightUntil, canon)
+		if err := os.RemoveAll(msgDir); err != nil {
+			return err
+		}
+		removedAny = true
+	}
+
+	if removedAny {
+		if err := s.syncDirLocked(s.outboxDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AcknowledgeMessages removes acknowledged messages by ID under default scope without receipt verification.
 func (s *Storage) AcknowledgeMessages(ids []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -748,8 +1527,12 @@ func (s *Storage) AcknowledgeMessages(ids []string) error {
 		if err != nil {
 			continue
 		}
-		msgDir, _, resolveErr := s.resolveOutboxDirLocked(cleanID)
-		delete(s.inFlightUntil, cleanID)
+		key := s.defaultOutboxKeyLocked(cleanID)
+		msgDir, _, resolveErr := s.resolveOutboxScopedLocked(key)
+		if errors.Is(resolveErr, ErrNotFound) {
+			msgDir, _, resolveErr = s.findUniqueDirByIDLocked(s.outboxDir, cleanID)
+		}
+		delete(s.inFlightUntil, key.CanonicalString())
 		if resolveErr == nil && msgDir != "" {
 			if err := os.RemoveAll(msgDir); err != nil {
 				return err
@@ -765,72 +1548,71 @@ func (s *Storage) AcknowledgeMessages(ids []string) error {
 	return nil
 }
 
-// AcknowledgeMessagesVerified removes acknowledged messages from outbox (Rule 6),
-// strictly verifying cryptographic ACK receipts against the configured peer public key (fail-closed).
+// AcknowledgeMessagesVerified verifies standalone receipts and retires acknowledged messages under default scope.
 func (s *Storage) AcknowledgeMessagesVerified(ids []string, receipts map[string]string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	s.mu.RLock()
 	if !s.signingConfigured {
+		s.mu.RUnlock()
 		return ErrSigningNotConfigured
 	}
-
-	removedAny := false
+	acks := make([]AckConfirmation, 0, len(ids))
 	for _, rawID := range ids {
 		cleanID, err := SanitizeID(rawID)
 		if err != nil {
 			continue
 		}
-		msgDir, outMsg, resolveErr := s.resolveOutboxDirLocked(cleanID)
+		key := s.defaultOutboxKeyLocked(cleanID)
+		_, outMsg, resolveErr := s.resolveOutboxScopedLocked(key)
+		if errors.Is(resolveErr, ErrNotFound) {
+			_, outMsg, resolveErr = s.findUniqueDirByIDLocked(s.outboxDir, cleanID)
+		}
 		if resolveErr != nil {
 			if errors.Is(resolveErr, ErrNotFound) {
-				delete(s.inFlightUntil, cleanID)
 				continue
 			}
-			return fmt.Errorf("reading outbox message %s for receipt verification: %w", cleanID, resolveErr)
+			s.mu.RUnlock()
+			return resolveErr
 		}
 		if strings.TrimSpace(outMsg.Signature) == "" {
+			s.mu.RUnlock()
 			return fmt.Errorf("unsigned outbox message %s cannot be verified: %w", cleanID, ErrInvalidSignature)
 		}
-		receiptHex := ""
-		if receipts != nil {
-			receiptHex = receipts[cleanID]
-		}
-		if receiptHex == "" {
-			return fmt.Errorf("missing ACK receipt for %s: %w", cleanID, ErrInvalidReceipt)
-		}
-		if err := VerifyAckReceipt(s.peerPubKey, s.peerIdentity, cleanID, outMsg.Signature, receiptHex); err != nil {
-			return fmt.Errorf("ACK receipt verification failed for %s: %w", cleanID, err)
-		}
-
-		delete(s.inFlightUntil, cleanID)
-		if msgDir != "" {
-			if err := os.RemoveAll(msgDir); err != nil {
-				return err
-			}
-			removedAny = true
-		}
-	}
-	if removedAny {
-		if err := s.syncDirLocked(s.outboxDir); err != nil {
+		refBytes, err := outMsg.DescriptorRefBytes()
+		if err != nil {
+			s.mu.RUnlock()
 			return err
 		}
+		recHex := ""
+		if receipts != nil {
+			recHex = receipts[cleanID]
+		}
+		acks = append(acks, AckConfirmation{
+			Key:           outMsg.ScopedKey(),
+			DescriptorRef: refBytes,
+			AckReceipt:    recHex,
+		})
 	}
-	return nil
+	s.mu.RUnlock()
+
+	return s.AcknowledgeOutbox(acks, true)
 }
 
 // -----------------------------------------------------------------------------
-// Inbox & Acceptance Management (Rules 3, 4, 5)
+// Inbox & Scoped Acceptance Management (Sink Operations)
 // -----------------------------------------------------------------------------
 
-// AcceptanceStatus represents the durable acceptance status, timestamp, and optional signed receipt for a message ID.
-type AcceptanceStatus struct {
-	Accepted   bool       `json:"accepted"`
-	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
-	AckReceipt string     `json:"ack_receipt,omitempty"`
+// IsAcceptedScoped reports whether key has been durably accepted.
+func (s *Storage) IsAcceptedScoped(key ScopedKey) bool {
+	if err := key.Validate(); err != nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.acceptedRecords[key.CanonicalString()]
+	return ok
 }
 
-// IsAccepted returns true if the message ID has already been durably accepted.
+// IsAccepted reports whether id has been durably accepted under the default inbox context.
 func (s *Storage) IsAccepted(id string) bool {
 	cleanID, err := SanitizeID(id)
 	if err != nil {
@@ -838,11 +1620,24 @@ func (s *Storage) IsAccepted(id string) bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.acceptedRecords[cleanID]
-	return ok
+	if _, ok := s.acceptedRecords[s.defaultInboxKeyLocked(cleanID).CanonicalString()]; ok {
+		return true
+	}
+	return false
 }
 
-// GetAcceptedRecord returns the full AcceptedRecord for a confirmed message ID if present.
+// GetAcceptedRecordScoped returns the AcceptedRecord for key if present.
+func (s *Storage) GetAcceptedRecordScoped(key ScopedKey) (AcceptedRecord, bool) {
+	if err := key.Validate(); err != nil {
+		return AcceptedRecord{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.acceptedRecords[key.CanonicalString()]
+	return rec, ok
+}
+
+// GetAcceptedRecord returns the AcceptedRecord for id under the default inbox context.
 func (s *Storage) GetAcceptedRecord(id string) (AcceptedRecord, bool) {
 	cleanID, err := SanitizeID(id)
 	if err != nil {
@@ -850,126 +1645,176 @@ func (s *Storage) GetAcceptedRecord(id string) (AcceptedRecord, bool) {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rec, ok := s.acceptedRecords[cleanID]
+	rec, ok := s.acceptedRecords[s.defaultInboxKeyLocked(cleanID).CanonicalString()]
 	return rec, ok
 }
 
-// GetAcceptance checks a bounded batch of message IDs and returns an explicit AcceptanceStatus
-// for every requested ID. If any requested ID has an unresolved durability flush (`pendingCommits`),
-// GetAcceptance attempts to finalize the flush first and returns a storage error if synchronization still fails.
-func (s *Storage) GetAcceptance(ids []string) (map[string]AcceptanceStatus, error) {
-	if len(ids) > MaxBatchIDs {
+// LookupAcceptance checks a bounded batch of ScopedKeys, finalizing any pending durability commits first.
+func (s *Storage) LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupResult, error) {
+	if len(keys) > MaxBatchIDs {
 		return nil, ErrTooManyIDs
 	}
-
-	cleanIDs := make([]string, 0, len(ids))
-	for _, rawID := range ids {
-		cleanID, err := SanitizeID(rawID)
-		if err != nil {
+	for _, k := range keys {
+		if err := k.Validate(); err != nil {
 			return nil, err
 		}
-		cleanIDs = append(cleanIDs, cleanID)
 	}
 
 	s.mu.RLock()
 	hasPending := false
-	for _, id := range cleanIDs {
-		if _, ok := s.pendingCommits[id]; ok {
+	for _, k := range keys {
+		if _, ok := s.pendingCommits[k.CanonicalString()]; ok {
 			hasPending = true
 			break
 		}
 	}
 	if !hasPending {
-		results := s.buildAcceptanceMapLocked(cleanIDs)
+		out := s.buildScopedLookupLocked(keys)
 		s.mu.RUnlock()
-		return results, nil
+		return out, nil
 	}
 	s.mu.RUnlock()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, id := range cleanIDs {
-		if _, ok := s.pendingCommits[id]; ok {
-			if _, err := s.finalizePendingCommitLocked(id); err != nil {
+	for _, k := range keys {
+		canon := k.CanonicalString()
+		if _, ok := s.pendingCommits[canon]; ok {
+			if _, err := s.finalizePendingCommitLocked(canon); err != nil {
 				return nil, err
 			}
 		}
 	}
-	return s.buildAcceptanceMapLocked(cleanIDs), nil
+	return s.buildScopedLookupLocked(keys), nil
 }
 
-func (s *Storage) buildAcceptanceMapLocked(cleanIDs []string) map[string]AcceptanceStatus {
-	results := make(map[string]AcceptanceStatus, len(cleanIDs))
-	for _, id := range cleanIDs {
-		if _, exists := results[id]; exists {
+func (s *Storage) buildScopedLookupLocked(keys []ScopedKey) map[ScopedKey]LookupResult {
+	res := make(map[ScopedKey]LookupResult, len(keys))
+	for _, k := range keys {
+		if _, exists := res[k]; exists {
 			continue
 		}
-		rec, ok := s.acceptedRecords[id]
+		rec, ok := s.acceptedRecords[k.CanonicalString()]
 		if !ok {
+			res[k] = LookupResult{Accepted: false}
+			continue
+		}
+		var ref [32]byte
+		if raw, err := hex.DecodeString(rec.DescriptorRef); err == nil && len(raw) == 32 {
+			copy(ref[:], raw)
+		}
+		ts := rec.AcceptedAt.UTC()
+		res[k] = LookupResult{
+			Accepted:      true,
+			DescriptorRef: ref,
+			DescriptorHex: rec.DescriptorRef,
+			AcceptedAt:    &ts,
+			AckReceipt:    rec.AckReceipt,
+		}
+	}
+	return res
+}
+
+// CheckOffer evaluates an offered canonical CBOR descriptor against durable acceptance history:
+//   - Absent ScopedKey -> LookupResult{Accepted: false}, nil
+//   - Matching ScopedKey + DescriptorRef -> LookupResult{Accepted: true, ...}, nil (Rule 5 repeat ACK, even after inbox deletion)
+//   - Matching ScopedKey + DIFFERENT DescriptorRef -> ErrConflictingDuplicate
+func (s *Storage) CheckOffer(canonicalDescBytes []byte) (LookupResult, error) {
+	desc, err := DecodeDescriptor(canonicalDescBytes)
+	if err != nil {
+		return LookupResult{}, err
+	}
+	offeredRef := computeDescriptorRefUnchecked(canonicalDescBytes)
+	key := desc.ScopedKey()
+	batch, err := s.LookupAcceptance([]ScopedKey{key})
+	if err != nil {
+		return LookupResult{}, err
+	}
+	found := batch[key]
+	if !found.Accepted {
+		return LookupResult{Accepted: false}, nil
+	}
+	if found.DescriptorRef != offeredRef {
+		return LookupResult{}, ErrConflictingDuplicate
+	}
+	return found, nil
+}
+
+// GetAcceptance checks message IDs under the default inbox context for HTTP spool compatibility.
+func (s *Storage) GetAcceptance(ids []string) (map[string]AcceptanceStatus, error) {
+	if len(ids) > MaxBatchIDs {
+		return nil, ErrTooManyIDs
+	}
+	s.mu.RLock()
+	keys := make([]ScopedKey, 0, len(ids))
+	cleanIDs := make([]string, 0, len(ids))
+	for _, rawID := range ids {
+		cleanID, err := SanitizeID(rawID)
+		if err != nil {
+			s.mu.RUnlock()
+			return nil, err
+		}
+		cleanIDs = append(cleanIDs, cleanID)
+		keys = append(keys, s.defaultInboxKeyLocked(cleanID))
+	}
+	s.mu.RUnlock()
+
+	lookedUp, err := s.LookupAcceptance(keys)
+	if err != nil {
+		return nil, err
+	}
+
+	results := make(map[string]AcceptanceStatus, len(cleanIDs))
+	for i, id := range cleanIDs {
+		lr := lookedUp[keys[i]]
+		if !lr.Accepted {
 			results[id] = AcceptanceStatus{Accepted: false}
 			continue
 		}
-		receipt := rec.AckReceipt
-		if receipt == "" {
-			if _, m, err := s.resolveInboxDirLocked(id); err == nil && m != nil && m.AckReceipt != "" {
-				receipt = m.AckReceipt
-			}
-		}
-		ts := rec.AcceptedAt.UTC()
 		results[id] = AcceptanceStatus{
-			Accepted:   true,
-			AcceptedAt: &ts,
-			AckReceipt: receipt,
+			Accepted:      true,
+			DescriptorRef: lr.DescriptorHex,
+			AcceptedAt:    lr.AcceptedAt,
+			AckReceipt:    lr.AckReceipt,
 		}
 	}
-	return results
+	return results, nil
 }
 
-// ListAccepted returns all confirmed accepted message IDs.
+// ListAccepted returns message IDs accepted under this Storage.
 func (s *Storage) ListAccepted() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	var ids []string
-	for id := range s.acceptedRecords {
-		ids = append(ids, id)
+	ids := make([]string, 0, len(s.acceptedRecords))
+	for _, rec := range s.acceptedRecords {
+		ids = append(ids, rec.MessageID)
 	}
 	return ids
 }
 
-// ListAcceptedReceipts returns a map of confirmed accepted message ID -> cryptographic ACK receipt.
+// ListAcceptedReceipts returns a map of accepted message ID -> AckReceipt.
 func (s *Storage) ListAcceptedReceipts() map[string]string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
 	receipts := make(map[string]string, len(s.acceptedRecords))
-	for id, rec := range s.acceptedRecords {
-		if rec.AckReceipt != "" {
-			receipts[id] = rec.AckReceipt
-			continue
-		}
-		if _, m, err := s.resolveInboxDirLocked(id); err == nil && m != nil && m.AckReceipt != "" {
-			receipts[id] = m.AckReceipt
-			continue
-		}
-		receipts[id] = ""
+	for _, rec := range s.acceptedRecords {
+		receipts[rec.MessageID] = rec.AckReceipt
 	}
 	return receipts
 }
 
-// ListAcceptedRecords returns a copy of all confirmed AcceptedRecord entries.
+// ListAcceptedRecords returns a copy of all confirmed AcceptedRecord entries keyed by ScopedKey.CanonicalString().
 func (s *Storage) ListAcceptedRecords() map[string]AcceptedRecord {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
 	out := make(map[string]AcceptedRecord, len(s.acceptedRecords))
-	for id, rec := range s.acceptedRecords {
-		out[id] = rec
+	for k, rec := range s.acceptedRecords {
+		out[k] = rec
 	}
 	return out
 }
 
-// ListInbox returns all confirmed accepted messages currently stored in inbox.
+// ListInbox returns all confirmed accepted messages currently present in inbox/.
 func (s *Storage) ListInbox() ([]*Message, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -980,392 +1825,246 @@ func (s *Storage) ListInbox() ([]*Message, error) {
 	}
 
 	var msgs []*Message
-	seenIDs := make(map[string]bool)
+	seen := make(map[string]bool)
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
 		dirName := entry.Name()
-		msg, err := readMessageJSON(filepath.Join(s.inboxDir, dirName))
+		msg, err := readMessageSnapshot(filepath.Join(s.inboxDir, dirName))
 		if err != nil {
 			continue
 		}
-		if dirName != storageDirKey(msg.ID) {
+		if dirName != scopedStorageDirKeyUnchecked(msg.ScopedKey()) {
 			continue
 		}
-		if _, ok := s.acceptedRecords[msg.ID]; !ok || seenIDs[msg.ID] {
+		canon := msg.ScopedKey().CanonicalString()
+		if _, ok := s.acceptedRecords[canon]; !ok || seen[canon] {
 			continue
 		}
-		seenIDs[msg.ID] = true
+		seen[canon] = true
 		msgs = append(msgs, msg)
 	}
-
 	return msgs, nil
 }
 
-// GetInboxMessage retrieves an accepted message from inbox.
+// GetInboxMessageScoped retrieves a committed inbox message by ScopedKey.
+func (s *Storage) GetInboxMessageScoped(key ScopedKey) (*Message, error) {
+	if err := key.Validate(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if _, ok := s.acceptedRecords[key.CanonicalString()]; !ok {
+		return nil, ErrNotFound
+	}
+	_, msg, err := s.resolveInboxScopedLocked(key)
+	return msg, err
+}
+
+// GetInboxMessage retrieves a committed inbox message by ID under the default inbox context.
 func (s *Storage) GetInboxMessage(id string) (*Message, error) {
 	cleanID, err := SanitizeID(id)
 	if err != nil {
 		return nil, err
 	}
-
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	key := s.defaultInboxKeyLocked(cleanID)
+	s.mu.RUnlock()
+	return s.GetInboxMessageScoped(key)
+}
 
-	if _, ok := s.acceptedRecords[cleanID]; !ok {
+// OpenInboxPart opens a read-only handle to partIndex (0 = principal, 1..N = attachments) of a committed inbox message.
+func (s *Storage) OpenInboxPart(key ScopedKey, partIndex int) (io.ReadCloser, error) {
+	if partIndex < 0 {
 		return nil, ErrNotFound
 	}
-	_, msg, err := s.resolveInboxDirLocked(cleanID)
+	if err := key.Validate(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	if _, ok := s.acceptedRecords[key.CanonicalString()]; !ok {
+		s.mu.RUnlock()
+		return nil, ErrNotFound
+	}
+	msgDir, msg, err := s.resolveInboxScopedLocked(key)
+	s.mu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
-	return msg, nil
+	if partIndex >= len(msg.Descriptor.Parts) {
+		return nil, ErrNotFound
+	}
+	return os.Open(filepath.Join(msgDir, partsSubdirName, partFileName(partIndex)))
 }
 
-// GetInboxAttachmentPath returns path to an attachment in inbox.
-func (s *Storage) GetInboxAttachmentPath(id, filename string) (string, error) {
+// ReadInboxPrincipalScoped reads the exact principal bytes of an accepted inbox message by ScopedKey.
+func (s *Storage) ReadInboxPrincipalScoped(key ScopedKey) ([]byte, error) {
+	rc, err := s.OpenInboxPart(key, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(rc)
+}
+
+// ReadInboxPrincipal reads the exact principal bytes of an accepted inbox message by ID under default scope.
+func (s *Storage) ReadInboxPrincipal(id string) ([]byte, error) {
+	cleanID, err := SanitizeID(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	key := s.defaultInboxKeyLocked(cleanID)
+	s.mu.RUnlock()
+	return s.ReadInboxPrincipalScoped(key)
+}
+
+// GetInboxAttachmentPath returns the generated part file path for a named attachment in inbox.
+func (s *Storage) GetInboxAttachmentPath(id, attachmentName string) (string, error) {
 	cleanID, err := SanitizeID(id)
 	if err != nil {
 		return "", err
 	}
-	cleanFile, err := SanitizeFilename(filename)
-	if err != nil {
+	if err := ValidatePartDisplayName(attachmentName); err != nil {
 		return "", err
 	}
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if _, ok := s.acceptedRecords[cleanID]; !ok {
+	key := s.defaultInboxKeyLocked(cleanID)
+	if _, ok := s.acceptedRecords[key.CanonicalString()]; !ok {
+		s.mu.RUnlock()
 		return "", ErrNotFound
 	}
-	msgDir, _, err := s.resolveInboxDirLocked(cleanID)
+	msgDir, msg, err := s.resolveInboxScopedLocked(key)
+	s.mu.RUnlock()
 	if err != nil {
 		return "", err
 	}
 
-	filePath := filepath.Join(msgDir, "attachments", cleanFile)
-	if fi, err := os.Lstat(filePath); err != nil || !fi.Mode().IsRegular() {
-		return "", ErrNotFound
+	for i, att := range msg.Attachments {
+		if att.Name == attachmentName {
+			p := filepath.Join(msgDir, partsSubdirName, partFileName(i+1))
+			if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() {
+				return "", ErrNotFound
+			}
+			return p, nil
+		}
 	}
-	return filePath, nil
+	return "", ErrNotFound
 }
 
-// AcceptMessage performs all-or-nothing acceptance of a PUT message (Rules 3 & 4) without requiring signatures
-// (used only when unsigned mode is explicitly chosen).
-func (s *Storage) AcceptMessage(id string, payload any, attachments []AttachmentReader) (*Message, error) {
-	return s.acceptMessageInternal(id, payload, attachments, "", false)
-}
-
-// AcceptSignedMessage performs all-or-nothing acceptance of a PUT message (Rules 3 & 4),
-// strictly requiring configured signing keys and verifying the sender's Ed25519 signature (fail-closed).
-func (s *Storage) AcceptSignedMessage(id string, payload any, attachments []AttachmentReader, sigHex string) (*Message, error) {
-	return s.acceptMessageInternal(id, payload, attachments, sigHex, true)
-}
-
-func (s *Storage) hashIncomingCandidateLocked(cleanID string, payload any, attachments []AttachmentReader) ([]AttachmentInfo, string, error) {
-	if len(attachments) > MaxAttachmentsPerMessage {
-		return nil, "", ErrTooManyAttachments
+// DeleteInboxMessageScoped removes a delivered inbox directory in one atomic rename-then-purge operation
+// while retaining its durable acceptance record in accepted.json for Rule 5 repeated ACKs.
+func (s *Storage) DeleteInboxMessageScoped(key ScopedKey) error {
+	if err := key.Validate(); err != nil {
+		return err
 	}
-	var attInfos []AttachmentInfo
-	seenNames := make(map[string]bool)
-	for _, att := range attachments {
-		cleanName, err := SanitizeFilename(att.Name)
-		if err != nil {
-			return nil, "", err
-		}
-		cleanMedia, err := ValidateMediaType(att.MediaType)
-		if err != nil {
-			return nil, "", err
-		}
-		if seenNames[cleanName] {
-			return nil, "", fmt.Errorf("%w: %s", ErrDuplicateAttachment, cleanName)
-		}
-		seenNames[cleanName] = true
-		if att.Reader == nil {
-			return nil, "", fmt.Errorf("nil reader for attachment %s", cleanName)
-		}
-
-		hasher := sha256.New()
-		limitReader := io.LimitReader(att.Reader, s.maxUploadSize+1)
-		n, err := io.Copy(hasher, limitReader)
-		if err != nil {
-			return nil, "", err
-		}
-		if n > s.maxUploadSize {
-			return nil, "", ErrFileTooLarge
-		}
-		attInfos = append(attInfos, AttachmentInfo{
-			Name:      cleanName,
-			Size:      n,
-			SHA256:    hex.EncodeToString(hasher.Sum(nil)),
-			MediaType: cleanMedia,
-		})
-	}
-	incomingDigest, err := s.computeIncomingDigestLocked(cleanID, payload, attInfos)
-	if err != nil {
-		return nil, "", err
-	}
-	return attInfos, incomingDigest, nil
-}
-
-func (s *Storage) verifyDuplicateCandidateLocked(
-	cleanID string,
-	payload any,
-	attachments []AttachmentReader,
-	sigHex string,
-	requireSignature bool,
-	expectedDigest string,
-	expectedReceipt string,
-) ([]AttachmentInfo, error) {
-	attInfos, incomingDigest, err := s.hashIncomingCandidateLocked(cleanID, payload, attachments)
-	if err != nil {
-		return nil, err
-	}
-
-	if (requireSignature || strings.TrimSpace(sigHex) != "") && s.signingConfigured {
-		if err := VerifyPutMessage(s.peerPubKey, s.peerIdentity, s.localIdentity, cleanID, payload, attInfos, sigHex); err != nil {
-			return nil, err
-		}
-	}
-
-	if expectedDigest == "" || !strings.EqualFold(incomingDigest, expectedDigest) {
-		return nil, ErrConflictingDuplicate
-	}
-
-	if (requireSignature || strings.TrimSpace(sigHex) != "") && s.signingConfigured && expectedReceipt != "" {
-		if err := VerifyAckReceipt(s.ownPubKey, s.localIdentity, cleanID, strings.TrimSpace(sigHex), expectedReceipt); err != nil {
-			return nil, ErrInvalidSignature
-		}
-	}
-
-	return attInfos, nil
-}
-
-func (s *Storage) acceptMessageInternal(id string, payload any, attachments []AttachmentReader, sigHex string, requireSignature bool) (*Message, error) {
-	if len(attachments) > MaxAttachmentsPerMessage {
-		return nil, ErrTooManyAttachments
-	}
-	if payload == nil {
-		payload = map[string]any{}
-	}
-
-	cleanID, err := SanitizeID(id)
-	if err != nil {
-		return nil, err
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if requireSignature && !s.signingConfigured {
-		return nil, ErrSigningNotConfigured
-	}
-
-	dirKey := storageDirKey(cleanID)
-	committingPath := filepath.Join(s.committingDir, dirKey)
+	dirKey := scopedStorageDirKeyUnchecked(key)
 	targetDir := filepath.Join(s.inboxDir, dirKey)
 
-	// 0. Unresolved durability check: if accepted.json was previously renamed on disk for this ID
-	//    but directory synchronization or inbox exposure failed, verify full content + signature match
-	//    and retry finalization.
-	if pendingMsg, isPending := s.pendingCommits[cleanID]; isPending {
-		expectedDigest := pendingMsg.Digest
-		if expectedDigest == "" {
-			expectedDigest, _ = s.computeIncomingDigestLocked(cleanID, pendingMsg.Payload, pendingMsg.Attachments)
+	var nonce [8]byte
+	_, _ = rand.Read(nonce[:])
+	trashDir := filepath.Join(s.stagingDir, fmt.Sprintf("del-%s-%s", dirKey, hex.EncodeToString(nonce[:])))
+
+	s.mu.Lock()
+	if err := os.Rename(targetDir, trashDir); err != nil {
+		s.mu.Unlock()
+		if os.IsNotExist(err) {
+			return ErrNotFound
 		}
-		if _, err := s.verifyDuplicateCandidateLocked(cleanID, payload, attachments, sigHex, requireSignature, expectedDigest, pendingMsg.AckReceipt); err != nil {
-			return nil, err
-		}
-		return s.finalizePendingCommitLocked(cleanID)
+		return err
 	}
+	syncErr := s.syncDirLocked(s.inboxDir)
+	s.mu.Unlock()
 
-	// 1. Confirmed duplicate check: applies identically whether inbox/m-<sha256(id)> still exists on disk
-	//    or has already been archived/deleted by a downstream consumer.
-	if rec, isAccepted := s.acceptedRecords[cleanID]; isAccepted {
-		_, existing, resolveErr := s.resolveInboxDirLocked(cleanID)
-		expectedDigest := rec.Digest
-		if expectedDigest == "" && resolveErr == nil && existing != nil {
-			expectedDigest, _ = s.computeIncomingDigestLocked(cleanID, existing.Payload, existing.Attachments)
-			if expectedDigest != "" {
-				rec.Digest = expectedDigest
-				s.acceptedRecords[cleanID] = rec
-			}
-		}
-		attInfos, err := s.verifyDuplicateCandidateLocked(cleanID, payload, attachments, sigHex, requireSignature, expectedDigest, rec.AckReceipt)
-		if err != nil {
-			return nil, err
-		}
+	_ = os.RemoveAll(trashDir)
+	return syncErr
+}
 
-		origAcceptedAt := rec.AcceptedAt.UTC()
-		if resolveErr == nil && existing != nil {
-			if existing.AcceptedAt == nil {
-				existing.AcceptedAt = &origAcceptedAt
-			}
-			if existing.AckReceipt == "" {
-				existing.AckReceipt = rec.AckReceipt
-			}
-			return existing, nil
-		}
-
-		return &Message{
-			ID:          cleanID,
-			AcceptedAt:  &origAcceptedAt,
-			Payload:     payload,
-			Attachments: attInfos,
-			Signature:   strings.TrimSpace(sigHex),
-			AckReceipt:  rec.AckReceipt,
-			Digest:      expectedDigest,
-		}, nil
-	}
-
-	// 2. Pre-check destination directories before staging. NEVER call RemoveAll on an existing inbox directory.
-	if _, statErr := os.Stat(targetDir); statErr == nil {
-		existing, readErr := readMessageJSON(targetDir)
-		if readErr != nil || existing.ID != cleanID {
-			return nil, ErrStorageCollision
-		}
-		existingDigest := existing.Digest
-		if existingDigest == "" {
-			existingDigest, err = s.computeIncomingDigestLocked(existing.ID, existing.Payload, existing.Attachments)
-			if err != nil {
-				return nil, err
-			}
-			existing.Digest = existingDigest
-		}
-		if _, err := s.verifyDuplicateCandidateLocked(cleanID, payload, attachments, sigHex, requireSignature, existingDigest, existing.AckReceipt); err != nil {
-			return nil, err
-		}
-		acceptedAt := time.Now().UTC()
-		if existing.AcceptedAt != nil && !existing.AcceptedAt.IsZero() {
-			acceptedAt = existing.AcceptedAt.UTC()
-		}
-		existing.AcceptedAt = &acceptedAt
-
-		candidateRec := AcceptedRecord{
-			AcceptedAt: acceptedAt,
-			AckReceipt: existing.AckReceipt,
-			Digest:     existingDigest,
-		}
-		renamedOnDisk, pErr := s.persistAcceptedRecordsWithCandidateLocked(cleanID, &candidateRec)
-		if pErr != nil {
-			if renamedOnDisk {
-				s.pendingCommits[cleanID] = existing
-			}
-			return nil, fmt.Errorf("persisting accepted ID: %w", pErr)
-		}
-		s.pendingCommits[cleanID] = existing
-		return s.finalizePendingCommitLocked(cleanID)
-	} else if !os.IsNotExist(statErr) {
-		return nil, statErr
-	}
-
-	if _, statErr := os.Stat(committingPath); statErr == nil {
-		existing, readErr := readMessageJSON(committingPath)
-		if readErr == nil && existing.ID != cleanID {
-			return nil, ErrStorageCollision
-		}
-		if err := os.RemoveAll(committingPath); err != nil {
-			return nil, err
-		}
-	} else if !os.IsNotExist(statErr) {
-		return nil, statErr
-	}
-
-	// 3. Stage files and message.json inside dedicated .staging/ namespace: all-or-nothing
-	tmpDir := filepath.Join(s.stagingDir, fmt.Sprintf("inbox-%s-%d", dirKey, time.Now().UTC().UnixNano()))
-	tmpAttachmentsDir := filepath.Join(tmpDir, "attachments")
-	if err := os.MkdirAll(tmpAttachmentsDir, 0700); err != nil {
-		return nil, err
-	}
-
-	var attInfos []AttachmentInfo
-	seenNames := make(map[string]bool)
-	for _, att := range attachments {
-		cleanName, err := SanitizeFilename(att.Name)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		cleanMedia, err := ValidateMediaType(att.MediaType)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		if seenNames[cleanName] {
-			_ = os.RemoveAll(tmpDir)
-			return nil, fmt.Errorf("%w: %s", ErrDuplicateAttachment, cleanName)
-		}
-		seenNames[cleanName] = true
-		if att.Reader == nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, fmt.Errorf("nil reader for attachment %s", cleanName)
-		}
-
-		dstPath := filepath.Join(tmpAttachmentsDir, cleanName)
-		dstFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			if errors.Is(err, os.ErrExist) {
-				return nil, fmt.Errorf("%w: %s", ErrDuplicateAttachment, cleanName)
-			}
-			return nil, err
-		}
-
-		hasher := sha256.New()
-		writer := io.MultiWriter(dstFile, hasher)
-		limitReader := io.LimitReader(att.Reader, s.maxUploadSize+1)
-
-		n, err := io.Copy(writer, limitReader)
-		if err != nil {
-			_ = dstFile.Close()
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		if n > s.maxUploadSize {
-			_ = dstFile.Close()
-			_ = os.RemoveAll(tmpDir)
-			return nil, ErrFileTooLarge
-		}
-		if err := dstFile.Sync(); err != nil {
-			_ = dstFile.Close()
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		if err := dstFile.Close(); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-
-		attInfos = append(attInfos, AttachmentInfo{
-			Name:      cleanName,
-			Size:      n,
-			SHA256:    hex.EncodeToString(hasher.Sum(nil)),
-			MediaType: cleanMedia,
-		})
-	}
-	if err := s.syncDirLocked(tmpAttachmentsDir); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-
-	if (requireSignature || strings.TrimSpace(sigHex) != "") && s.signingConfigured {
-		if err := VerifyPutMessage(s.peerPubKey, s.peerIdentity, s.localIdentity, cleanID, payload, attInfos, sigHex); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-	}
-
-	incomingDigest, err := s.computeIncomingDigestLocked(cleanID, payload, attInfos)
+// DeleteInboxMessage removes a delivered inbox message under default scope while keeping accepted.json intact.
+func (s *Storage) DeleteInboxMessage(id string) error {
+	cleanID, err := SanitizeID(id)
 	if err != nil {
+		return err
+	}
+	s.mu.RLock()
+	key := s.defaultInboxKeyLocked(cleanID)
+	s.mu.RUnlock()
+	return s.DeleteInboxMessageScoped(key)
+}
+
+// AcceptDescriptorMessage validates canonicalDescBytes, streams and verifies all part lengths and supplied SHA-256 digests
+// (outside the global mutex), verifies any required signature, and commits atomically under key = desc.ScopedKey().
+func (s *Storage) AcceptDescriptorMessage(canonicalDescBytes []byte, partReaders []io.Reader, sigHex string, requireSignature bool) (*Message, error) {
+	desc, err := DecodeDescriptor(canonicalDescBytes)
+	if err != nil {
+		return nil, err
+	}
+	if len(partReaders) != len(desc.Parts) {
+		return nil, fmt.Errorf("%w: got %d part readers for %d declared parts", ErrInvalidDescriptor, len(partReaders), len(desc.Parts))
+	}
+
+	s.mu.RLock()
+	signing := s.signingConfigured
+	localID := s.localIdentity
+	peerID := s.peerIdentity
+	peerPub := s.peerPubKey
+	ownPriv := s.ownPrivKey
+	syncFn := s.syncDirFn
+	s.mu.RUnlock()
+	if syncFn == nil {
+		syncFn = SyncDir
+	}
+
+	if requireSignature && !signing {
+		return nil, ErrSigningNotConfigured
+	}
+	if signing && (desc.SenderID != peerID || desc.ReceiverID != localID) {
+		return nil, ErrInvalidSignature
+	}
+
+	sigTrimmed := strings.TrimSpace(sigHex)
+	if (requireSignature || sigTrimmed != "") && signing {
+		if err := VerifyDescriptor(peerPub, peerID, localID, canonicalDescBytes, sigTrimmed); err != nil {
+			return nil, err
+		}
+	}
+
+	key := desc.ScopedKey()
+	dirKey := scopedStorageDirKeyUnchecked(key)
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, err
+	}
+	tmpDir := filepath.Join(s.stagingDir, fmt.Sprintf("inbox-%s-%s", dirKey, hex.EncodeToString(nonce[:])))
+	partsDir := filepath.Join(tmpDir, partsSubdirName)
+	if err := os.Mkdir(tmpDir, 0700); err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(partsDir, 0700); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
 
+	for i, part := range desc.Parts {
+		expectedLen := part.ByteLength
+		if _, _, err := streamAndHashPart(filepath.Join(partsDir, partFileName(i)), partReaders[i], s.maxUploadSize, &expectedLen, part.SHA256, false); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return nil, err
+		}
+	}
+	if err := syncFn(partsDir); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
+	}
+
+	descRef := computeDescriptorRefUnchecked(canonicalDescBytes)
+	refHex := hex.EncodeToString(descRef[:])
 	ackReceipt := ""
-	if s.signingConfigured {
-		ackReceipt, err = SignAckReceipt(s.ownPrivKey, s.localIdentity, cleanID, sigHex)
+	if signing {
+		ackReceipt, err = SignDescriptorReceipt(ownPriv, descRef)
 		if err != nil {
 			_ = os.RemoveAll(tmpDir)
 			return nil, err
@@ -1373,30 +2072,231 @@ func (s *Storage) acceptMessageInternal(id string, payload any, attachments []At
 	}
 
 	acceptedAt := time.Now().UTC()
-	msg := &Message{
-		ID:          cleanID,
-		AcceptedAt:  &acceptedAt,
-		Payload:     payload,
-		Attachments: attInfos,
-		Signature:   strings.TrimSpace(sigHex),
-		AckReceipt:  ackReceipt,
-		Digest:      incomingDigest,
+	meta := spoolMetaJSON{
+		SpoolFormat:   SpoolFormatVersionV2,
+		DescriptorRef: refHex,
+		AcceptedAt:    &acceptedAt,
+		Signature:     sigTrimmed,
+		AckReceipt:    ackReceipt,
+	}
+	metaBytes, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
+	}
+	if err := writeNewSyncedFile(filepath.Join(tmpDir, descriptorFileName), canonicalDescBytes); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
+	}
+	if err := writeNewSyncedFile(filepath.Join(tmpDir, metaFileName), metaBytes); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
+	}
+	if err := syncFn(tmpDir); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
 	}
 
-	if _, err := s.writeAtomicJSONWithCommitState(filepath.Join(tmpDir, "message.json"), msg); err != nil {
-		_ = os.RemoveAll(tmpDir)
+	msg := buildMessageModel(desc, canonicalDescBytes, descRef, meta)
+	return s.commitStagedInboxMessage(key, dirKey, tmpDir, msg, refHex, sigTrimmed, requireSignature)
+}
+
+// AcceptMessage performs all-or-nothing acceptance under the default inbox context without requiring signatures.
+func (s *Storage) AcceptMessage(id string, payload PayloadSource, attachments []AttachmentReader) (*Message, error) {
+	return s.acceptFromSources(id, payload, attachments, "", false)
+}
+
+// AcceptSignedMessage performs all-or-nothing acceptance under the default inbox context, strictly verifying the sender signature.
+func (s *Storage) AcceptSignedMessage(id string, payload PayloadSource, attachments []AttachmentReader, sigHex string) (*Message, error) {
+	return s.acceptFromSources(id, payload, attachments, sigHex, true)
+}
+
+func (s *Storage) acceptFromSources(id string, payload PayloadSource, attachments []AttachmentReader, sigHex string, requireSignature bool) (*Message, error) {
+	if !payload.IsConfigured() {
+		return nil, ErrMissingPayload
+	}
+	if len(attachments) > MaxAttachmentsPerMessage {
+		return nil, ErrTooManyAttachments
+	}
+	cleanID, err := SanitizeID(id)
+	if err != nil || cleanID != id {
+		return nil, ErrInvalidID
+	}
+
+	s.mu.RLock()
+	signing := s.signingConfigured
+	key := s.defaultInboxKeyLocked(cleanID)
+	peerPub := s.peerPubKey
+	ownPriv := s.ownPrivKey
+	syncFn := s.syncDirFn
+	s.mu.RUnlock()
+	if syncFn == nil {
+		syncFn = SyncDir
+	}
+
+	if requireSignature && !signing {
+		return nil, ErrSigningNotConfigured
+	}
+
+	var receiptKey ed25519.PrivateKey
+	var verifyPub ed25519.PublicKey
+	if signing {
+		receiptKey = ownPriv
+		verifyPub = peerPub
+	}
+
+	now := time.Now().UTC()
+	tmpDir, msg, descRef, err := stageFromReaders(stageBuildParams{
+		parentTempDir:     s.stagingDir,
+		prefix:            "inbox",
+		key:               key,
+		payload:           payload,
+		attachments:       attachments,
+		maxPayloadBytes:   s.maxUploadSize,
+		maxAttachBytes:    s.maxUploadSize,
+		computeDigests:    true,
+		verifyPeerPub:     verifyPub,
+		incomingSigHex:    sigHex,
+		requireIncomingSg: requireSignature,
+		acceptedAt:        &now,
+		receiptPrivKey:    receiptKey,
+		syncDir:           syncFn,
+	})
+	if err != nil {
 		return nil, err
 	}
-	if err := s.syncDirLocked(tmpDir); err != nil {
+
+	dirKey := scopedStorageDirKeyUnchecked(key)
+	refHex := hex.EncodeToString(descRef[:])
+	return s.commitStagedInboxMessage(key, dirKey, tmpDir, msg, refHex, strings.TrimSpace(sigHex), requireSignature)
+}
+
+func (s *Storage) commitStagedInboxMessage(
+	key ScopedKey,
+	dirKey string,
+	tmpDir string,
+	stagedMsg *Message,
+	incomingRefHex string,
+	sigTrimmed string,
+	requireSignature bool,
+) (*Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if requireSignature && !s.signingConfigured {
 		_ = os.RemoveAll(tmpDir)
-		return nil, err
+		return nil, ErrSigningNotConfigured
 	}
+
+	canon := key.CanonicalString()
+	committingPath := filepath.Join(s.committingDir, dirKey)
+	targetDir := filepath.Join(s.inboxDir, dirKey)
+
+	checkDuplicateRefLocked := func(expectedRefHex, expectedReceipt string) error {
+		if expectedRefHex == "" || !strings.EqualFold(incomingRefHex, expectedRefHex) {
+			return ErrConflictingDuplicate
+		}
+		if (requireSignature || sigTrimmed != "") && s.signingConfigured && expectedReceipt != "" {
+			var expRef [32]byte
+			raw, err := hex.DecodeString(expectedRefHex)
+			if err != nil || len(raw) != 32 {
+				return ErrInvalidSignature
+			}
+			copy(expRef[:], raw)
+			if err := VerifyDescriptorReceipt(s.ownPubKey, expRef, expectedReceipt); err != nil {
+				return ErrInvalidSignature
+			}
+		}
+		return nil
+	}
+
+	// 0. Unresolved durability commit check
+	if pendingMsg, isPending := s.pendingCommits[canon]; isPending {
+		_ = os.RemoveAll(tmpDir)
+		if err := checkDuplicateRefLocked(pendingMsg.DescriptorRef, pendingMsg.AckReceipt); err != nil {
+			return nil, err
+		}
+		return s.finalizePendingCommitLocked(canon)
+	}
+
+	// 1. Confirmed duplicate check (applies identically whether inbox directory still exists or was deleted)
+	if rec, isAccepted := s.acceptedRecords[canon]; isAccepted {
+		_ = os.RemoveAll(tmpDir)
+		if err := checkDuplicateRefLocked(rec.DescriptorRef, rec.AckReceipt); err != nil {
+			return nil, err
+		}
+		origAcceptedAt := rec.AcceptedAt.UTC()
+		if _, existing, resolveErr := s.resolveInboxScopedLocked(key); resolveErr == nil && existing != nil {
+			existing.AcceptedAt = &origAcceptedAt
+			if existing.AckReceipt == "" {
+				existing.AckReceipt = rec.AckReceipt
+			}
+			return existing, nil
+		}
+		stagedMsg.AcceptedAt = &origAcceptedAt
+		stagedMsg.AckReceipt = rec.AckReceipt
+		return stagedMsg, nil
+	}
+
+	// 2. Pre-check existing inbox directory before touching .committing/
+	if _, statErr := os.Stat(targetDir); statErr == nil {
+		_ = os.RemoveAll(tmpDir)
+		existing, readErr := readMessageSnapshot(targetDir)
+		if readErr != nil || existing.ScopedKey() != key {
+			return nil, ErrStorageCollision
+		}
+		if err := checkDuplicateRefLocked(existing.DescriptorRef, existing.AckReceipt); err != nil {
+			return nil, err
+		}
+		acceptedAt := time.Now().UTC()
+		if existing.AcceptedAt != nil && !existing.AcceptedAt.IsZero() {
+			acceptedAt = existing.AcceptedAt.UTC()
+		}
+		existing.AcceptedAt = &acceptedAt
+		candidateRec := AcceptedRecord{
+			SenderID:      key.SenderID,
+			ReceiverID:    key.ReceiverID,
+			ExchangeScope: key.ExchangeScope,
+			MessageID:     key.MessageID,
+			DescriptorRef: existing.DescriptorRef,
+			AcceptedAt:    acceptedAt,
+			AckReceipt:    existing.AckReceipt,
+		}
+		renamedOnDisk, pErr := s.persistAcceptedRecordsWithCandidateLocked(canon, &candidateRec)
+		if pErr != nil {
+			if renamedOnDisk {
+				s.pendingCommits[canon] = existing
+			}
+			return nil, fmt.Errorf("persisting accepted record: %w", pErr)
+		}
+		s.pendingCommits[canon] = existing
+		return s.finalizePendingCommitLocked(canon)
+	} else if !os.IsNotExist(statErr) {
+		_ = os.RemoveAll(tmpDir)
+		return nil, statErr
+	}
+
+	if _, statErr := os.Stat(committingPath); statErr == nil {
+		existing, readErr := readMessageSnapshot(committingPath)
+		if readErr == nil && existing.ScopedKey() != key {
+			_ = os.RemoveAll(tmpDir)
+			return nil, ErrStorageCollision
+		}
+		if err := os.RemoveAll(committingPath); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return nil, err
+		}
+	} else if !os.IsNotExist(statErr) {
+		_ = os.RemoveAll(tmpDir)
+		return nil, statErr
+	}
+
 	if err := s.syncDirLocked(s.stagingDir); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
 
-	// 4. Move staged message to .committing/m-<sha256(id)> (invisible to external inbox/ consumers).
+	// 3. Move staged snapshot into .committing/m-<hash> (invisible to inbox/ consumers)
 	if err := os.Rename(tmpDir, committingPath); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
@@ -1406,39 +2306,47 @@ func (s *Storage) acceptMessageInternal(id string, payload any, attachments []At
 		return nil, err
 	}
 
-	// 5. Persist consolidated accepted.json (id -> {accepted_at, ack_receipt, digest}) and synchronize dataDir BEFORE exposing inbox/.
-	candidateRec := AcceptedRecord{
-		AcceptedAt: acceptedAt,
-		AckReceipt: ackReceipt,
-		Digest:     incomingDigest,
+	// 4. Persist accepted.json and sync dataDir BEFORE exposing inbox/
+	acceptedAt := time.Now().UTC()
+	if stagedMsg.AcceptedAt != nil && !stagedMsg.AcceptedAt.IsZero() {
+		acceptedAt = stagedMsg.AcceptedAt.UTC()
 	}
-	renamedOnDisk, err := s.persistAcceptedRecordsWithCandidateLocked(cleanID, &candidateRec)
+	candidateRec := AcceptedRecord{
+		SenderID:      key.SenderID,
+		ReceiverID:    key.ReceiverID,
+		ExchangeScope: key.ExchangeScope,
+		MessageID:     key.MessageID,
+		DescriptorRef: incomingRefHex,
+		AcceptedAt:    acceptedAt,
+		AckReceipt:    stagedMsg.AckReceipt,
+	}
+	renamedOnDisk, err := s.persistAcceptedRecordsWithCandidateLocked(canon, &candidateRec)
 	if err != nil {
 		if !renamedOnDisk {
 			_ = os.RemoveAll(committingPath)
 			_ = s.syncDirLocked(s.committingDir)
-			return nil, fmt.Errorf("persisting accepted ID: %w", err)
+			return nil, fmt.Errorf("persisting accepted record: %w", err)
 		}
-		s.pendingCommits[cleanID] = msg
-		return nil, fmt.Errorf("syncing accepted ID index: %w", err)
+		s.pendingCommits[canon] = stagedMsg
+		return nil, fmt.Errorf("syncing accepted index: %w", err)
 	}
 
-	// 6. Finalize inbox exposure + directory synchronization before confirming acceptedRecords[cleanID].
-	s.pendingCommits[cleanID] = msg
-	return s.finalizePendingCommitLocked(cleanID)
+	s.pendingCommits[canon] = stagedMsg
+	return s.finalizePendingCommitLocked(canon)
 }
 
-func (s *Storage) finalizePendingCommitLocked(cleanID string) (*Message, error) {
-	pendingMsg, ok := s.pendingCommits[cleanID]
+func (s *Storage) finalizePendingCommitLocked(canonKey string) (*Message, error) {
+	pendingMsg, ok := s.pendingCommits[canonKey]
 	if !ok {
 		return nil, ErrNotFound
 	}
 
 	if err := s.syncDirLocked(s.dataDir); err != nil {
-		return nil, fmt.Errorf("syncing accepted ID index: %w", err)
+		return nil, fmt.Errorf("syncing accepted index: %w", err)
 	}
 
-	dirKey := storageDirKey(cleanID)
+	key := pendingMsg.ScopedKey()
+	dirKey := scopedStorageDirKeyUnchecked(key)
 	committingPath := filepath.Join(s.committingDir, dirKey)
 	targetDir := filepath.Join(s.inboxDir, dirKey)
 	if _, statErr := os.Stat(committingPath); statErr == nil {
@@ -1464,25 +2372,24 @@ func (s *Storage) finalizePendingCommitLocked(cleanID string) (*Message, error) 
 	}
 	pendingMsg.AcceptedAt = &acceptedAt
 
-	digest := pendingMsg.Digest
-	if digest == "" {
-		digest, _ = s.computeIncomingDigestLocked(cleanID, pendingMsg.Payload, pendingMsg.Attachments)
+	s.acceptedRecords[canonKey] = AcceptedRecord{
+		SenderID:      key.SenderID,
+		ReceiverID:    key.ReceiverID,
+		ExchangeScope: key.ExchangeScope,
+		MessageID:     key.MessageID,
+		DescriptorRef: pendingMsg.DescriptorRef,
+		AcceptedAt:    acceptedAt,
+		AckReceipt:    pendingMsg.AckReceipt,
 	}
-
-	s.acceptedRecords[cleanID] = AcceptedRecord{
-		AcceptedAt: acceptedAt,
-		AckReceipt: pendingMsg.AckReceipt,
-		Digest:     digest,
-	}
-	delete(s.pendingCommits, cleanID)
+	delete(s.pendingCommits, canonKey)
 	return pendingMsg, nil
 }
 
 // -----------------------------------------------------------------------------
-// Persistence & Recovery Helpers
+// Persistence & Crash Recovery
 // -----------------------------------------------------------------------------
 
-func (s *Storage) loadAcceptedIDs() error {
+func (s *Storage) loadAcceptedRecords() error {
 	_ = os.RemoveAll(s.stagingDir)
 	if err := os.MkdirAll(s.stagingDir, 0700); err != nil {
 		return err
@@ -1504,17 +2411,20 @@ func (s *Storage) loadAcceptedIDs() error {
 			}
 			return errors.New("invalid accepted.json format")
 		}
-		for id, rec := range mapFormat {
-			clean, err := SanitizeID(id)
-			if err != nil || clean != id {
-				return ErrInvalidID
+		for canonKey, rec := range mapFormat {
+			k := rec.ScopedKey()
+			if err := k.Validate(); err != nil || k.CanonicalString() != canonKey {
+				return ErrInvalidDescriptor
+			}
+			if raw, dErr := hex.DecodeString(rec.DescriptorRef); dErr != nil || len(raw) != 32 {
+				return ErrInvalidDescriptor
 			}
 			if rec.AcceptedAt.IsZero() {
 				rec.AcceptedAt = time.Now().UTC()
 			} else {
 				rec.AcceptedAt = rec.AcceptedAt.UTC()
 			}
-			s.acceptedRecords[clean] = rec
+			s.acceptedRecords[canonKey] = rec
 		}
 	}
 
@@ -1534,20 +2444,13 @@ func (s *Storage) loadAcceptedIDs() error {
 				commChanged = true
 				continue
 			}
-			msg, readErr := readMessageJSON(commPath)
-			if readErr == nil && entry.Name() == storageDirKey(msg.ID) {
-				if rec, ok := s.acceptedRecords[msg.ID]; ok {
-					updated := false
+			msg, readErr := readMessageSnapshot(commPath)
+			if readErr == nil && entry.Name() == scopedStorageDirKeyUnchecked(msg.ScopedKey()) {
+				canon := msg.ScopedKey().CanonicalString()
+				if rec, ok := s.acceptedRecords[canon]; ok && strings.EqualFold(rec.DescriptorRef, msg.DescriptorRef) {
 					if msg.AckReceipt != "" && rec.AckReceipt == "" {
 						rec.AckReceipt = msg.AckReceipt
-						updated = true
-					}
-					if msg.Digest != "" && rec.Digest == "" {
-						rec.Digest = msg.Digest
-						updated = true
-					}
-					if updated {
-						s.acceptedRecords[msg.ID] = rec
+						s.acceptedRecords[canon] = rec
 						needsPersist = true
 					}
 					dstInbox := filepath.Join(s.inboxDir, entry.Name())
@@ -1585,39 +2488,36 @@ func (s *Storage) loadAcceptedIDs() error {
 				continue
 			}
 			dirName := entry.Name()
-			msg, readErr := readMessageJSON(filepath.Join(s.inboxDir, dirName))
+			msg, readErr := readMessageSnapshot(filepath.Join(s.inboxDir, dirName))
 			if readErr != nil {
 				continue
 			}
-			if dirName != storageDirKey(msg.ID) {
+			key := msg.ScopedKey()
+			if dirName != scopedStorageDirKeyUnchecked(key) {
 				continue
 			}
-			rec, exists := s.acceptedRecords[msg.ID]
+			canon := key.CanonicalString()
+			rec, exists := s.acceptedRecords[canon]
 			if !exists {
 				acceptedAt := time.Now().UTC()
 				if msg.AcceptedAt != nil && !msg.AcceptedAt.IsZero() {
 					acceptedAt = msg.AcceptedAt.UTC()
 				}
-				rec = AcceptedRecord{
-					AcceptedAt: acceptedAt,
-					AckReceipt: msg.AckReceipt,
-					Digest:     msg.Digest,
+				s.acceptedRecords[canon] = AcceptedRecord{
+					SenderID:      key.SenderID,
+					ReceiverID:    key.ReceiverID,
+					ExchangeScope: key.ExchangeScope,
+					MessageID:     key.MessageID,
+					DescriptorRef: msg.DescriptorRef,
+					AcceptedAt:    acceptedAt,
+					AckReceipt:    msg.AckReceipt,
 				}
-				s.acceptedRecords[msg.ID] = rec
 				needsPersist = true
 				continue
 			}
-			updated := false
 			if msg.AckReceipt != "" && rec.AckReceipt == "" {
 				rec.AckReceipt = msg.AckReceipt
-				updated = true
-			}
-			if msg.Digest != "" && rec.Digest == "" {
-				rec.Digest = msg.Digest
-				updated = true
-			}
-			if updated {
-				s.acceptedRecords[msg.ID] = rec
+				s.acceptedRecords[canon] = rec
 				needsPersist = true
 			}
 		}
@@ -1631,27 +2531,32 @@ func (s *Storage) loadAcceptedIDs() error {
 	return nil
 }
 
-func (s *Storage) persistAcceptedRecordsWithCandidateLocked(candidateID string, candidate *AcceptedRecord) (bool, error) {
+func (s *Storage) persistAcceptedRecordsWithCandidateLocked(candidateCanon string, candidate *AcceptedRecord) (bool, error) {
 	consolidated := make(map[string]AcceptedRecord, len(s.acceptedRecords)+len(s.pendingCommits)+1)
-	for id, rec := range s.acceptedRecords {
+	for k, rec := range s.acceptedRecords {
 		rec.AcceptedAt = rec.AcceptedAt.UTC()
-		consolidated[id] = rec
+		consolidated[k] = rec
 	}
-	for id, pending := range s.pendingCommits {
+	for k, pending := range s.pendingCommits {
 		acceptedAt := time.Now().UTC()
 		if pending.AcceptedAt != nil && !pending.AcceptedAt.IsZero() {
 			acceptedAt = pending.AcceptedAt.UTC()
 		}
-		consolidated[id] = AcceptedRecord{
-			AcceptedAt: acceptedAt,
-			AckReceipt: pending.AckReceipt,
-			Digest:     pending.Digest,
+		pk := pending.ScopedKey()
+		consolidated[k] = AcceptedRecord{
+			SenderID:      pk.SenderID,
+			ReceiverID:    pk.ReceiverID,
+			ExchangeScope: pk.ExchangeScope,
+			MessageID:     pk.MessageID,
+			DescriptorRef: pending.DescriptorRef,
+			AcceptedAt:    acceptedAt,
+			AckReceipt:    pending.AckReceipt,
 		}
 	}
-	if candidateID != "" && candidate != nil {
+	if candidateCanon != "" && candidate != nil {
 		c := *candidate
 		c.AcceptedAt = c.AcceptedAt.UTC()
-		consolidated[candidateID] = c
+		consolidated[candidateCanon] = c
 	}
 	return s.writeAtomicJSONWithCommitState(s.acceptedFile, consolidated)
 }
@@ -1662,32 +2567,17 @@ func (s *Storage) writeAtomicJSONWithCommitState(targetPath string, v any) (bool
 		return false, err
 	}
 
+	var nonce [8]byte
+	_, _ = rand.Read(nonce[:])
 	nameSum := sha256.Sum256([]byte(filepath.Base(targetPath)))
-	tmpPath := filepath.Join(s.stagingDir, fmt.Sprintf("json-%s-%d", hex.EncodeToString(nameSum[:8]), time.Now().UTC().UnixNano()))
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
-	if err != nil {
-		return false, err
-	}
-
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return false, err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return false, err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
+	tmpPath := filepath.Join(s.stagingDir, fmt.Sprintf("json-%s-%s", hex.EncodeToString(nameSum[:8]), hex.EncodeToString(nonce[:])))
+	if err := writeNewSyncedFile(tmpPath, data); err != nil {
 		return false, err
 	}
 	if err := s.syncDirLocked(s.stagingDir); err != nil {
 		_ = os.Remove(tmpPath)
 		return false, err
 	}
-
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return false, err

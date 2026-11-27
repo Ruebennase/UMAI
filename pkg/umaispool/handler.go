@@ -20,17 +20,14 @@ const (
 
 	// DefaultMultipartMemory (4 MiB) bounds the multipart parser's in-memory file buffering
 	// (spilling larger uploaded file parts to temporary files cleaned up via MultipartForm.RemoveAll).
-	// Note: this bounds only the multipart parser's file-part RAM threshold, not total HTTP request
-	// or server memory; total request-size limits (MaxBytesReader) and concurrent activity still apply.
 	DefaultMultipartMemory = 4 << 20
 
-	// MultipartEnvelopeOverhead (10 MiB) bounds multipart framing, form fields, and JSON payload overhead
+	// MultipartEnvelopeOverhead (10 MiB) bounds multipart framing, form fields, and payload overhead
 	// on top of Storage.MaxUploadSize() when wrapping incoming POST bodies in http.MaxBytesReader.
 	MultipartEnvelopeOverhead = 10 << 20
 )
 
-// AttachmentMetaEntry declares explicit per-attachment metadata in multipart POST /inbox uploads,
-// avoiding reliance on browser/HTTP multipart Content-Type defaults so absent media_type remains absent.
+// AttachmentMetaEntry declares explicit per-attachment metadata in multipart POST /inbox uploads.
 type AttachmentMetaEntry struct {
 	Name      string `json:"name"`
 	MediaType string `json:"media_type,omitempty"`
@@ -57,37 +54,24 @@ var (
 
 // Principal describes the authenticated caller approved by Authorizer.
 type Principal struct {
-	// Subject identifies the authenticated user or service principal.
-	Subject string
-	// SessionKey optionally identifies the caller's browser session so concurrent
-	// sessions deterministically rotate unclaimed outbox messages.
+	Subject    string
 	SessionKey string
 }
 
 // Authorizer authenticates and authorizes incoming HTTP requests for a given spool Operation.
-// Returning ErrForbidden yields 403 Forbidden; any other non-nil error fails closed with 401 Unauthorized.
 type Authorizer func(r *http.Request, op Operation) (Principal, error)
 
 // HandlerConfig configures a reusable HTTP spool Handler.
 type HandlerConfig struct {
-	// Storage is the underlying spool storage instance (required).
-	Storage *Storage
-	// Authorizer gates every spool endpoint before touching Storage or parsing multipart uploads (required).
-	Authorizer Authorizer
-	// RoutePrefix is the URL path prefix for spool endpoints.
-	// Empty defaults to "/api"; use "/" to mount at the root path ("/outbox", "/inbox", etc.).
-	RoutePrefix string
-	// ListenAddr optionally specifies the server's configured host:port for same-origin Origin validation.
-	ListenAddr string
-	// AllowedServerOrigins optionally lists explicit server origins (e.g. "https://app.example.com")
-	// accepted by same-origin CSRF validation when behind a reverse proxy.
+	Storage              *Storage
+	Authorizer           Authorizer
+	RoutePrefix          string
+	ListenAddr           string
 	AllowedServerOrigins []string
-	// AllowUnsigned explicitly opts into unsigned operation when Storage has no SigningConfig.
-	// When false (default), NewHandler fails closed if Storage.HasSigningConfig() is false.
-	AllowUnsigned bool
+	AllowUnsigned        bool
 }
 
-// Handler exposes the standard UMAI spool HTTP endpoints backed by Storage.
+// Handler exposes the UMAI spool HTTP endpoints backed by Storage.
 type Handler struct {
 	storage       *Storage
 	authorizer    Authorizer
@@ -98,8 +82,7 @@ type Handler struct {
 	mux           *http.ServeMux
 }
 
-// NewHandler validates configuration (failing closed if Storage, Authorizer, or SigningConfig is missing)
-// and returns a ready-to-mount HTTP spool Handler.
+// NewHandler validates configuration and returns a ready-to-mount HTTP spool Handler.
 func NewHandler(cfg HandlerConfig) (*Handler, error) {
 	if cfg.Storage == nil {
 		return nil, ErrMissingStorage
@@ -148,7 +131,7 @@ func normalizeRoutePrefix(raw string) string {
 	return strings.TrimRight(trimmed, "/")
 }
 
-// RoutePrefix returns the normalized route prefix (e.g. "/api" or "" when mounted at "/").
+// RoutePrefix returns the normalized route prefix.
 func (h *Handler) RoutePrefix() string {
 	return h.routePrefix
 }
@@ -164,19 +147,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // RegisterRoutes mounts all UMAI spool endpoints onto mux under h.RoutePrefix().
-// Every registered endpoint enforces security headers, same-origin/CSRF checks, and h.Authorizer.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	p := h.routePrefix
 
 	// Outbox endpoints
 	mux.HandleFunc("GET "+p+"/outbox", h.guard(OpOutboxList, h.handleListOutbox))
 	mux.HandleFunc("GET "+p+"/outbox/{id}", h.guard(OpOutboxRead, h.handleGetOutboxMessage))
+	mux.HandleFunc("GET "+p+"/outbox/{id}/principal", h.guard(OpOutboxRead, h.handleGetOutboxPrincipal))
 	mux.HandleFunc("GET "+p+"/outbox/{id}/attachments/{filename}", h.guard(OpOutboxRead, h.handleGetOutboxAttachment))
 	mux.HandleFunc("POST "+p+"/outbox/ack", h.guard(OpOutboxAck, h.handleAckOutbox))
 
 	// Inbox & acceptance endpoints
 	mux.HandleFunc("GET "+p+"/inbox", h.guard(OpInboxRead, h.handleListInbox))
 	mux.HandleFunc("GET "+p+"/inbox/{id}", h.guard(OpInboxRead, h.handleGetInboxMessage))
+	mux.HandleFunc("GET "+p+"/inbox/{id}/principal", h.guard(OpInboxRead, h.handleGetInboxPrincipal))
 	mux.HandleFunc("GET "+p+"/inbox/{id}/attachments/{filename}", h.guard(OpInboxRead, h.handleGetInboxAttachment))
 	mux.HandleFunc("POST "+p+"/inbox/acceptance", h.guard(OpAcceptanceLookup, h.handleGetAcceptance))
 	mux.HandleFunc("GET "+p+"/accepted", h.guard(OpInboxRead, h.handleListAccepted))
@@ -204,9 +188,6 @@ func (h *Handler) guard(op Operation, fn func(w http.ResponseWriter, r *http.Req
 			return
 		}
 
-		// CSRF protection on state-changing requests (POST, PUT, DELETE, PATCH):
-		// 1. If Origin is present, it must match this server's own origin.
-		// 2. If Origin is omitted on a cookie-bearing request, require X-UMAI-CSRF.
 		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete || r.Method == http.MethodPatch {
 			if origin := r.Header.Get("Origin"); origin != "" {
 				if !h.isSameServerOrigin(origin, r) {
@@ -289,7 +270,7 @@ func (h *Handler) isSameServerOrigin(origin string, r *http.Request) bool {
 // Outbox Route Handlers
 // -----------------------------------------------------------------------------
 
-func (h *Handler) handleListOutbox(w http.ResponseWriter, r *http.Request, principal Principal) {
+func (h *Handler) handleListOutbox(w http.ResponseWriter, _ *http.Request, principal Principal) {
 	msgs, err := h.storage.ListOutboxForSession(principal.SessionKey)
 	if err != nil {
 		writeSpoolError(w, err)
@@ -315,14 +296,36 @@ func (h *Handler) handleGetOutboxMessage(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, msg)
 }
 
+func (h *Handler) handleGetOutboxPrincipal(w http.ResponseWriter, r *http.Request, _ Principal) {
+	id := r.PathValue("id")
+	data, err := h.storage.ReadOutboxPrincipal(id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		writeSpoolError(w, err)
+		return
+	}
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", "attachment; filename=\"principal.bin\"")
+	_, _ = w.Write(data)
+}
+
 func (h *Handler) handleGetOutboxAttachment(w http.ResponseWriter, r *http.Request, _ Principal) {
 	id := r.PathValue("id")
 	filename := r.PathValue("filename")
 	if decodedFile, err := url.PathUnescape(filename); err == nil && decodedFile != "" {
 		filename = decodedFile
 	}
+	cleanName, err := SanitizeFilename(filename)
+	if err != nil {
+		writeSpoolError(w, err)
+		return
+	}
 
-	path, err := h.storage.GetOutboxAttachmentPath(id, filename)
+	path, err := h.storage.GetOutboxAttachmentPath(id, cleanName)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			http.NotFound(w, r)
@@ -332,7 +335,7 @@ func (h *Handler) handleGetOutboxAttachment(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	serveBinaryAttachment(w, r, path)
+	serveBinaryAttachment(w, r, path, cleanName)
 }
 
 type ackRequest struct {
@@ -378,7 +381,7 @@ func (h *Handler) handleAckOutbox(w http.ResponseWriter, r *http.Request, _ Prin
 // Inbox & Acceptance Route Handlers
 // -----------------------------------------------------------------------------
 
-func (h *Handler) handleListInbox(w http.ResponseWriter, r *http.Request, _ Principal) {
+func (h *Handler) handleListInbox(w http.ResponseWriter, _ *http.Request, _ Principal) {
 	msgs, err := h.storage.ListInbox()
 	if err != nil {
 		writeSpoolError(w, err)
@@ -404,14 +407,36 @@ func (h *Handler) handleGetInboxMessage(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, msg)
 }
 
+func (h *Handler) handleGetInboxPrincipal(w http.ResponseWriter, r *http.Request, _ Principal) {
+	id := r.PathValue("id")
+	data, err := h.storage.ReadInboxPrincipal(id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		writeSpoolError(w, err)
+		return
+	}
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", "attachment; filename=\"principal.bin\"")
+	_, _ = w.Write(data)
+}
+
 func (h *Handler) handleGetInboxAttachment(w http.ResponseWriter, r *http.Request, _ Principal) {
 	id := r.PathValue("id")
 	filename := r.PathValue("filename")
 	if decodedFile, err := url.PathUnescape(filename); err == nil && decodedFile != "" {
 		filename = decodedFile
 	}
+	cleanName, err := SanitizeFilename(filename)
+	if err != nil {
+		writeSpoolError(w, err)
+		return
+	}
 
-	path, err := h.storage.GetInboxAttachmentPath(id, filename)
+	path, err := h.storage.GetInboxAttachmentPath(id, cleanName)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			http.NotFound(w, r)
@@ -421,7 +446,7 @@ func (h *Handler) handleGetInboxAttachment(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	serveBinaryAttachment(w, r, path)
+	serveBinaryAttachment(w, r, path, cleanName)
 }
 
 func (h *Handler) handleGetAcceptance(w http.ResponseWriter, r *http.Request, _ Principal) {
@@ -492,21 +517,42 @@ func (h *Handler) handleAcceptMessage(w http.ResponseWriter, r *http.Request, _ 
 	}
 
 	signatureHex := r.FormValue("signature")
+	payloadMediaType := r.FormValue("payload_media_type")
 
-	payloadStr := r.FormValue("payload")
-	var payload any
-	if payloadStr != "" {
-		dec := json.NewDecoder(strings.NewReader(payloadStr))
-		dec.UseNumber()
-		if err := dec.Decode(&payload); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload JSON"})
+	var openFiles []io.Closer
+	defer func() {
+		for _, f := range openFiles {
+			_ = f.Close()
+		}
+	}()
+
+	var payloadSrc PayloadSource
+	if pFiles := r.MultipartForm.File["principal"]; len(pFiles) > 0 {
+		if len(pFiles) > 1 || len(r.MultipartForm.Value["payload"]) > 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ambiguous principal payload fields"})
 			return
 		}
-		var extra any
-		if err := dec.Decode(&extra); err != io.EOF {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "trailing data in payload JSON"})
+		pf, err := pFiles[0].Open()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal storage error"})
 			return
 		}
+		openFiles = append(openFiles, pf)
+		payloadSrc = ReaderPayload(pf)
+	} else if vals, hasVal := r.MultipartForm.Value["payload"]; hasVal {
+		if len(vals) != 1 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "multiple payload fields"})
+			return
+		}
+		payloadSrc = BytesPayload([]byte(vals[0]))
+	} else if r.FormValue("empty_payload") == "1" || r.FormValue("empty_payload") == "true" {
+		payloadSrc = EmptyPayload()
+	} else {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrMissingPayload.Error()})
+		return
+	}
+	if payloadMediaType != "" {
+		payloadSrc = payloadSrc.WithMediaType(payloadMediaType)
 	}
 
 	fileHeaders := r.MultipartForm.File["attachments"]
@@ -522,27 +568,19 @@ func (h *Handler) handleAcceptMessage(w http.ResponseWriter, r *http.Request, _ 
 	}
 
 	attReaders := make([]AttachmentReader, 0, len(fileHeaders))
-	var openFiles []io.Closer
-	defer func() {
-		for _, f := range openFiles {
-			_ = f.Close()
-		}
-	}()
-
 	seenUploads := make(map[string]bool, len(fileHeaders))
 	for _, fh := range fileHeaders {
-		cleanFileName, err := SanitizeFilename(fh.Filename)
-		if err != nil {
+		if err := ValidatePartDisplayName(fh.Filename); err != nil {
 			writeSpoolError(w, err)
 			return
 		}
-		if seenUploads[cleanFileName] {
+		if seenUploads[fh.Filename] {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrDuplicateAttachment.Error()})
 			return
 		}
-		seenUploads[cleanFileName] = true
+		seenUploads[fh.Filename] = true
 
-		declaredMedia, ok := metaByName[cleanFileName]
+		declaredMedia, ok := metaByName[fh.Filename]
 		if !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrInvalidAttachmentMeta.Error()})
 			return
@@ -555,7 +593,7 @@ func (h *Handler) handleAcceptMessage(w http.ResponseWriter, r *http.Request, _ 
 		}
 		openFiles = append(openFiles, f)
 		attReaders = append(attReaders, AttachmentReader{
-			Name:      cleanFileName,
+			Name:      fh.Filename,
 			MediaType: declaredMedia,
 			Reader:    f,
 		})
@@ -563,9 +601,9 @@ func (h *Handler) handleAcceptMessage(w http.ResponseWriter, r *http.Request, _ 
 
 	var msg *Message
 	if h.storage.HasSigningConfig() || !h.allowUnsigned {
-		msg, err = h.storage.AcceptSignedMessage(msgID, payload, attReaders, signatureHex)
+		msg, err = h.storage.AcceptSignedMessage(msgID, payloadSrc, attReaders, signatureHex)
 	} else {
-		msg, err = h.storage.AcceptMessage(msgID, payload, attReaders)
+		msg, err = h.storage.AcceptMessage(msgID, payloadSrc, attReaders)
 	}
 	if err != nil {
 		writeSpoolError(w, err)
@@ -613,18 +651,17 @@ func parseAndValidateAttachmentMeta(rawValues []string, expectedCount int) (map[
 
 	metaByName := make(map[string]string, len(entries))
 	for _, entry := range entries {
-		cleanName, err := SanitizeFilename(entry.Name)
-		if err != nil {
+		if err := ValidatePartDisplayName(entry.Name); err != nil {
 			return nil, ErrInvalidAttachmentMeta
 		}
-		if _, dup := metaByName[cleanName]; dup {
-			return nil, fmt.Errorf("%w: %s", ErrDuplicateAttachment, cleanName)
+		if _, dup := metaByName[entry.Name]; dup {
+			return nil, fmt.Errorf("%w: %s", ErrDuplicateAttachment, entry.Name)
 		}
 		cleanMedia, err := ValidateMediaType(entry.MediaType)
 		if err != nil {
 			return nil, err
 		}
-		metaByName[cleanName] = cleanMedia
+		metaByName[entry.Name] = cleanMedia
 	}
 	return metaByName, nil
 }
@@ -634,7 +671,6 @@ func parseAndValidateAttachmentMeta(rawValues []string, expectedCount int) (map[
 // -----------------------------------------------------------------------------
 
 // ServeClientScripts registers GET /js/umai.js and GET /js/umai-spool.js on mux.
-// If jsDir is empty, it searches standard relative locations and the repository's js/ directory.
 func ServeClientScripts(mux *http.ServeMux, jsDir string) {
 	mux.HandleFunc("GET /js/umai.js", func(w http.ResponseWriter, r *http.Request) {
 		serveJSFile(w, r, jsDir, "umai.js")
@@ -674,10 +710,10 @@ func serveJSFile(w http.ResponseWriter, r *http.Request, jsDir string, filename 
 // Internal HTTP Helpers
 // -----------------------------------------------------------------------------
 
-func serveBinaryAttachment(w http.ResponseWriter, r *http.Request, path string) {
+func serveBinaryAttachment(w http.ResponseWriter, r *http.Request, path string, downloadName string) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(path)))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", downloadName))
 	http.ServeFile(w, r, path)
 }
 
@@ -691,7 +727,7 @@ func HTTPStatusForError(err error) int {
 	if err == nil {
 		return http.StatusOK
 	}
-	if isMaxBytesError(err) || errors.Is(err, ErrFileTooLarge) {
+	if isMaxBytesError(err) || errors.Is(err, ErrFileTooLarge) || errors.Is(err, ErrDescriptorTooLarge) {
 		return http.StatusRequestEntityTooLarge
 	}
 	if errors.Is(err, ErrNotFound) {
@@ -703,6 +739,14 @@ func HTTPStatusForError(err error) int {
 		return http.StatusConflict
 	}
 	if errors.Is(err, ErrInvalidID) ||
+		errors.Is(err, ErrMissingPayload) ||
+		errors.Is(err, ErrInvalidDescriptor) ||
+		errors.Is(err, ErrUnsupportedDescVersion) ||
+		errors.Is(err, ErrInvalidScope) ||
+		errors.Is(err, ErrInvalidPartName) ||
+		errors.Is(err, ErrDigestMismatch) ||
+		errors.Is(err, ErrLengthMismatch) ||
+		errors.Is(err, ErrMissingPartDigests) ||
 		errors.Is(err, ErrTraversal) ||
 		errors.Is(err, ErrDuplicateAttachment) ||
 		errors.Is(err, ErrTooManyAttachments) ||

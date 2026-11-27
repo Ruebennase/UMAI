@@ -23,20 +23,17 @@ func TestSpoolHandler_FailClosedInitializationAndCrypto(t *testing.T) {
 		t.Fatalf("NewStorage: %v", err)
 	}
 
-	// 1. ParseSigningKeys must never fall back to demo keys
 	if _, _, _, err := umaispool.ParseSigningKeys("", ""); !errors.Is(err, umaispool.ErrSigningNotConfigured) {
 		t.Fatalf("Expected ErrSigningNotConfigured from ParseSigningKeys on empty keys, got %v", err)
 	}
 
-	// 2. AcceptSignedMessage and AcknowledgeMessagesVerified must fail closed when unconfigured
-	if _, err := store.AcceptSignedMessage("msg-1", map[string]string{"a": "b"}, nil, "00"); !errors.Is(err, umaispool.ErrSigningNotConfigured) {
+	if _, err := store.AcceptSignedMessage("msg-1", umaispool.EmptyPayload(), nil, "00"); !errors.Is(err, umaispool.ErrSigningNotConfigured) {
 		t.Fatalf("Expected AcceptSignedMessage to fail closed with ErrSigningNotConfigured, got %v", err)
 	}
 	if err := store.AcknowledgeMessagesVerified([]string{"msg-1"}, map[string]string{"msg-1": "00"}); !errors.Is(err, umaispool.ErrSigningNotConfigured) {
 		t.Fatalf("Expected AcknowledgeMessagesVerified to fail closed with ErrSigningNotConfigured, got %v", err)
 	}
 
-	// 3. SetSigningConfig must reject empty, padded, or identical identities
 	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
 	pubB, _, _ := ed25519.GenerateKey(rand.Reader)
 	if err := store.SetSigningConfig(umaispool.SigningConfig{
@@ -65,7 +62,6 @@ func TestSpoolHandler_FailClosedInitializationAndCrypto(t *testing.T) {
 	}
 	_ = pubA
 
-	// 4. NewHandler must fail closed when Storage, Authorizer, or SigningConfig is missing
 	noopAuth := func(_ *http.Request, _ umaispool.Operation) (umaispool.Principal, error) {
 		return umaispool.Principal{Subject: "u1"}, nil
 	}
@@ -96,9 +92,8 @@ func TestSpoolHandler_AuthorizerGating_And_SessionRotation(t *testing.T) {
 		t.Fatalf("SetSigningConfig: %v", err)
 	}
 
-	// Populate multiple outbox messages so we can also test SessionKey rotation
 	for _, id := range []string{"msg-rot-1", "msg-rot-2", "msg-rot-3", "msg-rot-4"} {
-		if _, err := store.CreateOutboxMessageWithID(id, map[string]string{"id": id}, nil); err != nil {
+		if _, err := store.CreateOutboxMessageWithID(id, umaispool.BytesPayload([]byte(id)), nil); err != nil {
 			t.Fatalf("CreateOutboxMessageWithID(%s): %v", id, err)
 		}
 	}
@@ -138,12 +133,14 @@ func TestSpoolHandler_AuthorizerGating_And_SessionRotation(t *testing.T) {
 	}{
 		{"GET", "/outbox", "", "", umaispool.OpOutboxList},
 		{"GET", "/outbox/msg-rot-1", "", "", umaispool.OpOutboxRead},
+		{"GET", "/outbox/msg-rot-1/principal", "", "", umaispool.OpOutboxRead},
 		{"GET", "/outbox/msg-rot-1/attachments/a.txt", "", "", umaispool.OpOutboxRead},
 		{"POST", "/outbox/ack", `{"ids":["msg-rot-1"]}`, "application/json", umaispool.OpOutboxAck},
 		{"POST", "/inbox/acceptance", `{"ids":["msg-rot-1"]}`, "application/json", umaispool.OpAcceptanceLookup},
 		{"POST", "/inbox", "--b\r\nContent-Disposition: form-data; name=\"id\"\r\n\r\nm1\r\n--b--\r\n", "multipart/form-data; boundary=b", umaispool.OpInboxAccept},
 		{"GET", "/inbox", "", "", umaispool.OpInboxRead},
 		{"GET", "/inbox/m1", "", "", umaispool.OpInboxRead},
+		{"GET", "/inbox/m1/principal", "", "", umaispool.OpInboxRead},
 		{"GET", "/inbox/m1/attachments/a.txt", "", "", umaispool.OpInboxRead},
 		{"GET", "/accepted", "", "", umaispool.OpInboxRead},
 		{"GET", "/accepted/receipts", "", "", umaispool.OpInboxRead},
@@ -155,7 +152,7 @@ func TestSpoolHandler_AuthorizerGating_And_SessionRotation(t *testing.T) {
 	}{
 		{"unauth", http.StatusUnauthorized},
 		{"forbidden", http.StatusForbidden},
-		{"boom", http.StatusUnauthorized}, // Unexpected error must fail closed with 401
+		{"boom", http.StatusUnauthorized},
 	} {
 		authMode = mode.name
 		for _, ep := range endpoints {
@@ -175,7 +172,6 @@ func TestSpoolHandler_AuthorizerGating_And_SessionRotation(t *testing.T) {
 		}
 	}
 
-	// Verify Principal.SessionKey deterministically rotates unclaimed outbox ordering across distinct sessions
 	authMode = "allow"
 	firstIDs := make(map[string]bool)
 	for _, sk := range []string{"sess-a", "sess-b", "sess-c", "sess-d", "sess-e", "sess-f"} {
@@ -250,18 +246,17 @@ func TestSpoolHandler_CustomIdentities_RoutePrefix_CSRF_And_OctetStreamDownloads
 		t.Fatalf("NewHandler ERP: %v", err)
 	}
 
-	// 1. Publish signed message on CRM with an HTML file attachment
+	prinBytes := []byte(`{"order_id":"2026-0001","total":4200}`)
 	htmlPayload := []byte("<!doctype html><script>alert('xss')</script>")
 	outMsg, err := storeCRM.CreateOutboxMessageWithID(
 		"order-2026-0001",
-		map[string]any{"order_id": "2026-0001", "total": 4200},
+		umaispool.BytesPayload(prinBytes),
 		[]umaispool.AttachmentReader{{Name: "preview.html", Reader: bytes.NewReader(htmlPayload)}},
 	)
 	if err != nil {
 		t.Fatalf("CreateOutboxMessageWithID: %v", err)
 	}
 
-	// 2. Download attachment via standalone spool handler: MUST return application/octet-stream and sandbox CSP
 	dlReq, _ := http.NewRequest("GET", "/umai-spool/outbox/order-2026-0001/attachments/preview.html", nil)
 	dlRec := httptest.NewRecorder()
 	handlerCRM.ServeHTTP(dlRec, dlReq)
@@ -279,7 +274,6 @@ func TestSpoolHandler_CustomIdentities_RoutePrefix_CSRF_And_OctetStreamDownloads
 		t.Fatalf("Downloaded bytes mismatch")
 	}
 
-	// 3. Standalone CSRF checks on ERP handler
 	crossOriginReq, _ := http.NewRequest("POST", "/umai-spool/inbox/acceptance", strings.NewReader(`{"ids":["order-2026-0001"]}`))
 	crossOriginReq.Header.Set("Content-Type", "application/json")
 	crossOriginReq.Header.Set("Origin", "https://attacker.example")
@@ -298,28 +292,25 @@ func TestSpoolHandler_CustomIdentities_RoutePrefix_CSRF_And_OctetStreamDownloads
 		t.Fatalf("Expected 403 Forbidden for cookie-bearing POST without Origin or X-UMAI-CSRF, got %d", cookieNoCSRFRec.Code)
 	}
 
-	// 4. Reject malformed JSON in multipart payload on POST /inbox (never silently coerce to raw string)
-	var badPayloadBuf bytes.Buffer
-	badMW := multipart.NewWriter(&badPayloadBuf)
+	// Reject missing principal payload source on POST /inbox
+	var missingPayloadBuf bytes.Buffer
+	badMW := multipart.NewWriter(&missingPayloadBuf)
 	_ = badMW.WriteField("id", outMsg.ID)
-	_ = badMW.WriteField("payload", "{not-json")
 	_ = badMW.WriteField("signature", outMsg.Signature)
 	_ = badMW.Close()
-	badReq, _ := http.NewRequest("POST", "/umai-spool/inbox", &badPayloadBuf)
+	badReq, _ := http.NewRequest("POST", "/umai-spool/inbox", &missingPayloadBuf)
 	badReq.Header.Set("Content-Type", badMW.FormDataContentType())
 	badReq.Header.Set("Origin", "https://erp.example.com")
 	badRec := httptest.NewRecorder()
 	handlerERP.ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
-		t.Fatalf("Expected 400 Bad Request for malformed multipart payload JSON, got %d", badRec.Code)
+		t.Fatalf("Expected 400 Bad Request when principal payload source is missing on POST /inbox, got %d", badRec.Code)
 	}
 
-	// 5. Deliver valid signed message to ERP (using AllowedServerOrigins match) and acknowledge on CRM
 	var goodBuf bytes.Buffer
 	goodMW := multipart.NewWriter(&goodBuf)
 	_ = goodMW.WriteField("id", outMsg.ID)
-	pBytes, _ := json.Marshal(outMsg.Payload)
-	_ = goodMW.WriteField("payload", string(pBytes))
+	_ = goodMW.WriteField("payload", string(prinBytes))
 	_ = goodMW.WriteField("signature", outMsg.Signature)
 	_ = goodMW.WriteField("attachment_meta", `[{"name":"preview.html"}]`)
 	part, _ := goodMW.CreateFormFile("attachments", "preview.html")

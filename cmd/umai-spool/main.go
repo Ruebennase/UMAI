@@ -1,9 +1,8 @@
 // Command umai-spool provides a standalone producer CLI for publishing immutable
-// messages into a UMAI spool directory without touching server-owned internal state.
+// UMAI 0.2 byte messages into a versioned spool directory without touching server-owned internal state.
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -54,7 +53,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: umai-spool <command> [flags]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Commands:")
-	fmt.Fprintln(w, "  publish    Stage a complete message in <dataDir>/prepare/ and atomically publish it to <dataDir>/outbox/")
+	fmt.Fprintln(w, "  publish    Stage a complete byte message in <dataDir>/prepare/ and atomically publish it to <dataDir>/outbox/")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Run 'umai-spool publish -h' for publish flags.")
 }
@@ -64,32 +63,47 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	var (
-		dataDir        string
-		msgID          string
-		payloadStr     string
-		payloadFile    string
-		attachPaths    stringSliceFlag
-		attachTypes    stringSliceFlag
-		maxAttachBytes int64
-		senderID       string
-		receiverID     string
-		signingKeyFile string
-		signingKeyEnv  string
-		allowUnsigned  bool
+		dataDir         string
+		msgID           string
+		exchangeScope   string
+		payloadStr      string
+		payloadFile     string
+		emptyPayload    bool
+		payloadType     string
+		payloadName     string
+		attachPaths     stringSliceFlag
+		attachTypes     stringSliceFlag
+		maxPayloadBytes int64
+		maxAttachBytes  int64
+		senderID        string
+		receiverID      string
+		signingKeyFile  string
+		signingKeyEnv   string
+		allowUnsigned   bool
 	)
 
-	fs.StringVar(&dataDir, "data", "", "Path to the UMAI spool root directory (required)")
-	fs.StringVar(&msgID, "id", "", "Explicit Message ID (auto-generated if omitted)")
-	fs.StringVar(&payloadStr, "payload", "", "Inline JSON payload string (defaults to {})")
-	fs.StringVar(&payloadFile, "payload-file", "", "Path to a JSON payload file")
+	defaultScope := os.Getenv("UMAI_EXCHANGE_SCOPE")
+	if defaultScope == "" {
+		defaultScope = umaispool.DefaultExchangeScope
+	}
+
+	fs.StringVar(&dataDir, "data", "", "Path to the UMAI v2 spool root directory (required)")
+	fs.StringVar(&msgID, "id", "", "Explicit Message ID (auto-generated UUIDv4 if omitted)")
+	fs.StringVar(&exchangeScope, "scope", defaultScope, "Bilateral exchange scope (or UMAI_EXCHANGE_SCOPE)")
+	fs.StringVar(&payloadStr, "payload", "", "Inline principal payload string (exact UTF-8 bytes; unparsed)")
+	fs.StringVar(&payloadFile, "payload-file", "", "Path to principal payload file (exact raw bytes)")
+	fs.BoolVar(&emptyPayload, "empty-payload", false, "Explicitly publish a 0-byte principal payload")
+	fs.StringVar(&payloadType, "payload-type", "", "Optional parameterless media_type for principal part")
+	fs.StringVar(&payloadName, "payload-name", "", "Optional display name for principal part")
 	fs.Var(&attachPaths, "attach", "Path to an attachment file (repeatable)")
 	fs.Var(&attachTypes, "attach-type", "Optional media_type for an attachment as <filename>=<type/subtype> (repeatable)")
+	fs.Int64Var(&maxPayloadBytes, "max-payload-bytes", 100*1024*1024, "Maximum size of principal payload in bytes")
 	fs.Int64Var(&maxAttachBytes, "max-attachment-bytes", 100*1024*1024, "Maximum size per attachment in bytes")
 	fs.StringVar(&senderID, "sender", os.Getenv("UMAI_LOCAL_IDENTITY"), "Local sender identity (or UMAI_LOCAL_IDENTITY)")
 	fs.StringVar(&receiverID, "receiver", os.Getenv("UMAI_PEER_IDENTITY"), "Intended peer receiver identity (or UMAI_PEER_IDENTITY)")
 	fs.StringVar(&signingKeyFile, "signing-key-file", "", "Path to file containing hex-encoded Ed25519 private key")
 	fs.StringVar(&signingKeyEnv, "signing-key-env", "UMAI_SIGNING_PRIVATE_KEY", "Environment variable containing hex-encoded Ed25519 private key")
-	fs.BoolVar(&allowUnsigned, "unsigned", false, "Publish without an Ed25519 signature")
+	fs.BoolVar(&allowUnsigned, "unsigned", false, "Publish without a standalone Ed25519 object signature")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -105,35 +119,81 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "umai-spool publish: -data <dir> is required")
 		return 2
 	}
-	if payloadStr != "" && payloadFile != "" {
-		fmt.Fprintln(stderr, "umai-spool publish: specify at most one of -payload or -payload-file")
+
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
+	payloadSourceCount := 0
+	if setFlags["payload"] {
+		payloadSourceCount++
+	}
+	if setFlags["payload-file"] {
+		payloadSourceCount++
+	}
+	if setFlags["empty-payload"] && emptyPayload {
+		payloadSourceCount++
+	}
+	if payloadSourceCount == 0 {
+		fmt.Fprintln(stderr, "umai-spool publish: missing payload source: specify exactly one of -payload, -payload-file, or -empty-payload")
+		return 2
+	}
+	if payloadSourceCount > 1 {
+		fmt.Fprintln(stderr, "umai-spool publish: specify at most one of -payload, -payload-file, or -empty-payload")
 		return 2
 	}
 
-	var payload any = map[string]any{}
-	var rawPayload []byte
-	if payloadFile != "" {
-		b, err := os.ReadFile(payloadFile)
+	var openFiles []*os.File
+	defer func() {
+		for _, f := range openFiles {
+			_ = f.Close()
+		}
+	}()
+
+	var payloadSrc umaispool.PayloadSource
+	switch {
+	case setFlags["empty-payload"] && emptyPayload:
+		payloadSrc = umaispool.EmptyPayload()
+	case setFlags["payload"]:
+		payloadSrc = umaispool.BytesPayload([]byte(payloadStr))
+	case setFlags["payload-file"]:
+		if payloadFile == "" {
+			fmt.Fprintln(stderr, "umai-spool publish: -payload-file path must not be empty")
+			return 2
+		}
+		pf, err := os.Open(payloadFile)
 		if err != nil {
-			fmt.Fprintf(stderr, "umai-spool publish: reading payload file: %v\n", err)
+			fmt.Fprintf(stderr, "umai-spool publish: opening payload file %q: %v\n", payloadFile, err)
 			return 1
 		}
-		rawPayload = b
-	} else if payloadStr != "" {
-		rawPayload = []byte(payloadStr)
+		openFiles = append(openFiles, pf)
+		fi, err := pf.Stat()
+		if err != nil {
+			fmt.Fprintf(stderr, "umai-spool publish: stating payload file %q: %v\n", payloadFile, err)
+			return 1
+		}
+		if !fi.Mode().IsRegular() {
+			fmt.Fprintf(stderr, "umai-spool publish: payload file %q must be a regular file\n", payloadFile)
+			return 2
+		}
+		payloadSrc = umaispool.ReaderPayload(pf)
 	}
-	if len(rawPayload) > 0 {
-		dec := json.NewDecoder(bytes.NewReader(rawPayload))
-		dec.UseNumber()
-		if err := dec.Decode(&payload); err != nil {
-			fmt.Fprintf(stderr, "umai-spool publish: invalid payload JSON: %v\n", err)
+
+	if payloadType != "" {
+		cleanPT, err := umaispool.ValidateMediaType(payloadType)
+		if err != nil {
+			fmt.Fprintf(stderr, "umai-spool publish: invalid -payload-type %q: %v\n", payloadType, err)
 			return 2
 		}
-		var trailing any
-		if err := dec.Decode(&trailing); err != io.EOF {
-			fmt.Fprintln(stderr, "umai-spool publish: invalid payload JSON: trailing data")
+		payloadSrc = payloadSrc.WithMediaType(cleanPT)
+	}
+	if payloadName != "" {
+		if err := umaispool.ValidatePartDisplayName(payloadName); err != nil {
+			fmt.Fprintf(stderr, "umai-spool publish: invalid -payload-name %q: %v\n", payloadName, err)
 			return 2
 		}
+		payloadSrc = payloadSrc.WithDisplayName(payloadName)
 	}
 
 	var signing *umaispool.SigningConfig
@@ -157,6 +217,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		signing = &umaispool.SigningConfig{
 			LocalIdentity: senderID,
 			PeerIdentity:  receiverID,
+			ExchangeScope: exchangeScope,
 			PrivateKey:    privKey,
 		}
 	}
@@ -168,8 +229,8 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "umai-spool publish: invalid -attach-type %q (expected <filename>=<type/subtype>)\n", spec)
 			return 2
 		}
-		cleanName, err := umaispool.SanitizeFilename(spec[:eq])
-		if err != nil {
+		attName := spec[:eq]
+		if err := umaispool.ValidatePartDisplayName(attName); err != nil {
 			fmt.Fprintf(stderr, "umai-spool publish: invalid attachment name in -attach-type %q: %v\n", spec, err)
 			return 2
 		}
@@ -178,19 +239,12 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "umai-spool publish: invalid media_type in -attach-type %q: %v\n", spec, err)
 			return 2
 		}
-		if _, exists := typeMap[cleanName]; exists {
-			fmt.Fprintf(stderr, "umai-spool publish: duplicate -attach-type for %q\n", cleanName)
+		if _, exists := typeMap[attName]; exists {
+			fmt.Fprintf(stderr, "umai-spool publish: duplicate -attach-type for %q\n", attName)
 			return 2
 		}
-		typeMap[cleanName] = cleanType
+		typeMap[attName] = cleanType
 	}
-
-	var openFiles []*os.File
-	defer func() {
-		for _, f := range openFiles {
-			_ = f.Close()
-		}
-	}()
 
 	attachments := make([]umaispool.AttachmentReader, 0, len(attachPaths))
 	seenAttachNames := make(map[string]bool, len(attachPaths))
@@ -211,15 +265,14 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		baseName := filepath.Base(p)
-		cleanBase, err := umaispool.SanitizeFilename(baseName)
-		if err != nil {
+		if err := umaispool.ValidatePartDisplayName(baseName); err != nil {
 			fmt.Fprintf(stderr, "umai-spool publish: invalid attachment name %q: %v\n", baseName, err)
 			return 2
 		}
-		seenAttachNames[cleanBase] = true
+		seenAttachNames[baseName] = true
 		attachments = append(attachments, umaispool.AttachmentReader{
-			Name:      cleanBase,
-			MediaType: typeMap[cleanBase],
+			Name:      baseName,
+			MediaType: typeMap[baseName],
 			Reader:    f,
 		})
 	}
@@ -233,8 +286,12 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	msg, err := umaispool.Publish(umaispool.PublishRequest{
 		DataDir:           dataDir,
 		ID:                msgID,
-		Payload:           payload,
+		SenderID:          senderID,
+		ReceiverID:        receiverID,
+		ExchangeScope:     exchangeScope,
+		Payload:           payloadSrc,
 		Attachments:       attachments,
+		MaxPayloadSize:    maxPayloadBytes,
 		MaxAttachmentSize: maxAttachBytes,
 		Signing:           signing,
 		AllowUnsigned:     allowUnsigned,

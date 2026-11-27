@@ -2,13 +2,8 @@ package umaispool
 
 import (
 	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,43 +18,63 @@ var (
 //
 // Unlike Storage methods, Publish never opens or mutates server-owned state (.staging/, .committing/,
 // accepted.json, or inbox/). All temporary files are prepared inside <DataDir>/prepare/ and exposed
-// to the spool server only via a final atomic directory rename into <DataDir>/outbox/m-<sha256(id)>/.
+// to the spool server only via a final atomic directory rename into <DataDir>/outbox/m-<sha256(scopedKey)>/.
 type PublishRequest struct {
 	DataDir           string
-	ID                string // Optional; auto-generated via GenerateMessageID() when empty
-	Payload           any
+	ID                string // Optional; auto-generated UUIDv4 via GenerateMessageID() when empty
+	SenderID          string // Optional when Signing is provided or AllowUnsigned uses default
+	ReceiverID        string // Optional when Signing is provided or AllowUnsigned uses default
+	ExchangeScope     string // Optional; defaults to "default" when empty
+	Payload           PayloadSource
 	Attachments       []AttachmentReader
+	MaxPayloadSize    int64          // Defaults to 100 MiB when <= 0
 	MaxAttachmentSize int64          // Defaults to 100 MiB when <= 0
+	OmitPartDigests   bool           // Allowed only when AllowUnsigned is true and Signing is nil
 	Signing           *SigningConfig // Required unless AllowUnsigned is explicitly true
 	AllowUnsigned     bool
 }
 
-// Publish atomically stages and publishes an immutable outgoing message into <req.DataDir>/outbox/.
+// Publish atomically stages and publishes an immutable UMAI 0.2 byte message into <req.DataDir>/outbox/.
 //
 // Guarantees:
+//   - Verifies or initializes <DataDir>/format.json (spool_format = 2), stopping before writing on legacy or unrecognized directories.
+//   - Requires an explicit principal PayloadSource (EmptyPayload(), BytesPayload(), ReaderPayload(), or JSONPayload()).
 //   - Fails closed with ErrSigningNotConfigured unless req.Signing is valid or req.AllowUnsigned is true.
-//   - Stages all files exclusively inside <req.DataDir>/prepare/ (untouched by server startup recovery).
-//   - Syncs every attachment file, attachments/, message.json, the staged directory, prepare/, and outbox/.
-//   - Never overwrites or modifies an already-published Message ID (returns ErrAlreadyPublished).
+//   - Stages descriptor.cbor, meta.json, and parts/part-XXXX.bin inside <req.DataDir>/prepare/ (untouched by server startup recovery).
+//   - Never overwrites or modifies an already-published ScopedKey (returns ErrAlreadyPublished).
 func Publish(req PublishRequest) (*Message, error) {
 	if strings.TrimSpace(req.DataDir) == "" {
 		return nil, ErrMissingDataDir
+	}
+	if !req.Payload.IsConfigured() {
+		return nil, ErrMissingPayload
 	}
 	if len(req.Attachments) > MaxAttachmentsPerMessage {
 		return nil, ErrTooManyAttachments
 	}
 
-	var localIdentity, peerIdentity string
+	senderID := req.SenderID
+	receiverID := req.ReceiverID
+	scope := req.ExchangeScope
 	var privKey ed25519.PrivateKey
-	signMessage := false
 
 	if req.Signing != nil {
-		localTrim := strings.TrimSpace(req.Signing.LocalIdentity)
-		peerTrim := strings.TrimSpace(req.Signing.PeerIdentity)
-		if localTrim == "" || peerTrim == "" {
-			return nil, ErrMissingIdentity
+		if senderID == "" {
+			senderID = req.Signing.LocalIdentity
 		}
-		if localTrim != req.Signing.LocalIdentity || peerTrim != req.Signing.PeerIdentity || localTrim == peerTrim {
+		if receiverID == "" {
+			receiverID = req.Signing.PeerIdentity
+		}
+		if scope == "" && req.Signing.ExchangeScope != "" {
+			scope = req.Signing.ExchangeScope
+		}
+		if err := ValidateEndpointIdentity(senderID); err != nil {
+			return nil, err
+		}
+		if err := ValidateEndpointIdentity(receiverID); err != nil {
+			return nil, err
+		}
+		if senderID == receiverID {
 			return nil, ErrInvalidIdentity
 		}
 		if len(req.Signing.PrivateKey) != ed25519.PrivateKeySize {
@@ -68,25 +83,23 @@ func Publish(req PublishRequest) (*Message, error) {
 		if len(req.Signing.PeerPublicKey) != 0 && len(req.Signing.PeerPublicKey) != ed25519.PublicKeySize {
 			return nil, ErrSigningNotConfigured
 		}
-		localIdentity = localTrim
-		peerIdentity = peerTrim
+		if req.OmitPartDigests {
+			return nil, ErrMissingPartDigests
+		}
 		privKey = req.Signing.PrivateKey
-		signMessage = true
 	} else if !req.AllowUnsigned {
 		return nil, ErrSigningNotConfigured
+	} else {
+		if senderID == "" {
+			senderID = unsignedDefaultSender
+		}
+		if receiverID == "" {
+			receiverID = unsignedDefaultReceive
+		}
 	}
 
-	maxSize := req.MaxAttachmentSize
-	if maxSize <= 0 {
-		maxSize = DefaultMaxUploadSize
-	}
-
-	payload := req.Payload
-	if payload == nil {
-		payload = map[string]any{}
-	}
-	if _, err := json.Marshal(payload); err != nil {
-		return nil, fmt.Errorf("marshaling payload: %w", err)
+	if scope == "" {
+		scope = DefaultExchangeScope
 	}
 
 	var msgID string
@@ -100,6 +113,20 @@ func Publish(req PublishRequest) (*Message, error) {
 		msgID = cleanID
 	}
 
+	key := ScopedKey{
+		SenderID:      senderID,
+		ReceiverID:    receiverID,
+		ExchangeScope: scope,
+		MessageID:     msgID,
+	}
+	if err := key.Validate(); err != nil {
+		return nil, err
+	}
+
+	if err := EnsureSpoolDirV2(req.DataDir); err != nil {
+		return nil, err
+	}
+
 	absDataDir, err := filepath.Abs(req.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolving data directory: %w", err)
@@ -107,16 +134,16 @@ func Publish(req PublishRequest) (*Message, error) {
 	prepareDir := filepath.Join(absDataDir, "prepare")
 	outboxDir := filepath.Join(absDataDir, "outbox")
 
-	for _, dir := range []string{absDataDir, prepareDir, outboxDir} {
+	for _, dir := range []string{prepareDir, outboxDir} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, fmt.Errorf("creating directory %s: %w", dir, err)
 		}
 	}
 
-	dirKey := storageDirKey(msgID)
+	dirKey := scopedStorageDirKeyUnchecked(key)
 	msgDir := filepath.Join(outboxDir, dirKey)
 	if _, err := os.Stat(msgDir); err == nil {
-		if existing, rErr := readMessageJSON(msgDir); rErr == nil && existing.ID != msgID {
+		if existing, rErr := readMessageSnapshot(msgDir); rErr == nil && existing.ScopedKey() != key {
 			return nil, ErrStorageCollision
 		}
 		return nil, ErrAlreadyPublished
@@ -124,139 +151,33 @@ func Publish(req PublishRequest) (*Message, error) {
 		return nil, err
 	}
 
-	randBytes := make([]byte, 8)
-	if _, err := rand.Read(randBytes); err != nil {
-		return nil, fmt.Errorf("generating staging nonce: %w", err)
+	maxPayload := req.MaxPayloadSize
+	if maxPayload <= 0 {
+		maxPayload = DefaultMaxUploadSize
 	}
-	tmpDir := filepath.Join(prepareDir, fmt.Sprintf("pub-%s-%s", dirKey, hex.EncodeToString(randBytes)))
-	attachmentsDir := filepath.Join(tmpDir, "attachments")
-	if err := os.Mkdir(tmpDir, 0700); err != nil {
-		return nil, err
-	}
-	if err := os.Mkdir(attachmentsDir, 0700); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-
-	var attInfos []AttachmentInfo
-	seenNames := make(map[string]bool)
-
-	for _, att := range req.Attachments {
-		cleanName, err := SanitizeFilename(att.Name)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		cleanMedia, err := ValidateMediaType(att.MediaType)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		if seenNames[cleanName] {
-			_ = os.RemoveAll(tmpDir)
-			return nil, fmt.Errorf("%w: %s", ErrDuplicateAttachment, cleanName)
-		}
-		seenNames[cleanName] = true
-		if att.Reader == nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, fmt.Errorf("nil reader for attachment %s", cleanName)
-		}
-
-		dstPath := filepath.Join(attachmentsDir, cleanName)
-		dstFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			if errors.Is(err, os.ErrExist) {
-				return nil, fmt.Errorf("%w: %s", ErrDuplicateAttachment, cleanName)
-			}
-			return nil, err
-		}
-
-		hasher := sha256.New()
-		writer := io.MultiWriter(dstFile, hasher)
-		limitReader := io.LimitReader(att.Reader, maxSize+1)
-		n, err := io.Copy(writer, limitReader)
-		if err != nil {
-			_ = dstFile.Close()
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		if n > maxSize {
-			_ = dstFile.Close()
-			_ = os.RemoveAll(tmpDir)
-			return nil, ErrFileTooLarge
-		}
-		if err := dstFile.Sync(); err != nil {
-			_ = dstFile.Close()
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-		if err := dstFile.Close(); err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
-
-		attInfos = append(attInfos, AttachmentInfo{
-			Name:      cleanName,
-			Size:      n,
-			SHA256:    hex.EncodeToString(hasher.Sum(nil)),
-			MediaType: cleanMedia,
-		})
-	}
-
-	if err := SyncDir(attachmentsDir); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-
-	sigHex := ""
-	if signMessage {
-		sigHex, err = SignPutMessage(privKey, localIdentity, peerIdentity, msgID, payload, attInfos)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
+	maxAttach := req.MaxAttachmentSize
+	if maxAttach <= 0 {
+		maxAttach = DefaultMaxUploadSize
 	}
 
 	createdAt := time.Now().UTC()
-	msg := &Message{
-		ID:          msgID,
-		CreatedAt:   &createdAt,
-		Payload:     payload,
-		Attachments: attInfos,
-		Signature:   sigHex,
-	}
-
-	msgJSONBytes, err := json.MarshalIndent(msg, "", "  ")
+	tmpDir, msg, _, err := stageFromReaders(stageBuildParams{
+		parentTempDir:   prepareDir,
+		prefix:          "pub",
+		key:             key,
+		payload:         req.Payload,
+		attachments:     req.Attachments,
+		maxPayloadBytes: maxPayload,
+		maxAttachBytes:  maxAttach,
+		computeDigests:  !req.OmitPartDigests,
+		signPrivKey:     privKey,
+		createdAt:       &createdAt,
+		syncDir:         SyncDir,
+	})
 	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-	msgFilePath := filepath.Join(tmpDir, "message.json")
-	msgFile, err := os.OpenFile(msgFilePath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
-	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-	if _, err := msgFile.Write(msgJSONBytes); err != nil {
-		_ = msgFile.Close()
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-	if err := msgFile.Sync(); err != nil {
-		_ = msgFile.Close()
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
-	if err := msgFile.Close(); err != nil {
-		_ = os.RemoveAll(tmpDir)
 		return nil, err
 	}
 
-	if err := SyncDir(tmpDir); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, err
-	}
 	if err := SyncDir(prepareDir); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return nil, err
@@ -265,7 +186,7 @@ func Publish(req PublishRequest) (*Message, error) {
 	if err := os.Rename(tmpDir, msgDir); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		if _, statErr := os.Stat(msgDir); statErr == nil {
-			if existing, rErr := readMessageJSON(msgDir); rErr == nil && existing.ID != msgID {
+			if existing, rErr := readMessageSnapshot(msgDir); rErr == nil && existing.ScopedKey() != key {
 				return nil, ErrStorageCollision
 			}
 			return nil, ErrAlreadyPublished

@@ -19,6 +19,15 @@ import (
 	"github.com/umai-protocol/umai/pkg/umaispool"
 )
 
+func mustJSONPayload(t *testing.T, v any) umaispool.PayloadSource {
+	t.Helper()
+	p, err := umaispool.JSONPayload(v)
+	if err != nil {
+		t.Fatalf("JSONPayload(%v): %v", v, err)
+	}
+	return p
+}
+
 func TestPublish_StatelessProducerOwnership_And_EndToEndTransfer(t *testing.T) {
 	dirA := filepath.Join(t.TempDir(), "spool-a")
 	dirB := filepath.Join(t.TempDir(), "spool-b")
@@ -26,20 +35,29 @@ func TestPublish_StatelessProducerOwnership_And_EndToEndTransfer(t *testing.T) {
 	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
 	pubB, privB, _ := ed25519.GenerateKey(rand.Reader)
 
-	// 1. Fail-closed checks before publishing
+	// 0. Fail-closed check when Payload source is omitted
+	if _, err := umaispool.Publish(umaispool.PublishRequest{
+		DataDir:       dirA,
+		AllowUnsigned: true,
+	}); !errors.Is(err, umaispool.ErrMissingPayload) {
+		t.Fatalf("Expected ErrMissingPayload when Payload is omitted, got %v", err)
+	}
+
+	// 1. Fail-closed check when Signing is nil and AllowUnsigned is false
 	if _, err := umaispool.Publish(umaispool.PublishRequest{
 		DataDir: dirA,
-		Payload: map[string]string{"k": "v"},
+		Payload: mustJSONPayload(t, map[string]string{"k": "v"}),
 	}); !errors.Is(err, umaispool.ErrSigningNotConfigured) {
 		t.Fatalf("Expected ErrSigningNotConfigured when Signing is nil and AllowUnsigned is false, got %v", err)
 	}
 
 	// 2. Stateless Publish into fresh dirA BEFORE any Storage server has ever started
 	attContent := []byte("Signed contract PDF bytes from external batch producer")
+	payloadSrc := mustJSONPayload(t, map[string]any{"invoice": "INV-0001", "amount": 4200})
 	published, err := umaispool.Publish(umaispool.PublishRequest{
 		DataDir: dirA,
 		ID:      "batch-job-2026-0001",
-		Payload: map[string]any{"invoice": "INV-0001", "amount": 4200},
+		Payload: payloadSrc,
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "invoice.pdf", Reader: bytes.NewReader(attContent)},
 		},
@@ -47,7 +65,6 @@ func TestPublish_StatelessProducerOwnership_And_EndToEndTransfer(t *testing.T) {
 			LocalIdentity: "billing-app",
 			PeerIdentity:  "accounting-app",
 			PrivateKey:    privA,
-			// Note: PeerPublicKey intentionally omitted — offline producer only needs its own signing key!
 		},
 	})
 	if err != nil {
@@ -57,12 +74,15 @@ func TestPublish_StatelessProducerOwnership_And_EndToEndTransfer(t *testing.T) {
 		t.Fatalf("Unexpected published message metadata: %+v", published)
 	}
 
-	// Verify producer NEVER created server-owned .staging, .committing, inbox, or accepted.json,
+	// Verify producer initialized format.json (v2), NEVER created server-owned .staging, .committing, inbox, or accepted.json,
 	// and left prepare/ completely clean after atomic rename.
 	for _, serverOwned := range []string{".staging", ".committing", "inbox", "accepted.json"} {
 		if _, err := os.Stat(filepath.Join(dirA, serverOwned)); !os.IsNotExist(err) {
 			t.Fatalf("Stateless Publish must not create server-owned %s, stat err=%v", serverOwned, err)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(dirA, "format.json")); err != nil {
+		t.Fatalf("Expected format.json to be created on fresh spool directory: %v", err)
 	}
 	prepEntries, err := os.ReadDir(filepath.Join(dirA, "prepare"))
 	if err != nil || len(prepEntries) != 0 {
@@ -73,6 +93,7 @@ func TestPublish_StatelessProducerOwnership_And_EndToEndTransfer(t *testing.T) {
 	if _, err := umaispool.Publish(umaispool.PublishRequest{
 		DataDir:           dirA,
 		ID:                "oversized-job",
+		Payload:           umaispool.EmptyPayload(),
 		MaxAttachmentSize: 16,
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "big.bin", Reader: bytes.NewReader(bytes.Repeat([]byte("X"), 32))},
@@ -117,6 +138,10 @@ func TestPublish_StatelessProducerOwnership_And_EndToEndTransfer(t *testing.T) {
 	if err != nil || len(outboxMsgs) != 1 || outboxMsgs[0].ID != "batch-job-2026-0001" {
 		t.Fatalf("Expected storeA to discover published message, got %v (err=%v)", outboxMsgs, err)
 	}
+	prinBytes, err := storeA.ReadOutboxPrincipal("batch-job-2026-0001")
+	if err != nil {
+		t.Fatalf("ReadOutboxPrincipal: %v", err)
+	}
 	attPath, err := storeA.GetOutboxAttachmentPath("batch-job-2026-0001", "invoice.pdf")
 	if err != nil {
 		t.Fatalf("GetOutboxAttachmentPath: %v", err)
@@ -125,7 +150,7 @@ func TestPublish_StatelessProducerOwnership_And_EndToEndTransfer(t *testing.T) {
 
 	accepted, err := storeB.AcceptSignedMessage(
 		outboxMsgs[0].ID,
-		outboxMsgs[0].Payload,
+		umaispool.BytesPayload(prinBytes).WithMediaType(outboxMsgs[0].Principal.MediaType),
 		[]umaispool.AttachmentReader{{Name: "invoice.pdf", Reader: bytes.NewReader(attBytesOnDisk)}},
 		outboxMsgs[0].Signature,
 	)
@@ -153,6 +178,7 @@ func TestPublish_ConcurrentSameID_NeverOverwritesWinner(t *testing.T) {
 	type result struct {
 		workerIdx int
 		msg       *umaispool.Message
+		prin      []byte
 		body      []byte
 		err       error
 	}
@@ -163,13 +189,13 @@ func TestPublish_ConcurrentSameID_NeverOverwritesWinner(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
+			prin := []byte(fmt.Sprintf(`{"worker":%d}`, idx))
 			body := []byte(fmt.Sprintf("attachment-from-producer-%02d-%s", idx, strings.Repeat("Z", idx*17+5)))
-			payload := map[string]any{"worker": idx}
 			<-startCh
 			msg, err := umaispool.Publish(umaispool.PublishRequest{
 				DataDir: dataDir,
 				ID:      sharedID,
-				Payload: payload,
+				Payload: umaispool.BytesPayload(prin).WithMediaType("application/json"),
 				Attachments: []umaispool.AttachmentReader{
 					{Name: "payload.bin", Reader: bytes.NewReader(body)},
 				},
@@ -179,7 +205,7 @@ func TestPublish_ConcurrentSameID_NeverOverwritesWinner(t *testing.T) {
 					PrivateKey:    privA,
 				},
 			})
-			results <- result{workerIdx: idx, msg: msg, body: body, err: err}
+			results <- result{workerIdx: idx, msg: msg, prin: prin, body: body, err: err}
 		}(i)
 	}
 
@@ -206,13 +232,11 @@ func TestPublish_ConcurrentSameID_NeverOverwritesWinner(t *testing.T) {
 
 	winner := winners[0]
 
-	// Verify prepare/ has zero leftover directories
 	prepEntries, err := os.ReadDir(filepath.Join(dataDir, "prepare"))
 	if err != nil || len(prepEntries) != 0 {
 		t.Fatalf("Expected 0 leftover entries in prepare/, got %d (err=%v)", len(prepEntries), err)
 	}
 
-	// Verify the winning message on disk matches the winning worker's exact payload, attachment bytes, and signature
 	storeA, err := umaispool.NewStorage(dataDir, 10*1024*1024)
 	if err != nil {
 		t.Fatalf("NewStorage: %v", err)
@@ -224,6 +248,10 @@ func TestPublish_ConcurrentSameID_NeverOverwritesWinner(t *testing.T) {
 	if outMsg.Signature != winner.msg.Signature {
 		t.Fatalf("Winning signature was modified! got %s, want %s", outMsg.Signature, winner.msg.Signature)
 	}
+	prinDisk, err := storeA.ReadOutboxPrincipal(sharedID)
+	if err != nil || !bytes.Equal(prinDisk, winner.prin) {
+		t.Fatalf("Winning principal bytes corrupted: got %q, want %q", string(prinDisk), string(winner.prin))
+	}
 	attPath, err := storeA.GetOutboxAttachmentPath(sharedID, "payload.bin")
 	if err != nil {
 		t.Fatalf("GetOutboxAttachmentPath: %v", err)
@@ -233,7 +261,6 @@ func TestPublish_ConcurrentSameID_NeverOverwritesWinner(t *testing.T) {
 		t.Fatalf("Winning attachment bytes corrupted: got %q, want %q", string(diskBytes), string(winner.body))
 	}
 
-	// Verify receiver cryptographically accepts the winner without signature mismatch
 	storeB, _ := umaispool.NewStorage(t.TempDir(), 10*1024*1024)
 	_ = storeB.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "consumer-node",
@@ -241,19 +268,20 @@ func TestPublish_ConcurrentSameID_NeverOverwritesWinner(t *testing.T) {
 		PrivateKey:    privB,
 		PeerPublicKey: pubA,
 	})
-	if _, err := storeB.AcceptSignedMessage(outMsg.ID, outMsg.Payload, []umaispool.AttachmentReader{
-		{Name: "payload.bin", Reader: bytes.NewReader(diskBytes)},
-	}, outMsg.Signature); err != nil {
-		t.Fatalf("Receiver failed to verify winning message signature: %v", err)
+	if _, err := storeB.AcceptDescriptorMessage(outMsg.DescriptorBytes, []io.Reader{
+		bytes.NewReader(prinDisk),
+		bytes.NewReader(diskBytes),
+	}, outMsg.Signature, true); err != nil {
+		t.Fatalf("Receiver failed to verify winning message descriptor & parts: %v", err)
 	}
 }
 
 type gatedReader struct {
-	data      []byte
-	offset    int
+	data        []byte
+	offset      int
 	startedOnce sync.Once
-	startedCh chan struct{}
-	resumeCh  <-chan struct{}
+	startedCh   chan struct{}
+	resumeCh    <-chan struct{}
 }
 
 func (g *gatedReader) Read(p []byte) (int, error) {
@@ -271,10 +299,12 @@ func (g *gatedReader) Read(p []byte) (int, error) {
 
 func TestPublish_ConcurrentServerRestart_LeavesPrepareUntouched(t *testing.T) {
 	dataDir := t.TempDir()
-	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
-	_, _ = pubA, privA
+	_, privA, _ := ed25519.GenerateKey(rand.Reader)
 
-	// Pre-create a server-owned .staging/ orphan file to confirm NewStorage purges .staging/
+	// Initialize format.json (v2) and pre-create a server-owned .staging/ orphan file to confirm NewStorage purges .staging/
+	if err := umaispool.EnsureSpoolDirV2(dataDir); err != nil {
+		t.Fatalf("EnsureSpoolDirV2: %v", err)
+	}
 	orphanStagingFile := filepath.Join(dataDir, ".staging", "crashed-server-temp.json")
 	if err := os.MkdirAll(filepath.Dir(orphanStagingFile), 0700); err != nil {
 		t.Fatalf("MkdirAll .staging: %v", err)
@@ -297,7 +327,7 @@ func TestPublish_ConcurrentServerRestart_LeavesPrepareUntouched(t *testing.T) {
 		msg, err := umaispool.Publish(umaispool.PublishRequest{
 			DataDir: dataDir,
 			ID:      "survives-server-restart",
-			Payload: map[string]string{"phase": "in-flight-prepare"},
+			Payload: umaispool.BytesPayload([]byte("in-flight-principal-bytes")),
 			Attachments: []umaispool.AttachmentReader{
 				{
 					Name: "report.txt",
@@ -317,7 +347,6 @@ func TestPublish_ConcurrentServerRestart_LeavesPrepareUntouched(t *testing.T) {
 		doneCh <- pubRes{msg: msg, err: err}
 	}()
 
-	// Wait until producer has actively created its staging directory inside <dataDir>/prepare/
 	<-startedCh
 
 	prepEntries, err := os.ReadDir(filepath.Join(dataDir, "prepare"))
@@ -325,14 +354,12 @@ func TestPublish_ConcurrentServerRestart_LeavesPrepareUntouched(t *testing.T) {
 		t.Fatalf("Expected 1 active staging directory in prepare/, got %d (err=%v)", len(prepEntries), err)
 	}
 
-	// Restart server Storage concurrently while producer is paused mid-staging!
 	restartedStore, err := umaispool.NewStorage(dataDir, 10*1024*1024)
 	if err != nil {
 		close(resumeCh)
 		t.Fatalf("NewStorage during active prepare/: %v", err)
 	}
 
-	// Confirm server startup purged .staging/ orphan, left prepare/ intact, and outbox is still empty
 	if _, err := os.Stat(orphanStagingFile); !os.IsNotExist(err) {
 		close(resumeCh)
 		t.Fatalf("Expected NewStorage to purge .staging/ orphan file, stat err=%v", err)
@@ -348,7 +375,6 @@ func TestPublish_ConcurrentServerRestart_LeavesPrepareUntouched(t *testing.T) {
 		t.Fatalf("Incomplete message in prepare/ must not appear in outbox, got %v", outboxBeforeFinish)
 	}
 
-	// Unblock producer and confirm atomic publication into the running server's outbox
 	close(resumeCh)
 	res := <-doneCh
 	if res.err != nil {
@@ -372,38 +398,53 @@ func TestCLI_UmaiSpoolPublish(t *testing.T) {
 
 	spoolDir := filepath.Join(tmpDir, "spool")
 	attFile := filepath.Join(tmpDir, "manifest.xml")
-	payloadFile := filepath.Join(tmpDir, "payload.json")
+	binPayloadFile := filepath.Join(tmpDir, "principal.bin")
+	rawBinPrincipal := []byte{0x00, 0xff, 0xfe, 'U', 'M', 'A', 'I', 0x00}
 	if err := os.WriteFile(attFile, []byte("<manifest id='42'/>"), 0600); err != nil {
 		t.Fatalf("WriteFile att: %v", err)
 	}
-	if err := os.WriteFile(payloadFile, []byte(`{"document_type":"manifest","items":42}`), 0600); err != nil {
-		t.Fatalf("WriteFile payload: %v", err)
+	if err := os.WriteFile(binPayloadFile, rawBinPrincipal, 0600); err != nil {
+		t.Fatalf("WriteFile principal.bin: %v", err)
 	}
 
 	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
 	_, privB, _ := ed25519.GenerateKey(rand.Reader)
 	privHex := hex.EncodeToString(privA.Seed())
 
-	// 1. Missing signing key without -unsigned must fail closed with exit code 2
-	cmdNoKey := exec.Command(binPath, "publish", "-data", spoolDir, "-sender", "svc-a", "-receiver", "svc-b")
+	// 1. Missing payload source MUST fail closed with exit code 2
+	cmdNoPayload := exec.Command(binPath, "publish", "-data", spoolDir, "-unsigned")
+	if err := cmdNoPayload.Run(); err == nil {
+		t.Fatalf("Expected CLI publish without -payload, -payload-file, or -empty-payload to fail")
+	}
+
+	// 2. Missing signing key without -unsigned must fail closed with exit code 2
+	cmdNoKey := exec.Command(binPath, "publish", "-data", spoolDir, "-sender", "svc-a", "-receiver", "svc-b", "-empty-payload")
 	cmdNoKey.Env = append(os.Environ(), "UMAI_SIGNING_PRIVATE_KEY=")
 	if err := cmdNoKey.Run(); err == nil {
 		t.Fatalf("Expected CLI publish without signing key or -unsigned to fail")
 	}
 
-	// 2. Malformed inline JSON payload must fail with exit code 2
-	cmdBadJSON := exec.Command(binPath, "publish", "-data", spoolDir, "-unsigned", "-payload", "{bad json")
-	if err := cmdBadJSON.Run(); err == nil {
-		t.Fatalf("Expected CLI publish with malformed JSON payload to fail")
+	// 3. Explicit 0-byte principal via -empty-payload succeeds!
+	cmdEmpty := exec.Command(binPath, "publish",
+		"-data", spoolDir,
+		"-id", "cli-empty-000",
+		"-sender", "svc-a",
+		"-receiver", "svc-b",
+		"-empty-payload",
+	)
+	cmdEmpty.Env = append(os.Environ(), "UMAI_SIGNING_PRIVATE_KEY="+privHex)
+	if out, err := cmdEmpty.CombinedOutput(); err != nil {
+		t.Fatalf("CLI -empty-payload failed: %v\n%s", err, string(out))
 	}
 
-	// 3. Valid signed publication via env key + payload-file + attachment
+	// 4. Valid signed publication with non-UTF-8 binary payload-file + attachment
 	cmdPub := exec.Command(binPath, "publish",
 		"-data", spoolDir,
 		"-id", "cli-msg-001",
 		"-sender", "svc-a",
 		"-receiver", "svc-b",
-		"-payload-file", payloadFile,
+		"-payload-file", binPayloadFile,
+		"-payload-type", "application/octet-stream",
 		"-attach", attFile,
 	)
 	cmdPub.Env = append(os.Environ(), "UMAI_SIGNING_PRIVATE_KEY="+privHex)
@@ -418,17 +459,17 @@ func TestCLI_UmaiSpoolPublish(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &published); err != nil {
 		t.Fatalf("Decoding CLI stdout JSON: %v\nraw: %s", err, stdout.String())
 	}
-	if published.ID != "cli-msg-001" || published.Signature == "" || len(published.Attachments) != 1 {
+	if published.ID != "cli-msg-001" || published.Signature == "" || len(published.Attachments) != 1 || published.Principal.Size != int64(len(rawBinPrincipal)) {
 		t.Fatalf("Unexpected CLI published message: %+v", published)
 	}
 
-	// 4. Re-publishing the exact same ID via CLI must fail and leave original intact
+	// 5. Re-publishing the exact same ID via CLI must fail and leave original intact
 	cmdDup := exec.Command(binPath, "publish",
 		"-data", spoolDir,
 		"-id", "cli-msg-001",
 		"-sender", "svc-a",
 		"-receiver", "svc-b",
-		"-payload", `{"tampered":true}`,
+		"-payload", "tampered",
 	)
 	cmdDup.Env = append(os.Environ(), "UMAI_SIGNING_PRIVATE_KEY="+privHex)
 	var dupStderr bytes.Buffer
@@ -440,13 +481,18 @@ func TestCLI_UmaiSpoolPublish(t *testing.T) {
 		t.Fatalf("Expected 'already published' error message, got: %s", dupStderr.String())
 	}
 
-	// 5. Verify receiver Storage accepts the CLI-published message cryptographically
+	// 6. Verify receiver Storage accepts the CLI-published binary message byte-for-byte
 	storeA, _ := umaispool.NewStorage(spoolDir, 10*1024*1024)
 	outMsg, err := storeA.GetOutboxMessage("cli-msg-001")
 	if err != nil {
 		t.Fatalf("GetOutboxMessage: %v", err)
 	}
-	attOnDisk, _ := os.ReadFile(filepath.Join(spoolDir, "outbox", mustDirKey(t, "cli-msg-001"), "attachments", "manifest.xml"))
+	prinBytes, err := storeA.ReadOutboxPrincipal("cli-msg-001")
+	if err != nil || !bytes.Equal(prinBytes, rawBinPrincipal) {
+		t.Fatalf("Principal bytes mismatch: got %x, want %x", prinBytes, rawBinPrincipal)
+	}
+	attPath, _ := storeA.GetOutboxAttachmentPath("cli-msg-001", "manifest.xml")
+	attOnDisk, _ := os.ReadFile(attPath)
 
 	storeB, _ := umaispool.NewStorage(filepath.Join(tmpDir, "spool-b"), 10*1024*1024)
 	_ = storeB.SetSigningConfig(umaispool.SigningConfig{
@@ -455,18 +501,10 @@ func TestCLI_UmaiSpoolPublish(t *testing.T) {
 		PrivateKey:    privB,
 		PeerPublicKey: pubA,
 	})
-	if _, err := storeB.AcceptSignedMessage(outMsg.ID, outMsg.Payload, []umaispool.AttachmentReader{
-		{Name: "manifest.xml", Reader: bytes.NewReader(attOnDisk)},
-	}, outMsg.Signature); err != nil {
+	if _, err := storeB.AcceptDescriptorMessage(outMsg.DescriptorBytes, []io.Reader{
+		bytes.NewReader(prinBytes),
+		bytes.NewReader(attOnDisk),
+	}, outMsg.Signature, true); err != nil {
 		t.Fatalf("Receiver failed to verify CLI-published message: %v", err)
 	}
-}
-
-func mustDirKey(t *testing.T, id string) string {
-	t.Helper()
-	dk, err := umaispool.StorageDirKey(id)
-	if err != nil {
-		t.Fatalf("StorageDirKey(%s): %v", id, err)
-	}
-	return dk
 }

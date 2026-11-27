@@ -1,93 +1,91 @@
-// Package umaispool provides a reusable, zero-dependency file-spool storage engine,
-// Ed25519 canonical message/receipt signing, and an authenticated HTTP handler
-// implementing the backend side of the UMAI 0.1 browser-mediated protocol.
 package umaispool
 
 import (
-	"bytes"
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 )
 
 const (
-	// MaxMediaTypeLength bounds optional sender-declared attachment media types ("type/subtype").
-	MaxMediaTypeLength = 127
+	// MaxMediaTypeLen bounds an optional parameterless RFC 6838 media_type string ("type/subtype").
+	MaxMediaTypeLen = 127
+
+	descriptorSigDomainPrefix = "UMAI-SIG-V2\x00"
+	receiptSigDomainPrefix    = "UMAI-ACK-V2\x00"
 )
 
 var (
-	ErrInvalidSignature     = errors.New("invalid or missing cryptographic signature")
+	ErrInvalidSignature     = errors.New("invalid or missing cryptographic message signature")
 	ErrInvalidReceipt       = errors.New("invalid or missing cryptographic ACK receipt")
-	ErrMissingIdentity      = errors.New("missing sender or receiver identity")
-	ErrInvalidIdentity      = errors.New("local identity and peer identity must be distinct and trimmed")
-	ErrSigningNotConfigured = errors.New("cryptographic signing keys and identities are not configured")
-	ErrInvalidMediaType     = errors.New("invalid attachment media_type: expected lowercase ASCII type/subtype without parameters")
+	ErrSigningNotConfigured = errors.New("cryptographic signing keys are not configured")
+	ErrMissingIdentity      = errors.New("local and peer identities are required for signing and verification")
+	ErrInvalidIdentity      = errors.New("invalid logical identity: must be 1..256 UTF-8 bytes without control characters, outer whitespace, or self-equality")
+	ErrInvalidMediaType     = errors.New("invalid attachment media_type: must be lowercase type/subtype without parameters (<= 127 ASCII chars)")
 )
 
-// ValidateMediaType validates and normalizes an optional parameterless MIME media type ("type/subtype").
-// Empty or whitespace-only input normalizes to "" (absent). Non-empty values are trimmed, lowercased,
-// bounded to MaxMediaTypeLength (127 ASCII bytes), rejected if they contain parameters (';') or multiple
-// slashes, and validated against RFC 6838 restricted token characters.
-func ValidateMediaType(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", nil
+func isMediaTypeTokenChar(c byte) bool {
+	if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+		return true
 	}
-	if len(trimmed) > MaxMediaTypeLength {
-		return "", ErrInvalidMediaType
-	}
-	for i := 0; i < len(trimmed); i++ {
-		c := trimmed[i]
-		if c <= 32 || c > 126 {
-			return "", ErrInvalidMediaType
-		}
-	}
-	normalized := strings.ToLower(trimmed)
-	slashIdx := strings.IndexByte(normalized, '/')
-	if slashIdx <= 0 || slashIdx == len(normalized)-1 {
-		return "", ErrInvalidMediaType
-	}
-	typePart := normalized[:slashIdx]
-	subPart := normalized[slashIdx+1:]
-	if !isValidMediaToken(typePart) || !isValidMediaToken(subPart) {
-		return "", ErrInvalidMediaType
-	}
-	return normalized, nil
-}
-
-func isValidMediaToken(part string) bool {
-	if len(part) == 0 || len(part) > MaxMediaTypeLength {
+	switch c {
+	case '!', '#', '$', '&', '-', '^', '_', '.', '+':
+		return true
+	default:
 		return false
 	}
-	for i := 0; i < len(part); i++ {
-		c := part[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
-		if i == 0 {
-			if !isAlphaNum {
-				return false
-			}
-			continue
-		}
-		if isAlphaNum {
-			continue
-		}
-		switch c {
-		case '!', '#', '$', '&', '-', '^', '_', '.', '+':
-			// Allowed RFC 6838 restricted-name characters
-		default:
+}
+
+func isValidMediaTypeToken(tok string) bool {
+	if len(tok) == 0 {
+		return false
+	}
+	first := tok[0]
+	if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
+		return false
+	}
+	for i := 1; i < len(tok); i++ {
+		if !isMediaTypeTokenChar(tok[i]) {
 			return false
 		}
 	}
 	return true
 }
 
-// ParsePrivateKey parses a hex-encoded Ed25519 private key (32-byte seed or 64-byte expanded key).
-// It never falls back to default keys.
+// ValidateMediaType validates and normalizes an optional sender-declared media_type at the producer edge.
+//
+// Intentional UMAI design rules:
+//   - An empty or whitespace-only string normalizes to "" (absent, encoded as CBOR null in descriptors).
+//   - Non-empty values are trimmed, lowercased, capped at MaxMediaTypeLen (127 ASCII bytes),
+//     and restricted to parameterless RFC 6838 "type/subtype" tokens (rejecting ';', parameters,
+//     whitespace, multiple slashes, control characters, and non-ASCII bytes).
+func ValidateMediaType(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > MaxMediaTypeLen {
+		return "", ErrInvalidMediaType
+	}
+	lower := strings.ToLower(trimmed)
+	slashIdx := strings.IndexByte(lower, '/')
+	if slashIdx <= 0 || slashIdx == len(lower)-1 {
+		return "", ErrInvalidMediaType
+	}
+	typePart := lower[:slashIdx]
+	subPart := lower[slashIdx+1:]
+	if strings.IndexByte(subPart, '/') != -1 {
+		return "", ErrInvalidMediaType
+	}
+	if !isValidMediaTypeToken(typePart) || !isValidMediaTypeToken(subPart) {
+		return "", ErrInvalidMediaType
+	}
+	return lower, nil
+}
+
+// ParsePrivateKey parses a hex-encoded Ed25519 private key (32-byte seed or 64-byte expanded private key).
+// Fails closed with ErrSigningNotConfigured if privHex is empty.
 func ParsePrivateKey(privHex string) (ed25519.PublicKey, ed25519.PrivateKey, error) {
 	privTrimmed := strings.TrimSpace(privHex)
 	if privTrimmed == "" {
@@ -95,27 +93,28 @@ func ParsePrivateKey(privHex string) (ed25519.PublicKey, ed25519.PrivateKey, err
 	}
 	rawPriv, err := hex.DecodeString(privTrimmed)
 	if err != nil {
-		return nil, nil, fmt.Errorf("decoding signing private key hex: %w", err)
+		return nil, nil, fmt.Errorf("decoding private key hex: %w", err)
 	}
+	var ownPriv ed25519.PrivateKey
 	switch len(rawPriv) {
 	case ed25519.SeedSize:
-		ownPriv := ed25519.NewKeyFromSeed(rawPriv)
-		return ownPriv.Public().(ed25519.PublicKey), ownPriv, nil
+		ownPriv = ed25519.NewKeyFromSeed(rawPriv)
 	case ed25519.PrivateKeySize:
-		ownPriv := ed25519.PrivateKey(rawPriv)
-		return ownPriv.Public().(ed25519.PublicKey), ownPriv, nil
+		ownPriv = ed25519.PrivateKey(rawPriv)
 	default:
 		return nil, nil, fmt.Errorf("invalid Ed25519 private key length: %d", len(rawPriv))
 	}
+	return ownPriv.Public().(ed25519.PublicKey), ownPriv, nil
 }
 
-// ParseSigningKeys parses hex-encoded Ed25519 private (32-byte seed or 64-byte key)
-// and 32-byte peer public keys. Unlike demo utilities, it never falls back to default keys.
+// ParseSigningKeys parses explicit hex-encoded Ed25519 private (32-byte seed or 64-byte full key)
+// and peer public (32-byte) keys. Fails closed with ErrSigningNotConfigured if either string is empty.
 func ParseSigningKeys(privHex, peerPubHex string) (ed25519.PublicKey, ed25519.PrivateKey, ed25519.PublicKey, error) {
 	peerTrimmed := strings.TrimSpace(peerPubHex)
 	if strings.TrimSpace(privHex) == "" || peerTrimmed == "" {
 		return nil, nil, nil, ErrSigningNotConfigured
 	}
+
 	ownPub, ownPriv, err := ParsePrivateKey(privHex)
 	if err != nil {
 		return nil, nil, nil, err
@@ -132,167 +131,96 @@ func ParseSigningKeys(privHex, peerPubHex string) (ed25519.PublicKey, ed25519.Pr
 	return ownPub, ownPriv, ed25519.PublicKey(rawPeer), nil
 }
 
-// CanonicalPutDigest computes the unambiguous, length-prefixed canonical SHA-256 digest of a UMAI PUT message:
-//
-//	UMAI-PUT-V1\n
-//	sender:<len>:<sender_identity>\n
-//	receiver:<len>:<receiver_identity>\n
-//	id:<len>:<id>\n
-//	payload:<payload_canonical_sha256>\n
-//	att_count:<count>\n
-//	att:<name_len>:<att1_name>:<att1_size>:<att1_sha256>:<media_type_len>:<att1_media_type>\n...
-//
-// Binding both sender and intended receiver prevents cross-channel or multi-peer misdirection,
-// length-prefixing variable-length strings guarantees injectivity (zero delimiter collision ambiguity),
-// normalizing optional media_type ensures consistent treatment before signing and verification,
-// and sorting attachments by sanitized name ensures ordering differences never break verification.
-func CanonicalPutDigest(senderIdentity string, receiverIdentity string, id string, payload any, attachments []AttachmentInfo) ([32]byte, error) {
-	if strings.TrimSpace(senderIdentity) == "" || strings.TrimSpace(receiverIdentity) == "" {
-		return [32]byte{}, ErrMissingIdentity
-	}
-	if payload == nil {
-		payload = map[string]any{}
-	}
-	// Normalize payload through JSON round-trip so map types and json.Unmarshal outputs produce identical JSON
-	var normalized any
-	rawBytes, err := json.Marshal(payload)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	if len(rawBytes) > 0 && string(rawBytes) != "null" {
-		dec := json.NewDecoder(bytes.NewReader(rawBytes))
-		dec.UseNumber()
-		_ = dec.Decode(&normalized)
-	} else {
-		normalized = map[string]any{}
-	}
-	canonicalPayload, err := json.Marshal(normalized)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	payloadHash := sha256.Sum256(canonicalPayload)
-
-	sortedAtts := make([]AttachmentInfo, len(attachments))
-	for i, a := range attachments {
-		cleanMedia, err := ValidateMediaType(a.MediaType)
-		if err != nil {
-			return [32]byte{}, err
-		}
-		a.MediaType = cleanMedia
-		sortedAtts[i] = a
-	}
-	sort.Slice(sortedAtts, func(i, j int) bool {
-		return sortedAtts[i].Name < sortedAtts[j].Name
-	})
-
-	var sb strings.Builder
-	sb.WriteString("UMAI-PUT-V1\n")
-	sb.WriteString(fmt.Sprintf("sender:%d:%s\n", len(senderIdentity), senderIdentity))
-	sb.WriteString(fmt.Sprintf("receiver:%d:%s\n", len(receiverIdentity), receiverIdentity))
-	sb.WriteString(fmt.Sprintf("id:%d:%s\n", len(id), id))
-	sb.WriteString(fmt.Sprintf("payload:%s\n", hex.EncodeToString(payloadHash[:])))
-	sb.WriteString(fmt.Sprintf("att_count:%d\n", len(sortedAtts)))
-	for _, a := range sortedAtts {
-		sb.WriteString(fmt.Sprintf("att:%d:%s:%d:%s:%d:%s\n",
-			len(a.Name), a.Name,
-			a.Size, a.SHA256,
-			len(a.MediaType), a.MediaType,
-		))
-	}
-
-	return sha256.Sum256([]byte(sb.String())), nil
-}
-
-// SignPutMessage signs a message's canonical PUT digest (binding sender and intended receiver)
-// with the sender's Ed25519 private key.
-func SignPutMessage(priv ed25519.PrivateKey, senderIdentity string, receiverIdentity string, id string, payload any, attachments []AttachmentInfo) (string, error) {
+// SignDescriptor produces a standalone Ed25519 object signature ("UMAI-SIG-V2\x00" || descriptorRef)
+// over a canonical CBOR descriptor whose parts ALL include non-null 32-byte SHA-256 digests.
+func SignDescriptor(priv ed25519.PrivateKey, canonicalDescBytes []byte) (string, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return "", ErrSigningNotConfigured
 	}
-	digest, err := CanonicalPutDigest(senderIdentity, receiverIdentity, id, payload, attachments)
+	desc, err := DecodeDescriptor(canonicalDescBytes)
 	if err != nil {
 		return "", err
 	}
-	sig := ed25519.Sign(priv, digest[:])
+	if !desc.HasAllPartDigests() {
+		return "", ErrMissingPartDigests
+	}
+	ref := computeDescriptorRefUnchecked(canonicalDescBytes)
+	msg := make([]byte, 0, len(descriptorSigDomainPrefix)+len(ref))
+	msg = append(msg, descriptorSigDomainPrefix...)
+	msg = append(msg, ref[:]...)
+	sig := ed25519.Sign(priv, msg)
 	return hex.EncodeToString(sig), nil
 }
 
-// VerifyPutMessage verifies a message's canonical PUT digest against the sender's Ed25519 public key
-// and expected sender/receiver identities.
-func VerifyPutMessage(pub ed25519.PublicKey, expectedSenderIdentity string, expectedReceiverIdentity string, id string, payload any, attachments []AttachmentInfo, sigHex string) error {
+// VerifyDescriptor verifies a standalone Ed25519 object signature against expected sender/receiver identities
+// and canonical descriptor bytes, requiring non-null 32-byte SHA-256 digests on every part.
+func VerifyDescriptor(pub ed25519.PublicKey, expectedSenderID, expectedReceiverID string, canonicalDescBytes []byte, sigHex string) error {
 	if len(pub) != ed25519.PublicKeySize {
 		return ErrSigningNotConfigured
 	}
-	if strings.TrimSpace(expectedSenderIdentity) == "" || strings.TrimSpace(expectedReceiverIdentity) == "" {
-		return ErrMissingIdentity
+	if err := ValidateEndpointIdentity(expectedSenderID); err != nil {
+		return err
+	}
+	if err := ValidateEndpointIdentity(expectedReceiverID); err != nil {
+		return err
 	}
 	if strings.TrimSpace(sigHex) == "" {
 		return ErrInvalidSignature
 	}
-	sig, err := hex.DecodeString(strings.TrimSpace(sigHex))
-	if err != nil || len(sig) != ed25519.SignatureSize {
-		return ErrInvalidSignature
-	}
-	digest, err := CanonicalPutDigest(expectedSenderIdentity, expectedReceiverIdentity, id, payload, attachments)
+	desc, err := DecodeDescriptor(canonicalDescBytes)
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(pub, digest[:], sig) {
+	if desc.SenderID != expectedSenderID || desc.ReceiverID != expectedReceiverID {
+		return ErrInvalidSignature
+	}
+	if !desc.HasAllPartDigests() {
+		return ErrMissingPartDigests
+	}
+	sigBytes, err := hex.DecodeString(strings.TrimSpace(sigHex))
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		return ErrInvalidSignature
+	}
+	ref := computeDescriptorRefUnchecked(canonicalDescBytes)
+	msg := make([]byte, 0, len(descriptorSigDomainPrefix)+len(ref))
+	msg = append(msg, descriptorSigDomainPrefix...)
+	msg = append(msg, ref[:]...)
+	if !ed25519.Verify(pub, msg, sigBytes) {
 		return ErrInvalidSignature
 	}
 	return nil
 }
 
-// CanonicalAckDigest computes the unambiguous, length-prefixed canonical SHA-256 digest for an ACK receipt
-// binding the message ID to the exact message signature that was accepted and the receiver's identity:
-//
-//	UMAI-ACK-V1\nrole:<len>:<receiver_identity>\nid:<len>:<id>\nsig:<len>:<message_signature_hex>\n
-func CanonicalAckDigest(receiverIdentity string, id string, msgSignatureHex string) ([32]byte, error) {
-	if strings.TrimSpace(receiverIdentity) == "" {
-		return [32]byte{}, ErrMissingIdentity
-	}
-	sigClean := strings.TrimSpace(msgSignatureHex)
-	data := fmt.Sprintf("UMAI-ACK-V1\nrole:%d:%s\nid:%d:%s\nsig:%d:%s\n",
-		len(receiverIdentity), receiverIdentity,
-		len(id), id,
-		len(sigClean), sigClean,
-	)
-	return sha256.Sum256([]byte(data)), nil
-}
-
-// SignAckReceipt signs an acceptance receipt with the receiver's Ed25519 private key.
-func SignAckReceipt(priv ed25519.PrivateKey, receiverIdentity string, id string, msgSignatureHex string) (string, error) {
+// SignDescriptorReceipt signs an optional standalone Ed25519 acceptance receipt ("UMAI-ACK-V2\x00" || descriptorRef)
+// binding durable receiver acceptance directly to the immutable descriptor reference (even when no object signature was used).
+func SignDescriptorReceipt(priv ed25519.PrivateKey, descriptorRef [32]byte) (string, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return "", ErrSigningNotConfigured
 	}
-	digest, err := CanonicalAckDigest(receiverIdentity, id, msgSignatureHex)
-	if err != nil {
-		return "", err
-	}
-	sig := ed25519.Sign(priv, digest[:])
+	msg := make([]byte, 0, len(receiptSigDomainPrefix)+len(descriptorRef))
+	msg = append(msg, receiptSigDomainPrefix...)
+	msg = append(msg, descriptorRef[:]...)
+	sig := ed25519.Sign(priv, msg)
 	return hex.EncodeToString(sig), nil
 }
 
-// VerifyAckReceipt verifies that the receiver genuinely accepted the exact signed message.
-func VerifyAckReceipt(pub ed25519.PublicKey, expectedReceiverIdentity string, id string, msgSignatureHex string, receiptHex string) error {
-	if len(pub) != ed25519.PublicKeySize {
+// VerifyDescriptorReceipt verifies a standalone Ed25519 acceptance receipt against the receiver's public key
+// and the expected 32-byte DescriptorRef.
+func VerifyDescriptorReceipt(receiverPub ed25519.PublicKey, expectedDescriptorRef [32]byte, receiptHex string) error {
+	if len(receiverPub) != ed25519.PublicKeySize {
 		return ErrSigningNotConfigured
-	}
-	if strings.TrimSpace(expectedReceiverIdentity) == "" {
-		return ErrMissingIdentity
 	}
 	if strings.TrimSpace(receiptHex) == "" {
 		return ErrInvalidReceipt
 	}
-	sig, err := hex.DecodeString(strings.TrimSpace(receiptHex))
-	if err != nil || len(sig) != ed25519.SignatureSize {
+	recBytes, err := hex.DecodeString(strings.TrimSpace(receiptHex))
+	if err != nil || len(recBytes) != ed25519.SignatureSize {
 		return ErrInvalidReceipt
 	}
-	digest, err := CanonicalAckDigest(expectedReceiverIdentity, id, msgSignatureHex)
-	if err != nil {
-		return err
-	}
-	if !ed25519.Verify(pub, digest[:], sig) {
+	msg := make([]byte, 0, len(receiptSigDomainPrefix)+len(expectedDescriptorRef))
+	msg = append(msg, receiptSigDomainPrefix...)
+	msg = append(msg, expectedDescriptorRef[:]...)
+	if !ed25519.Verify(receiverPub, msg, recBytes) {
 		return ErrInvalidReceipt
 	}
 	return nil
