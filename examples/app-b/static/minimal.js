@@ -82,7 +82,7 @@
     return res;
   }
 
-  function alignLoopbackUrl(rawUrl, originOnly) {
+  function alignLoopbackUrl(rawUrl, originOnly, listenAddr) {
     if (!rawUrl) return rawUrl;
     const locHost = window.location.hostname;
     if (locHost !== 'localhost' && locHost !== '127.0.0.1') {
@@ -90,7 +90,8 @@
     }
     try {
       const u = new URL(rawUrl);
-      if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
+      const listenHost = String(listenAddr || '').split(':')[0];
+      if ((u.hostname === '127.0.0.1' || u.hostname === 'localhost') && (!listenHost || listenHost === u.hostname)) {
         u.hostname = locHost;
         return originOnly ? u.origin : u.toString();
       }
@@ -103,8 +104,8 @@
     try {
       const statusRes = await fetch('/api/status', { credentials: 'include' });
       const status = await statusRes.json();
-      peerOrigin = alignLoopbackUrl(status.peer_origin || status.peerOrigin || 'http://127.0.0.1:8081', true);
-      embedUrl = alignLoopbackUrl(status.peer_embed_url || status.peerEmbedURL || peerOrigin, false);
+      peerOrigin = alignLoopbackUrl(status.peer_origin || status.peerOrigin || 'http://127.0.0.1:8081', true, status.listen_addr);
+      embedUrl = alignLoopbackUrl(status.peer_embed_url || status.peerEmbedURL || peerOrigin, false, status.listen_addr);
 
       let syncBase = peerOrigin;
       try {
@@ -191,18 +192,12 @@
     showAuth();
   });
 
-  // UMAI Storage Adapter for App B
-  const storageAdapter = UMAI.createHttpSpoolAdapter({
+  // UMAI Relay Adapter for App B
+  const relayAdapter = UMAI.createHttpRelayAdapter({
     baseUrl: '/api',
     onUnauthorized() {
       isAuthenticated = false;
       showAuth();
-    },
-    onAccepted() {
-      return refreshInbox();
-    },
-    onAcknowledged() {
-      return refreshOutboxCount();
     }
   });
 
@@ -212,16 +207,22 @@
       umaiSession.stop();
     }
 
-    umaiSession = new UMAI.UmaiSession({
+    umaiSession = new UMAI.UmaiRelay({
       peerOrigin: peerOrigin,
       role: 'host',
       iframe: workerFrame,
-      storage: storageAdapter,
-      onStatusChange: function ({ state }) {
+      relay: relayAdapter,
+      onStatusChange: function () {
         updateIndicator();
       },
       onSyncStatus: function () {
         updateIndicator();
+      },
+      onTransfer: function () {
+        setTimeout(function () {
+          refreshInbox();
+          refreshOutboxCount();
+        }, 200);
       }
     });
 
@@ -366,9 +367,21 @@
         return;
       }
 
-      const rows = messages.map(msg => {
-        const subj = (msg.payload && msg.payload.subject) || 'No subject';
-        const note = (msg.payload && msg.payload.text) ? ` — ${msg.payload.text}` : '';
+      const previews = await Promise.all(messages.map(async (msg) => {
+        const p = msg.principal || {};
+        if (p.size > 0 && p.size <= 65536 && (!p.media_type || p.media_type === 'application/json')) {
+          try {
+            const pr = await api('/api/inbox/' + encodeURIComponent(msg.id) + '/principal');
+            if (pr.ok) return await pr.json();
+          } catch (_) {}
+        }
+        return { subject: p.size ? ('Binary (' + formatBytes(p.size) + ')') : '(empty principal)' };
+      }));
+
+      const rows = messages.map((msg, idx) => {
+        const pv = previews[idx] || {};
+        const subj = pv.subject || 'No subject';
+        const note = pv.text ? ` — ${pv.text}` : '';
         const date = new Date(msg.accepted_at || msg.created_at || Date.now()).toLocaleTimeString();
         const attachments = msg.attachments || [];
 

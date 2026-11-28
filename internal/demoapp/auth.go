@@ -28,11 +28,13 @@ type Session struct {
 
 // AuthManager manages server-side demo sessions with scoped HttpOnly cookies.
 type AuthManager struct {
-	mu            sync.RWMutex
-	sessions      map[string]*Session
-	cookieName    string
-	validUsername string
-	validPassword string
+	mu                        sync.RWMutex
+	sessions                  map[string]*Session
+	users                     map[string]string
+	cookieName                string
+	validUsername             string
+	validPassword             string
+	disablePartitionedCookies bool
 }
 
 // NewAuthManager initializes demo session management.
@@ -40,12 +42,35 @@ func NewAuthManager(cookieName, username, password string) *AuthManager {
 	if cookieName == "" {
 		cookieName = SessionCookieName
 	}
+	users := make(map[string]string)
+	if username != "" {
+		users[username] = password
+	}
 	return &AuthManager{
 		sessions:      make(map[string]*Session),
+		users:         users,
 		cookieName:    cookieName,
 		validUsername: username,
 		validPassword: password,
 	}
+}
+
+// AddUser registers or updates an additional demo user account (e.g. for multi-user scope testing).
+func (am *AuthManager) AddUser(username, password string) {
+	if strings.TrimSpace(username) == "" {
+		return
+	}
+	am.mu.Lock()
+	am.users[username] = password
+	am.mu.Unlock()
+}
+
+// SetDisablePartitionedCookies configures whether SetSessionCookie omits Partitioned=true on HTTPS
+// (simulating unpartitioned enterprise SSO cookies blocked in third-party iframes).
+func (am *AuthManager) SetDisablePartitionedCookies(disable bool) {
+	am.mu.Lock()
+	am.disablePartitionedCookies = disable
+	am.mu.Unlock()
 }
 
 // CookieName returns the configured cookie name.
@@ -55,14 +80,14 @@ func (am *AuthManager) CookieName() string {
 
 // Authenticate verifies credentials in constant time and returns a new session ID if valid.
 func (am *AuthManager) Authenticate(username, password string) (string, bool) {
-	uHash := sha256.Sum256([]byte(username))
-	expUHash := sha256.Sum256([]byte(am.validUsername))
-	pHash := sha256.Sum256([]byte(password))
-	expPHash := sha256.Sum256([]byte(am.validPassword))
+	am.mu.RLock()
+	expectedPass, exists := am.users[username]
+	am.mu.RUnlock()
 
-	uMatch := subtle.ConstantTimeCompare(uHash[:], expUHash[:])
+	pHash := sha256.Sum256([]byte(password))
+	expPHash := sha256.Sum256([]byte(expectedPass))
 	pMatch := subtle.ConstantTimeCompare(pHash[:], expPHash[:])
-	if (uMatch & pMatch) != 1 {
+	if !exists || pMatch != 1 {
 		return "", false
 	}
 
@@ -159,9 +184,15 @@ func isLoopbackHostPort(addr string) bool {
 // SetSessionCookie writes the session cookie onto the HTTP response.
 func (am *AuthManager) SetSessionCookie(w http.ResponseWriter, r *http.Request, sessionID string) {
 	isSecure := isHTTPSRequest(r)
+	am.mu.RLock()
+	noPart := am.disablePartitionedCookies
+	am.mu.RUnlock()
+
 	sameSite := http.SameSiteLaxMode
-	if isSecure {
+	partitioned := false
+	if isSecure && !noPart {
 		sameSite = http.SameSiteNoneMode
+		partitioned = true
 	}
 
 	cookie := &http.Cookie{
@@ -172,7 +203,7 @@ func (am *AuthManager) SetSessionCookie(w http.ResponseWriter, r *http.Request, 
 		HttpOnly:    true,
 		Secure:      isSecure,
 		SameSite:    sameSite,
-		Partitioned: isSecure,
+		Partitioned: partitioned,
 	}
 	http.SetCookie(w, cookie)
 }

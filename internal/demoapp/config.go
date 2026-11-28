@@ -3,36 +3,52 @@
 package demoapp
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/umai-protocol/umai/pkg/umaispool"
 )
 
 // Config holds configuration parameters for a demo UMAI application server.
 type Config struct {
-	AppName           string // e.g. "Application A" or "Application B"
-	Role              string // Local logical identity, e.g. "app-a" or "app-b"
-	PeerRole          string // Peer logical identity (defaults to opposite demo role when empty)
-	ListenAddr        string // e.g. "127.0.0.1:8081"
-	DataDir           string // Root directory for local storage
-	PeerOrigin        string // Expected origin of the remote application (e.g. "http://127.0.0.1:8082")
-	PeerEmbedURL      string // URL used by App B to embed App A (e.g. "http://127.0.0.1:8081?embedded=true")
-	AuthUsername      string // Demo username
-	AuthPassword      string // Demo password
-	CookieName        string // Scoped cookie name to prevent collisions across ports on 127.0.0.1
-	MaxUploadSize     int64  // Maximum upload size in bytes (e.g. 100 MiB)
-	SessionSecret     string // Secret for signing/validating sessions
-	AllowEmbedding    bool   // Whether CSP should allow embedding by PeerOrigin
-	SigningPrivateKey string // Hex-encoded Ed25519 private key or seed (auto-derived per role on loopback/demo if empty)
-	PeerPublicKey     string // Hex-encoded Ed25519 public key of peer (auto-derived per role on loopback/demo if empty)
-	AllowDemoDefaults bool   // Allow deterministic demo keys and default password on loopback (-demo)
+	AppName            string // e.g. "Application A" or "Application B"
+	Role               string // Local logical identity, e.g. "app-a" or "app-b"
+	PeerRole           string // Peer logical identity (defaults to opposite demo role when empty)
+	ListenAddr         string // e.g. "127.0.0.1:8081"
+	DataDir            string // Root directory for local storage
+	PeerOrigin         string // Expected origin of the remote application (e.g. "http://127.0.0.1:8082")
+	PeerEmbedURL       string // URL used by App B to embed App A (e.g. "http://127.0.0.1:8081?embedded=true")
+	AuthUsername       string // Demo username
+	AuthPassword       string // Demo password
+	CookieName         string // Scoped cookie name to prevent collisions across ports on 127.0.0.1
+	MaxUploadSize      int64  // Maximum upload size in bytes (e.g. 100 MiB)
+	SessionSecret      string // Secret for signing/validating sessions
+	AllowEmbedding     bool   // Whether CSP should allow embedding by PeerOrigin
+	SigningPrivateKey  string // Hex-encoded Ed25519 private key or seed (auto-derived per role on loopback/demo if empty)
+	PeerPublicKey      string // Hex-encoded Ed25519 public key of peer (auto-derived per role on loopback/demo if empty)
+	TLSCertFile        string // Optional PEM leaf cert path for inner mTLS 1.3
+	TLSKeyFile         string // Optional PEM private key path for inner mTLS 1.3
+	TLSPeerCAFile      string // Optional PEM peer CA path for inner mTLS 1.3
+	MTLSOverride       *umaispool.MTLSConfig
+	FixedTLSRole       umaispool.TLSRole
+	TransferLimits     umaispool.TransferLimits
+	RelayPools         map[string]umaispool.PoolGrant
+	RelayOnlySubjects  map[string]bool
+	ScopeResolver      umaispool.ScopeResolverFunc
+	OutboxScanInterval time.Duration
+	RelayPollTimeout   time.Duration
+	MaxRelayFrameBytes int
+	AllowDemoDefaults  bool // Allow deterministic demo keys and default password on loopback (-demo)
 }
 
 // DefaultConfig returns a configuration populated with sensible defaults for the demo applications.
@@ -150,6 +166,95 @@ func ResolveDemoSigningConfig(role, peerRole, privHex, peerPubHex string) (umais
 		PrivateKey:    ownPriv,
 		PeerPublicKey: peerPub,
 	}, nil
+}
+
+var (
+	demoMTLSMu     sync.Mutex
+	demoMTLSCAOnce bool
+	demoMTLSCACert []byte
+	demoMTLSCerts  = make(map[string][2][]byte) // role -> [certPEM, keyPEM]
+	demoCACertObj  *x509.Certificate
+	demoCAKeyObj   *ecdsa.PrivateKey
+)
+
+// ResolveDemoMTLSConfig loads explicit PEM mTLS credentials when configured, or provisions
+// shared in-process loopback demo ECDSA P-256 credentials when AllowDemoDefaults is active on loopback.
+func ResolveDemoMTLSConfig(cfg Config) (umaispool.MTLSConfig, error) {
+	if cfg.MTLSOverride != nil {
+		if err := cfg.MTLSOverride.Validate(); err != nil {
+			return umaispool.MTLSConfig{}, err
+		}
+		return *cfg.MTLSOverride, nil
+	}
+	localID := strings.TrimSpace(cfg.Role)
+	if localID == "" {
+		localID = "app-a"
+	}
+	peerID := strings.TrimSpace(cfg.PeerRole)
+	if peerID == "" {
+		if localID == "app-b" {
+			peerID = "app-a"
+		} else {
+			peerID = "app-b"
+		}
+	}
+
+	certFile := strings.TrimSpace(cfg.TLSCertFile)
+	if certFile == "" {
+		certFile = os.Getenv("UMAI_TLS_CERT_FILE")
+	}
+	keyFile := strings.TrimSpace(cfg.TLSKeyFile)
+	if keyFile == "" {
+		keyFile = os.Getenv("UMAI_TLS_KEY_FILE")
+	}
+	caFile := strings.TrimSpace(cfg.TLSPeerCAFile)
+	if caFile == "" {
+		caFile = os.Getenv("UMAI_TLS_PEER_CA_FILE")
+	}
+	if certFile != "" || keyFile != "" || caFile != "" {
+		certPEM, err := os.ReadFile(certFile)
+		if err != nil {
+			return umaispool.MTLSConfig{}, fmt.Errorf("reading mTLS cert %q: %w", certFile, err)
+		}
+		keyPEM, err := os.ReadFile(keyFile)
+		if err != nil {
+			return umaispool.MTLSConfig{}, fmt.Errorf("reading mTLS key %q: %w", keyFile, err)
+		}
+		caPEM, err := os.ReadFile(caFile)
+		if err != nil {
+			return umaispool.MTLSConfig{}, fmt.Errorf("reading mTLS peer CA %q: %w", caFile, err)
+		}
+		return umaispool.ParseMTLSConfigFromPEM(localID, peerID, certPEM, keyPEM, caPEM)
+	}
+
+	return buildLoopbackDemoMTLS(localID, peerID)
+}
+
+func buildLoopbackDemoMTLS(localID, peerID string) (umaispool.MTLSConfig, error) {
+	demoMTLSMu.Lock()
+	defer demoMTLSMu.Unlock()
+
+	if !demoMTLSCAOnce {
+		caCert, caKey, caPEM, err := umaispool.GenerateP256CA("UMAI Local Loopback Demo CA P-256")
+		if err != nil {
+			return umaispool.MTLSConfig{}, err
+		}
+		demoCACertObj = caCert
+		demoCAKeyObj = caKey
+		demoMTLSCACert = caPEM
+		demoMTLSCAOnce = true
+	}
+
+	pair, exists := demoMTLSCerts[localID]
+	if !exists {
+		certPEM, keyPEM, err := umaispool.IssueP256EndpointCert(demoCACertObj, demoCAKeyObj, localID, int64(2000+len(demoMTLSCerts)+1), nil, nil)
+		if err != nil {
+			return umaispool.MTLSConfig{}, err
+		}
+		pair = [2][]byte{certPEM, keyPEM}
+		demoMTLSCerts[localID] = pair
+	}
+	return umaispool.ParseMTLSConfigFromPEM(localID, peerID, pair[0], pair[1], demoMTLSCACert)
 }
 
 func getEnv(key, fallback string) string {

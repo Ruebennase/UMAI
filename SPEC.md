@@ -262,4 +262,65 @@ Given a candidate descriptor with `L = totalContentBytes` (`0 <= L <= 2^53 - 1`)
 ### 6.5 Normative Inner-Wire Fixtures
 Machine-readable wire frame and admission vectors are published in `testdata/fixtures/framing_and_admission_v2.json` (generated independently of the Go implementation), covering `HELLO`, `OFFER`, `GET`, `PUT` (`040000003684582074f4b1eb...00f6`), `CHUNK`, `ACK`, and `REFUSE`.
 
-*(Note: Sections covering the browser `MessagePort` `FRAME_CREDIT` flow control, same-origin HTTPS relay byte-stream mapping, and multi-browser range handover will be expanded normatively in Increments 3–4.)*
+---
+
+## 7. Protected Browser Relay (`version: 2`), `FRAME_CREDIT`, and mTLS 1.3 Binding
+
+Two backend UMAI endpoints without a direct network route exchange the inner stream of Section 6 over a live, mutually authenticated **TLS 1.3** tunnel carried across two authenticated browser contexts connected by a `MessageChannel` / `MessagePort`.
+
+### 7.1 Deterministic TLS 1.3 Roles & Mutual Peer Verification (`umai-mtls-1`)
+1. **Deterministic Role Assignment:**
+   - The **host** browser context's backend (`role = "host"`) MUST initiate the inner TLS connection (`tls.Client`).
+   - The **embedded** (`<iframe>`) or **companion** (`window.open` / `window.opener`) browser context's backend (`role = "embedded"`) MUST accept the inner TLS connection (`tls.Server`).
+   - Once the mTLS 1.3 handshake and `HELLO` frame exchange complete, **either** backend MAY send the first `OFFER` and UMAI messages in both directions simultaneously.
+2. **TLS 1.3 Parameters:**
+   - Protocol version MUST be **TLS 1.3** (`0x0304`) exclusively; TLS 1.2 and earlier MUST be rejected.
+   - **0-RTT / Early Data MUST be disabled** in both directions so replayed outer relay frames can never replay UMAI operations.
+   - ALPN protocol identifier MUST be `"umai-mtls-1"`.
+   - Mutual X.509 authentication is mandatory (`RequireAndVerifyClientCert` on the TLS server; root CA + leaf verification on both peers). Interoperability fixtures (`testdata/fixtures/tls_p256_v2.json`) use **ECDSA P-256** (`secp256r1`) keys with SHA-256 signatures.
+3. **Peer Endpoint Identity Binding:**
+   - For a logical endpoint identity `E`, its canonical SAN URI is `E` itself when `E` starts with `https://` or `urn:`, and `urn:umai:endpoint:<E>` otherwise.
+   - Both TLS peers MUST verify during the TLS handshake that the peer leaf certificate chains to a configured trusted CA for that peer, is valid at current UTC time, is not revoked, and carries the expected SAN URI for the provisioned peer identity. Handshake failure MUST terminate the path before any UMAI `HELLO` or `OFFER` bytes are sent or processed.
+
+### 7.2 Cross-Origin Browser Bootstrap & `FRAME_CREDIT` Flow Control (`js/umai.js`)
+All browser control and port messages carry `protocol: "UMAI"` and `version: 2`:
+
+1. **Window Bootstrap (`window.postMessage`):**
+   - Both contexts MUST reject wildcard (`"*"`), `"null"`, or non-HTTP(S) origins, and MUST check both `event.origin === expectedPeerOrigin` and `event.source === expectedPeerWindow` (`iframe.contentWindow`, explicit `peerWindow`, `window.parent`, or `window.opener`).
+   - Embedded/companion context posts `{ protocol: "UMAI", version: 2, type: "READY", nonce }`.
+   - Host context allocates a fresh `MessageChannel` and monotonic integer `generation`, posting `{ protocol: "UMAI", version: 2, type: "INIT", generation, nonce }` with transferable `[channel.port2]`.
+   - Embedded/companion context binds `port2` and replies on the port with `{ protocol: "UMAI", version: 2, type: "INIT_ACK", generation }`.
+2. **Independent Per-Direction `FRAME_CREDIT` on `MessagePort`:**
+   - Each browser context maintains **1** initial frame credit in its outbound relay direction (`outboundCredit = 1`) and tracks monotonic sequence numbers `outSeq = 1, 2, ...` and `expectedInSeq = 1, 2, ...` bound to `generation`.
+   - **Outbound (`own backend -> MessagePort`):** Only while `outboundCredit === 1` may the browser read the next bounded slice (`1..maxRelayFrameBytes`, default `65,536` bytes) of encrypted TLS bytes from its own backend. On receiving bytes, it sets `outboundCredit = 0` and transfers the `ArrayBuffer` zero-copy on the port:
+     `{ protocol: "UMAI", version: 2, type: "RELAY_FRAME", generation, seq: outSeq, data: arrayBuffer }`.
+     It MUST NOT pull the next backend slice in that direction until it receives matching `FRAME_CREDIT`.
+   - **Inbound (`MessagePort -> own backend`):** Completely independent of `outboundCredit` (allowing both directions to progress concurrently during the TLS 1.3 handshake and bidirectional transfers). Upon receiving `RELAY_FRAME`, the browser checks `generation`, `!inboundBusy`, `seq === expectedInSeq`, `data instanceof ArrayBuffer`, and `1 <= data.byteLength <= maxRelayFrameBytes`, then writes `data` sequentially to its own backend.
+   - **Releasing Credit:** Once the receiving browser's own backend confirms (`HTTP 200`) that those bytes have been accepted into its bounded TLS input buffer, the browser posts:
+     `{ protocol: "UMAI", version: 2, type: "FRAME_CREDIT", generation, ackSeq: seq }`.
+     Note: `FRAME_CREDIT` releases browser relay buffer capacity only; UMAI message `ACK` (`0x06`) remains an authenticated backend-to-backend assertion inside mTLS after durable sink commit.
+   - **Ambiguous Write / Continuity Loss:** If a backend write fails, times out, or produces an uncertain HTTP outcome, or if an out-of-sequence/duplicate/oversized port frame arrives, the browser MUST NOT replay TLS bytes; it MUST send `{ protocol: "UMAI", version: 2, type: "PATH_CLOSE", generation }`, close its local backend path, discard buffered relay state, and reconnect under a fresh `generation`.
+
+### 7.3 Same-Origin HTTP(S) Byte-Stream Mapping (`js/umai-spool.js` & `pkg/umaispool`)
+The reference browser-to-own-backend adapter uses ordinary same-origin HTTP(S) requests (no WebSocket requirement) with `credentials: "include"`, `redirect: "error"`, and `X-UMAI-CSRF: 1` on state-changing requests:
+
+| Route (under `<prefix>`) | Method | Purpose & Semantics |
+|---|---|---|
+| `/relay/open` | `POST` | Authenticates caller (`OpRelay`), resolves TLS role (`"host"` or `"embedded"`) and authorized `exchangeScope`s, starts one backend mTLS + `Endpoint` stream instance, and returns `{ path_id, role, max_frame_bytes, poll_timeout_ms }`. |
+| `/relay/{path_id}/read` | `GET` | Verifies the same authenticated owner, long-polls up to `poll_timeout_ms` for outbound TLS bytes: returns `200 OK` (`application/octet-stream`, `1..max_frame_bytes` bytes) immediately when available, `204 No Content` on normal idle timeout (browser renews while open), or `410 Gone` when the stream has closed. **Never triggers an outbox filesystem scan.** |
+| `/relay/{path_id}/write` | `POST` | Verifies the same authenticated owner and `X-UMAI-Seq` (`1, 2, ...`), enforces `max_frame_bytes` before buffering, copies raw TLS bytes into the path's bounded input buffer (`<= 256 KiB`), and returns `200 OK` (`{"accepted_seq": seq}`). Sequence mismatch or overflow closes the path (`409`/`410`). |
+| `/relay/{path_id}/wake` | `POST` | Optional authenticated hint after local UI message creation to wake eligible paths without expanding scope grants. |
+| `/relay/{path_id}/close` | `POST` | Verifies owner and idempotently closes `path_id` and its mTLS instance. |
+
+### 7.4 Relay Authorization: User-Scoped Default vs. Explicit Pool
+1. **User-Scoped Policy (Default):**
+   - Each backend derives `Principal` from its own origin's authenticated session (`Authorizer`) and maps `Principal.Subject` to its permitted bilateral `exchangeScope`(s) (by default `"user:" + Subject`). Missing or unauthenticated subjects fail closed (`401`/`403`).
+   - Inside mTLS `HELLO`, both endpoints compute `agreedScopes = localPermittedScopes ∩ peerHello.Scopes`. Mismatched accounts (e.g. `user:bill` on one side and `user:john` on the other) yield an empty intersection and close before any `OFFER` or message ID is sent.
+   - Re-authentication runs on every HTTP relay request; logout, session expiry, or revocation invalidates the path before granting further reads, writes, commits, or retirements. Another authorized session for the same user/scope may open a new mTLS connection to reconcile or complete pending work.
+2. **Explicit Pool Policy (`PoolGrant`):**
+   - Operators MAY explicitly configure named relay-only/pool principals permitted to carry encrypted mTLS bytes for specified `(peerIdentity, exchangeScopes)` when both endpoints authorize those scopes.
+   - Pool / `RelayOnly` credentials receive **carriage permission (`OpRelay`) only**: any attempt by a `RelayOnly` credential to invoke plaintext/application routes (`GET /outbox`, `GET /inbox`, part downloads, `POST /outbox/ack`, `POST /inbox`) MUST be rejected with `403 Forbidden`.
+3. **Backend-Owned Outbox Discovery:**
+   - Each spool runs **at most one** shared configurable periodic scan across all active relay paths (plus optional in-process wakeup on `CreateOutbox`), filtering offers per path by `agreedScopes`.
+
+*(Note: Multi-chunk range scheduling, bounded work leases across paths, mid-chunk interruption handover, and the 5 GiB benchmark will be expanded in Increment 4.)*

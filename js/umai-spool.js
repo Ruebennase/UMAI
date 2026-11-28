@@ -1,7 +1,7 @@
 /**
- * UMAI 0.1 — Reusable Browser HTTP Spool Adapter (js/umai-spool.js)
- * Zero-dependency browser/Node client implementing the 5-method UMAI storage contract
- * against the standard HTTP endpoints exposed by pkg/umaispool.Handler.
+ * UMAI 0.2 — Reusable Same-Origin HTTP(S) Byte-Stream Relay Adapter (js/umai-spool.js)
+ * Zero-dependency browser/Node adapter connecting UmaiRelay to the same-origin
+ * /relay/* routes exposed by pkg/umaispool.Handler (no WebSocket requirement).
  */
 (function (root, factory) {
   const exportsObj = factory();
@@ -9,6 +9,7 @@
     module.exports = exportsObj;
   }
   root.UMAI = root.UMAI || {};
+  root.UMAI.createHttpRelayAdapter = exportsObj.createHttpRelayAdapter;
   root.UMAI.createHttpSpoolAdapter = exportsObj.createHttpSpoolAdapter;
   root.UMAI.validateMediaType = exportsObj.validateMediaType;
 })(typeof self !== 'undefined' ? self : this, function () {
@@ -17,50 +18,78 @@
   const MAX_MEDIA_TYPE_LENGTH = 127;
   const MEDIA_TOKEN_RE = /^[a-z0-9][a-z0-9!#$&\-\^_.+]*$/;
 
-  /**
-   * Validates and normalizes an optional parameterless MIME media type ("type/subtype").
-   * Empty/absent values normalize to "". Rejects parameters (';'), non-ASCII, whitespace,
-   * multiple slashes, or values exceeding 127 bytes.
-   */
   function validateMediaType(raw) {
     if (raw === undefined || raw === null) {
       return '';
     }
     if (typeof raw !== 'string') {
-      throw new Error('Invalid attachment media_type: expected string');
+      throw new Error('Invalid media_type: expected string');
     }
     const trimmed = raw.trim();
     if (trimmed === '') {
       return '';
     }
     if (trimmed.length > MAX_MEDIA_TYPE_LENGTH) {
-      throw new Error('Invalid attachment media_type: exceeds 127 characters');
+      throw new Error('Invalid media_type: exceeds 127 characters');
     }
     for (let i = 0; i < trimmed.length; i++) {
       const code = trimmed.charCodeAt(i);
       if (code <= 32 || code > 126) {
-        throw new Error('Invalid attachment media_type: contains control, space, or non-ASCII characters');
+        throw new Error('Invalid media_type: contains control, space, or non-ASCII characters');
       }
     }
     const normalized = trimmed.toLowerCase();
     const slashIdx = normalized.indexOf('/');
     if (slashIdx <= 0 || slashIdx === normalized.length - 1 || normalized.indexOf('/', slashIdx + 1) !== -1) {
-      throw new Error('Invalid attachment media_type: expected lowercase type/subtype without parameters');
+      throw new Error('Invalid media_type: expected lowercase type/subtype without parameters');
     }
     const typePart = normalized.slice(0, slashIdx);
     const subPart = normalized.slice(slashIdx + 1);
     if (!MEDIA_TOKEN_RE.test(typePart) || !MEDIA_TOKEN_RE.test(subPart)) {
-      throw new Error('Invalid attachment media_type: invalid RFC 6838 token characters');
+      throw new Error('Invalid media_type: invalid RFC 6838 token characters');
     }
     return normalized;
   }
 
   function stripTrailingSlashes(str) {
     let end = str.length;
-    while (end > 1 && str.charCodeAt(end - 1) === 47 /* '/' */) {
+    while (end > 1 && str.charCodeAt(end - 1) === 47) {
       end--;
     }
     return str.slice(0, end);
+  }
+
+  function validateSameOriginBaseUrl(rawBase, allowedOriginOverride) {
+    const candidate = (typeof rawBase === 'string' && rawBase.trim() !== '') ? rawBase.trim() : '/api';
+    if (candidate.startsWith('//') || candidate.includes('\\')) {
+      throw new Error('Invalid baseUrl: protocol-relative or backslash paths are forbidden');
+    }
+    if (candidate.startsWith('/')) {
+      if (candidate.includes('..')) {
+        throw new Error('Invalid baseUrl: path traversal segments are forbidden');
+      }
+      return stripTrailingSlashes(candidate);
+    }
+    let parsed;
+    try {
+      parsed = new URL(candidate);
+    } catch (_) {
+      throw new Error('Invalid baseUrl: must be a root-relative path ("/api") or same-origin HTTP(S) URL');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('Invalid baseUrl scheme');
+    }
+    if (parsed.pathname.includes('..')) {
+      throw new Error('Invalid baseUrl: path traversal segments are forbidden');
+    }
+    const currentOrigin = allowedOriginOverride ||
+      (typeof location !== 'undefined' && location && typeof location.origin === 'string' && location.origin !== 'null'
+        ? location.origin
+        : null);
+    if (currentOrigin && parsed.origin !== currentOrigin) {
+      throw new Error('Cross-origin baseUrl (' + parsed.origin + ') rejected; relay must target own origin (' + currentOrigin + ')');
+    }
+    return stripTrailingSlashes(parsed.origin + parsed.pathname);
   }
 
   function invokeHookSafely(hook, args) {
@@ -72,32 +101,15 @@
     }
   }
 
-  /**
-   * Creates a 5-method UMAI storage adapter backed by a pkg/umaispool HTTP endpoint set.
-   *
-   * @param {Object} [options]
-   * @param {string} [options.baseUrl='/api'] Base path prefix where spool routes are mounted
-   * @param {Function} [options.fetchImpl] Custom fetch implementation (defaults to global fetch)
-   * @param {RequestCredentials} [options.credentials='include'] Fetch credentials mode
-   * @param {string} [options.csrfHeaderName='X-UMAI-CSRF'] Header added to state-changing requests
-   * @param {string} [options.csrfHeaderValue='1'] Value for csrfHeaderName
-   * @param {Object|Function} [options.headers] Static header map or () => Object of extra headers
-   * @param {Function} [options.onUnauthorized] Optional callback invoked on HTTP 401 responses
-   * @param {Function} [options.onAccepted] Optional UI callback invoked after durable inbox commit
-   * @param {Function} [options.onAcknowledged] Optional UI callback invoked after outbox ack cleanup
-   */
-  function createHttpSpoolAdapter(options) {
+  function createHttpRelayAdapter(options) {
     const opts = options || {};
-    const rawBase = typeof opts.baseUrl === 'string' && opts.baseUrl.trim() !== ''
-      ? opts.baseUrl.trim()
-      : '/api';
-    const baseUrl = stripTrailingSlashes(rawBase);
+    const baseUrl = validateSameOriginBaseUrl(opts.baseUrl, opts.expectedOrigin);
 
     const fetchFn = typeof opts.fetchImpl === 'function'
       ? opts.fetchImpl
       : (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
     if (!fetchFn) {
-      throw new Error('UMAI createHttpSpoolAdapter requires global fetch or options.fetchImpl');
+      throw new Error('UMAI createHttpRelayAdapter requires global fetch or options.fetchImpl');
     }
 
     const credentials = opts.credentials !== undefined ? opts.credentials : 'include';
@@ -128,8 +140,13 @@
     async function request(path, init, isMutating) {
       const reqInit = Object.assign({}, init || {});
       reqInit.credentials = credentials;
+      reqInit.redirect = 'error';
+      reqInit.cache = 'no-store';
       reqInit.headers = buildHeaders(reqInit.headers, Boolean(isMutating));
       const res = await fetchFn(baseUrl + path, reqInit);
+      if (res && (res.redirected === true || (res.status >= 300 && res.status < 400))) {
+        throw new Error('Unexpected HTTP redirect on relay endpoint');
+      }
       if (res.status === 401) {
         await invokeHookSafely(opts.onUnauthorized, [res]);
         const err = new Error('Unauthorized (401)');
@@ -140,229 +157,126 @@
     }
 
     return {
-      async getOutboxIds() {
-        const res = await request('/outbox', { method: 'GET' }, false);
+      async openPath(params) {
+        const p = params || {};
+        const role = p.role === 'embedded' ? 'embedded' : 'host';
+        const res = await request(
+          '/relay/open',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ role: role }),
+            signal: p.signal
+          },
+          true
+        );
         if (!res.ok) {
-          throw new Error('Failed to list outbox messages (' + res.status + ')');
+          const err = new Error('Failed to open relay path (' + res.status + ')');
+          err.status = res.status;
+          throw err;
         }
         const data = await res.json();
-        const list = Array.isArray(data)
-          ? data
-          : (data && Array.isArray(data.messages) ? data.messages : null);
-        if (!list) {
-          throw new Error('Malformed outbox listing response');
+        if (!data || typeof data.path_id !== 'string' || data.path_id.length === 0) {
+          throw new Error('Malformed relay/open response');
         }
-        const ids = [];
-        for (const item of list) {
-          if (typeof item === 'string') {
-            ids.push(item);
-          } else if (item && typeof item.id === 'string') {
-            ids.push(item.id);
-          } else {
-            throw new Error('Malformed message entry in outbox listing');
-          }
-        }
-        return ids;
-      },
-
-      async getMessage(id) {
-        if (typeof id !== 'string' || id.length === 0) {
-          throw new Error('Invalid message ID for getMessage');
-        }
-        const encodedId = encodeURIComponent(id);
-        const res = await request('/outbox/' + encodedId, { method: 'GET' }, false);
-        if (res.status === 404) {
-          return null;
-        }
-        if (!res.ok) {
-          throw new Error('Failed to fetch outbox message ' + id + ' (' + res.status + ')');
-        }
-
-        const data = await res.json();
-        const meta = (data && typeof data === 'object' && data.message && typeof data.message === 'object')
-          ? data.message
-          : data;
-        if (!meta || typeof meta !== 'object' || meta.id !== id) {
-          throw new Error('Malformed or mismatched outbox metadata for ' + id);
-        }
-        if (meta.attachments !== undefined && meta.attachments !== null && !Array.isArray(meta.attachments)) {
-          throw new Error('Malformed attachments list in outbox metadata for ' + id);
-        }
-
-        const declaredAttachments = meta.attachments || [];
-        const files = [];
-        for (const att of declaredAttachments) {
-          if (!att || typeof att !== 'object') {
-            throw new Error('Malformed attachment descriptor in outbox metadata for ' + id);
-          }
-          const filename = typeof att.name === 'string' && att.name.length > 0
-            ? att.name
-            : (typeof att.filename === 'string' && att.filename.length > 0 ? att.filename : '');
-          if (!filename) {
-            throw new Error('Attachment descriptor missing filename for ' + id);
-          }
-
-          const declaredMediaType = validateMediaType(
-            att.media_type !== undefined ? att.media_type : att.mediaType
-          );
-
-          const fileRes = await request(
-            '/outbox/' + encodedId + '/attachments/' + encodeURIComponent(filename),
-            { method: 'GET' },
-            false
-          );
-          if (!fileRes.ok) {
-            throw new Error(
-              'Attachment download failed for ' + filename + ' in message ' + id + ' (' + fileRes.status + ')'
-            );
-          }
-
-          const blob = await fileRes.blob();
-          if (typeof att.size === 'number' && Number.isFinite(att.size) && blob.size !== att.size) {
-            throw new Error(
-              'Attachment size mismatch for ' + filename + ' in message ' + id +
-              ' (expected ' + att.size + ', got ' + blob.size + ')'
-            );
-          }
-
-          // Reconstruct File.type strictly from authenticated message metadata (never HTTP blob.type,
-          // which is application/octet-stream), keeping absent media_type as ''.
-          files.push(new File([blob], filename, { type: declaredMediaType }));
-        }
-
         return {
-          id: meta.id,
-          payload: (meta.payload !== undefined && meta.payload !== null) ? meta.payload : {},
-          attachments: files,
-          signature: typeof meta.signature === 'string' ? meta.signature : ''
+          pathId: data.path_id,
+          role: typeof data.role === 'string' ? data.role : role,
+          maxFrameBytes: typeof data.max_frame_bytes === 'number' ? data.max_frame_bytes : 65536,
+          pollTimeoutMs: typeof data.poll_timeout_ms === 'number' ? data.poll_timeout_ms : 15000
         };
       },
 
-      async getAcceptance(ids) {
+      async readChunk(pathId, params) {
+        if (typeof pathId !== 'string' || pathId.length === 0) {
+          throw new Error('Invalid pathId for readChunk');
+        }
+        const p = params || {};
         const res = await request(
-          '/inbox/acceptance',
+          '/relay/' + encodeURIComponent(pathId) + '/read',
+          {
+            method: 'GET',
+            signal: p.signal
+          },
+          false
+        );
+        if (res.status === 204) {
+          return { closed: false, data: null };
+        }
+        if (res.status === 410 || res.status === 404) {
+          return { closed: true, data: null };
+        }
+        if (!res.ok) {
+          const err = new Error('Relay read failed (' + res.status + ')');
+          err.status = res.status;
+          throw err;
+        }
+        const buf = await res.arrayBuffer();
+        if (typeof p.maxBytes === 'number' && buf.byteLength > p.maxBytes) {
+          throw new Error('Relay read exceeded maxBytes (' + buf.byteLength + ' > ' + p.maxBytes + ')');
+        }
+        return { closed: false, data: buf };
+      },
+
+      async writeChunk(pathId, seq, arrayBuffer, params) {
+        if (typeof pathId !== 'string' || pathId.length === 0) {
+          throw new Error('Invalid pathId for writeChunk');
+        }
+        if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1) {
+          throw new Error('Invalid sequence number for writeChunk');
+        }
+        const p = params || {};
+        const res = await request(
+          '/relay/' + encodeURIComponent(pathId) + '/write',
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ids: ids })
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-UMAI-Seq': String(seq)
+            },
+            body: arrayBuffer,
+            signal: p.signal
           },
           true
         );
         if (!res.ok) {
-          throw new Error('Failed to query message acceptance (' + res.status + ')');
+          const err = new Error('Relay write rejected (' + res.status + ')');
+          err.status = res.status;
+          throw err;
         }
-        const data = await res.json();
-        if (!data || typeof data.results !== 'object' || data.results === null || Array.isArray(data.results)) {
-          throw new Error('Malformed acceptance lookup response');
+        const ack = await res.json();
+        if (!ack || ack.accepted_seq !== seq) {
+          throw new Error('Ambiguous or mismatched accepted_seq in relay write response');
         }
-
-        const normalized = Object.create(null);
-        for (const key of Object.keys(data.results)) {
-          const entry = data.results[key];
-          if (!entry || typeof entry !== 'object' || typeof entry.accepted !== 'boolean') {
-            throw new Error('Malformed acceptance entry for ' + key);
-          }
-          const receipt = typeof entry.ackReceipt === 'string'
-            ? entry.ackReceipt
-            : (typeof entry.ack_receipt === 'string' ? entry.ack_receipt : '');
-          const acceptedAt = typeof entry.acceptedAt === 'string'
-            ? entry.acceptedAt
-            : (typeof entry.accepted_at === 'string' ? entry.accepted_at : '');
-          const normEntry = { accepted: entry.accepted };
-          if (receipt) normEntry.ackReceipt = receipt;
-          if (acceptedAt) normEntry.acceptedAt = acceptedAt;
-          normalized[key] = normEntry;
-        }
-        return normalized;
+        return { accepted: true, acceptedSeq: seq };
       },
 
-      async acceptMessage(putMsg) {
-        const formData = new FormData();
-        formData.append('id', putMsg.id);
-        const safePayload = (putMsg.payload !== undefined && putMsg.payload !== null)
-          ? putMsg.payload
-          : {};
-        formData.append('payload', JSON.stringify(safePayload));
-        if (putMsg.signature) {
-          formData.append('signature', putMsg.signature);
-        }
+      async notifyWake(pathId) {
+        if (typeof pathId !== 'string' || pathId.length === 0) return false;
+        const res = await request(
+          '/relay/' + encodeURIComponent(pathId) + '/wake',
+          { method: 'POST' },
+          true
+        );
+        return res.ok;
+      },
 
-        const attachmentMeta = [];
-        const seenNames = Object.create(null);
-        for (const file of (putMsg.attachments || [])) {
-          if (!file || typeof file.name !== 'string' || file.name.length === 0 || seenNames[file.name]) {
-            return { accepted: false };
-          }
-          seenNames[file.name] = true;
-          let mediaType;
-          try {
-            mediaType = validateMediaType(typeof file.type === 'string' ? file.type : '');
-          } catch (_) {
-            return { accepted: false };
-          }
-          attachmentMeta.push(
-            mediaType
-              ? { name: file.name, media_type: mediaType }
-              : { name: file.name }
+      async closePath(pathId) {
+        if (typeof pathId !== 'string' || pathId.length === 0) return;
+        try {
+          await request(
+            '/relay/' + encodeURIComponent(pathId) + '/close',
+            { method: 'POST' },
+            true
           );
-          formData.append('attachments', file, file.name);
-        }
-        formData.append('attachment_meta', JSON.stringify(attachmentMeta));
-
-        const res = await request(
-          '/inbox',
-          {
-            method: 'POST',
-            body: formData
-          },
-          true
-        );
-        if (!res.ok) {
-          return { accepted: false };
-        }
-
-        const data = await res.json();
-        if (!data || data.accepted !== true) {
-          return { accepted: false };
-        }
-
-        const ackReceipt = typeof data.ack_receipt === 'string'
-          ? data.ack_receipt
-          : (typeof data.ackReceipt === 'string' ? data.ackReceipt : '');
-        const acceptedAt = typeof data.accepted_at === 'string'
-          ? data.accepted_at
-          : (typeof data.acceptedAt === 'string' ? data.acceptedAt : '');
-
-        await invokeHookSafely(opts.onAccepted, [putMsg, data]);
-
-        const out = {
-          accepted: true,
-          ackReceipt: ackReceipt
-        };
-        if (acceptedAt) out.acceptedAt = acceptedAt;
-        return out;
-      },
-
-      async onAcknowledged(ids, receipts) {
-        const res = await request(
-          '/outbox/ack',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ids: ids, receipts: receipts || {} })
-          },
-          true
-        );
-        if (!res.ok) {
-          throw new Error('Failed to acknowledge outbox messages on server (' + res.status + ')');
-        }
-        await invokeHookSafely(opts.onAcknowledged, [ids, receipts || {}]);
+        } catch (_) {}
       }
     };
   }
 
   return {
-    createHttpSpoolAdapter: createHttpSpoolAdapter,
+    createHttpRelayAdapter: createHttpRelayAdapter,
+    createHttpSpoolAdapter: createHttpRelayAdapter,
     validateMediaType: validateMediaType
   };
 });

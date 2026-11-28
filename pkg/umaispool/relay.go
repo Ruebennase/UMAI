@@ -1,0 +1,910 @@
+package umaispool
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// DefaultRelayMaxFrameBytes (64 KiB) is the default per-frame TLS byte slice carried across MessagePort.
+	DefaultRelayMaxFrameBytes = 64 * 1024
+
+	// MaxRelayFrameBytesCap (256 KiB) is the hard ceiling on outer relay frame sizes.
+	MaxRelayFrameBytesCap = 256 * 1024
+
+	// DefaultRelayBufferBytes (256 KiB) bounds each direction's per-path TLS byte queue in Go.
+	DefaultRelayBufferBytes = 256 * 1024
+
+	// DefaultRelayPollTimeout is the default HTTP long-poll read timeout before returning 204 No Content.
+	DefaultRelayPollTimeout = 15 * time.Second
+
+	// DefaultOutboxScanInterval is the default period for the single shared outbox scan across active paths.
+	DefaultOutboxScanInterval = 1 * time.Second
+
+	// DefaultMaxActiveRelayPaths bounds simultaneous live mTLS relay connections per Handler.
+	DefaultMaxActiveRelayPaths = 64
+)
+
+var (
+	ErrRelayClosed         = errors.New("relay path is closed")
+	ErrRelaySequence       = errors.New("relay write sequence mismatch")
+	ErrRelayBufferFull     = errors.New("relay input buffer exceeded capacity")
+	ErrRelayPathCapReached = errors.New("maximum active relay paths reached")
+)
+
+// PoolGrant explicitly authorizes a named pool/relay principal to carry encrypted mTLS traffic
+// for PeerIdentity across AllowedScopes without granting plaintext read/admin permissions.
+type PoolGrant struct {
+	PeerIdentity  string
+	AllowedScopes []string
+}
+
+// ScopeResolverFunc maps an authenticated local Principal to the bilateral exchangeScope(s)
+// permitted for peerIdentity on a user-scoped live path. Returning an empty slice or error fails closed.
+type ScopeResolverFunc func(principal Principal, peerIdentity string) ([]string, error)
+
+// UserScopePrefix formats the canonical default user-scoped exchange namespace ("user:<subject>").
+func UserScopeForSubject(subject string) (string, error) {
+	trimmed := strings.TrimSpace(subject)
+	if trimmed == "" {
+		return "", ErrForbidden
+	}
+	sc := "user:" + trimmed
+	if err := ValidateExchangeScope(sc); err != nil {
+		return "", ErrForbidden
+	}
+	return sc, nil
+}
+
+// DefaultUserScopeResolver enforces the default user-scoped policy: each authenticated local user
+// is authorized strictly for their own bilateral scope ("user:<subject>"), failing closed if absent.
+func DefaultUserScopeResolver(principal Principal, _ string) ([]string, error) {
+	if len(principal.AllowedScopes) > 0 {
+		out := make([]string, 0, len(principal.AllowedScopes))
+		for _, sc := range principal.AllowedScopes {
+			if err := ValidateExchangeScope(sc); err != nil {
+				return nil, ErrForbidden
+			}
+			out = append(out, sc)
+		}
+		return out, nil
+	}
+	sc, err := UserScopeForSubject(principal.Subject)
+	if err != nil {
+		return nil, err
+	}
+	return []string{sc}, nil
+}
+
+// RelayConfig configures the live mTLS 1.3 HTTP byte-stream relay mounted on Handler.
+type RelayConfig struct {
+	MTLS                   MTLSConfig
+	FixedTLSRole           TLSRole // Optional ("host" or "embedded"); when set, enforces deterministic role on this server
+	Limits                 TransferLimits
+	Source                 MessageSource // Defaults to Handler.Storage when nil
+	Sink                   MessageSink   // Defaults to Handler.Storage when nil
+	AdmissionPolicy        AdmissionPolicyFunc
+	RequireSignedMessages  bool
+	ScopeResolver          ScopeResolverFunc    // Defaults to DefaultUserScopeResolver
+	Pools                  map[string]PoolGrant // Explicit pool principal subject -> PoolGrant
+	MaxRelayFrameBytes     int
+	MaxBufferedBytesPerDir int
+	PollTimeout            time.Duration
+	OutboxScanInterval     time.Duration
+	MaxActivePaths         int
+	OnAccepted             func(ScopedKey, [32]byte)
+	OnRetired              func(ScopedKey, [32]byte)
+	OnRefusal              func(RefusalEvent)
+}
+
+// RelayManager owns active live mTLS 1.3 + Endpoint paths and the single shared outbox scanner.
+type RelayManager struct {
+	cfg               RelayConfig
+	mu                sync.Mutex
+	closed            bool
+	paths             map[string]*relayPath
+	stopScanCh        chan struct{}
+	scanWakeCh        chan struct{}
+	scanDoneCh        chan struct{}
+	scanCount         atomic.Uint64
+	handshakeFailures atomic.Uint64
+	peakBufferedBytes atomic.Int64
+}
+
+func newRelayManager(cfg RelayConfig, defaultStorage *Storage) (*RelayManager, error) {
+	if err := cfg.MTLS.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.FixedTLSRole != "" && cfg.FixedTLSRole != TLSRoleHost && cfg.FixedTLSRole != TLSRoleEmbedded {
+		return nil, ErrInvalidTLSRole
+	}
+	if cfg.Source == nil && defaultStorage != nil {
+		cfg.Source = defaultStorage
+	}
+	if cfg.Sink == nil && defaultStorage != nil {
+		cfg.Sink = defaultStorage
+	}
+	if cfg.ScopeResolver == nil {
+		cfg.ScopeResolver = DefaultUserScopeResolver
+	}
+	cfg.Limits = cfg.Limits.Normalize()
+	if cfg.MaxRelayFrameBytes <= 0 {
+		cfg.MaxRelayFrameBytes = DefaultRelayMaxFrameBytes
+	}
+	if cfg.MaxRelayFrameBytes > MaxRelayFrameBytesCap {
+		cfg.MaxRelayFrameBytes = MaxRelayFrameBytesCap
+	}
+	if cfg.MaxBufferedBytesPerDir <= 0 {
+		cfg.MaxBufferedBytesPerDir = DefaultRelayBufferBytes
+	}
+	if cfg.MaxBufferedBytesPerDir < cfg.MaxRelayFrameBytes*2 {
+		cfg.MaxBufferedBytesPerDir = cfg.MaxRelayFrameBytes * 2
+	}
+	if cfg.PollTimeout <= 0 {
+		cfg.PollTimeout = DefaultRelayPollTimeout
+	}
+	if cfg.OutboxScanInterval <= 0 {
+		cfg.OutboxScanInterval = DefaultOutboxScanInterval
+	}
+	if cfg.MaxActivePaths <= 0 {
+		cfg.MaxActivePaths = DefaultMaxActiveRelayPaths
+	}
+
+	rm := &RelayManager{
+		cfg:        cfg,
+		paths:      make(map[string]*relayPath),
+		stopScanCh: make(chan struct{}),
+		scanWakeCh: make(chan struct{}, 1),
+		scanDoneCh: make(chan struct{}),
+	}
+	go rm.runSharedOutboxScanner()
+	return rm, nil
+}
+
+// Close shuts down the shared outbox scanner and terminates all active live relay paths.
+func (rm *RelayManager) Close() error {
+	rm.mu.Lock()
+	if rm.closed {
+		rm.mu.Unlock()
+		return nil
+	}
+	rm.closed = true
+	close(rm.stopScanCh)
+	active := make([]*relayPath, 0, len(rm.paths))
+	for _, p := range rm.paths {
+		active = append(active, p)
+	}
+	rm.paths = make(map[string]*relayPath)
+	rm.mu.Unlock()
+
+	<-rm.scanDoneCh
+	for _, p := range active {
+		p.close()
+	}
+	return nil
+}
+
+// NotifyOutboxReady triggers an immediate out-of-band check across active paths without waiting for the next tick.
+func (rm *RelayManager) NotifyOutboxReady() {
+	select {
+	case rm.scanWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// ScanCount returns the total number of shared outbox discovery scans executed by the backend.
+func (rm *RelayManager) ScanCount() uint64 {
+	return rm.scanCount.Load()
+}
+
+// HandshakeFailures returns the count of failed inner mTLS 1.3 or HELLO handshakes.
+func (rm *RelayManager) HandshakeFailures() uint64 {
+	return rm.handshakeFailures.Load()
+}
+
+// PeakBufferedBytes returns the high-water mark of bytes buffered in any single relay pipe direction.
+func (rm *RelayManager) PeakBufferedBytes() int64 {
+	return rm.peakBufferedBytes.Load()
+}
+
+// ActivePathCount returns the number of currently open live relay paths.
+func (rm *RelayManager) ActivePathCount() int {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	return len(rm.paths)
+}
+
+func (rm *RelayManager) recordPeak(cur int64) {
+	for {
+		old := rm.peakBufferedBytes.Load()
+		if cur <= old || rm.peakBufferedBytes.CompareAndSwap(old, cur) {
+			return
+		}
+	}
+}
+
+// resolveScopesForPrincipal evaluates Explicit Pool vs. User-Scoped Default authorization.
+func (rm *RelayManager) resolveScopesForPrincipal(p Principal) ([]string, error) {
+	peerID := rm.cfg.MTLS.ExpectedPeerIdentity
+	if len(rm.cfg.Pools) > 0 {
+		if grant, isPool := rm.cfg.Pools[p.Subject]; isPool {
+			if grant.PeerIdentity != "" && grant.PeerIdentity != peerID {
+				return nil, ErrForbidden
+			}
+			if len(grant.AllowedScopes) == 0 {
+				return nil, ErrForbidden
+			}
+			out := make([]string, 0, len(grant.AllowedScopes))
+			for _, sc := range grant.AllowedScopes {
+				if err := ValidateExchangeScope(sc); err != nil {
+					return nil, ErrForbidden
+				}
+				out = append(out, sc)
+			}
+			return out, nil
+		}
+	}
+	if p.RelayOnly && len(p.AllowedScopes) == 0 {
+		// An unpooled RelayOnly credential with no explicit scope grant fails closed.
+		return nil, ErrForbidden
+	}
+	scopes, err := rm.cfg.ScopeResolver(p, peerID)
+	if err != nil || len(scopes) == 0 {
+		return nil, ErrForbidden
+	}
+	return scopes, nil
+}
+
+// runSharedOutboxScanner executes ONE configurable periodic scan across all active paths.
+// Browser GET /read requests never invoke this scanner.
+func (rm *RelayManager) runSharedOutboxScanner() {
+	defer close(rm.scanDoneCh)
+	if rm.cfg.Source == nil {
+		<-rm.stopScanCh
+		return
+	}
+
+	ticker := time.NewTicker(rm.cfg.OutboxScanInterval)
+	defer ticker.Stop()
+
+	scanOnce := func() {
+		rm.mu.Lock()
+		if len(rm.paths) == 0 {
+			rm.mu.Unlock()
+			return
+		}
+		scopeUnionMap := make(map[string]struct{})
+		snapshot := make([]*relayPath, 0, len(rm.paths))
+		for _, p := range rm.paths {
+			snapshot = append(snapshot, p)
+			for _, sc := range p.getAgreedScopes() {
+				scopeUnionMap[sc] = struct{}{}
+			}
+		}
+		rm.mu.Unlock()
+
+		if len(scopeUnionMap) == 0 {
+			return
+		}
+		unionScopes := make([]string, 0, len(scopeUnionMap))
+		for sc := range scopeUnionMap {
+			unionScopes = append(unionScopes, sc)
+		}
+
+		rm.scanCount.Add(1)
+		items, _, err := rm.cfg.Source.ListEligible(unionScopes, "", MaxOfferPageCount, MaxOfferPageBytes)
+		if err != nil || len(items) == 0 {
+			return
+		}
+
+		readyScopes := make(map[string]struct{}, len(items))
+		for _, it := range items {
+			readyScopes[it.Key.ExchangeScope] = struct{}{}
+		}
+		for _, p := range snapshot {
+			for _, sc := range p.getAgreedScopes() {
+				if _, match := readyScopes[sc]; match {
+					p.triggerWake()
+					break
+				}
+			}
+		}
+	}
+
+	for {
+		select {
+		case <-rm.stopScanCh:
+			return
+		case <-ticker.C:
+			scanOnce()
+		case <-rm.scanWakeCh:
+			scanOnce()
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Single Live Relay Path Instance (Owns Bounded Pipes + mTLS 1.3 + Endpoint)
+// -----------------------------------------------------------------------------
+
+type relayPath struct {
+	id               string
+	rm               *RelayManager
+	role             TLSRole
+	ownerSubject     string
+	ownerSessionKey  string
+	permittedScopes  []string
+	agreedScopesMu   sync.RWMutex
+	agreedScopes     []string
+	inbound          *boundedBytePipe // Browser POST /write -> tlsConn.Read
+	outbound         *boundedBytePipe // tlsConn.Write -> Browser GET /read
+	wakeCh           chan struct{}
+	ctx              context.Context
+	cancel           context.CancelFunc
+	doneCh           chan struct{}
+	closeOnce        sync.Once
+}
+
+func (p *relayPath) setAgreedScopes(scopes []string) {
+	p.agreedScopesMu.Lock()
+	p.agreedScopes = append([]string(nil), scopes...)
+	p.agreedScopesMu.Unlock()
+}
+
+func (p *relayPath) getAgreedScopes() []string {
+	p.agreedScopesMu.RLock()
+	defer p.agreedScopesMu.RUnlock()
+	return append([]string(nil), p.agreedScopes...)
+}
+
+func (p *relayPath) triggerWake() {
+	select {
+	case p.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (p *relayPath) matchesOwner(caller Principal) bool {
+	if p.ownerSubject == "" || caller.Subject != p.ownerSubject {
+		return false
+	}
+	if p.ownerSessionKey != "" && caller.SessionKey != p.ownerSessionKey {
+		return false
+	}
+	return true
+}
+
+func (p *relayPath) close() {
+	p.closeOnce.Do(func() {
+		p.cancel()
+		_ = p.inbound.Close()
+		_ = p.outbound.Close()
+		p.rm.mu.Lock()
+		delete(p.rm.paths, p.id)
+		p.rm.mu.Unlock()
+	})
+}
+
+type relayDuplexStream struct {
+	r *boundedBytePipe
+	w *boundedBytePipe
+}
+
+func (s *relayDuplexStream) Read(b []byte) (int, error)  { return s.r.Read(b) }
+func (s *relayDuplexStream) Write(b []byte) (int, error) { return s.w.Write(b) }
+func (s *relayDuplexStream) Close() error {
+	_ = s.w.CloseWrite()
+	_ = s.r.Close()
+	return nil
+}
+
+func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*relayPath, error) {
+	scopes, err := rm.resolveScopesForPrincipal(principal)
+	if err != nil {
+		return nil, err
+	}
+
+	var role TLSRole
+	if rm.cfg.FixedTLSRole != "" {
+		role = rm.cfg.FixedTLSRole
+		if requestedRole != "" && TLSRole(requestedRole) != role {
+			return nil, fmt.Errorf("%w: server requires role %q, got %q", ErrInvalidTLSRole, role, requestedRole)
+		}
+	} else {
+		role = TLSRole(strings.TrimSpace(requestedRole))
+		if role != TLSRoleHost && role != TLSRoleEmbedded {
+			return nil, ErrInvalidTLSRole
+		}
+	}
+
+	ep, err := NewEndpoint(EndpointConfig{
+		LocalIdentity:         rm.cfg.MTLS.LocalIdentity,
+		PeerIdentity:          rm.cfg.MTLS.ExpectedPeerIdentity,
+		AllowedScopes:         scopes,
+		Limits:                rm.cfg.Limits,
+		Source:                rm.cfg.Source,
+		Sink:                  rm.cfg.Sink,
+		AdmissionPolicy:       rm.cfg.AdmissionPolicy,
+		RequireSignedMessages: rm.cfg.RequireSignedMessages,
+		OnAccepted:            rm.cfg.OnAccepted,
+		OnRetired:             rm.cfg.OnRetired,
+		OnRefusal:             rm.cfg.OnRefusal,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var rawID [24]byte
+	if _, err := rand.Read(rawID[:]); err != nil {
+		return nil, err
+	}
+	pathID := hex.EncodeToString(rawID[:])
+
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &relayPath{
+		id:              pathID,
+		rm:              rm,
+		role:            role,
+		ownerSubject:    principal.Subject,
+		ownerSessionKey: principal.SessionKey,
+		permittedScopes: scopes,
+		inbound:         newBoundedBytePipe(rm.cfg.MaxBufferedBytesPerDir, rm.recordPeak),
+		outbound:        newBoundedBytePipe(rm.cfg.MaxBufferedBytesPerDir, rm.recordPeak),
+		wakeCh:          make(chan struct{}, 1),
+		ctx:             ctx,
+		cancel:          cancel,
+		doneCh:          make(chan struct{}),
+	}
+
+	rm.mu.Lock()
+	if rm.closed {
+		rm.mu.Unlock()
+		cancel()
+		return nil, ErrRelayClosed
+	}
+	if len(rm.paths) >= rm.cfg.MaxActivePaths {
+		rm.mu.Unlock()
+		cancel()
+		return nil, ErrRelayPathCapReached
+	}
+	rm.paths[pathID] = p
+	rm.mu.Unlock()
+
+	go func() {
+		defer close(p.doneCh)
+		defer func() {
+			// Close outbound write side so browser drains any final TLS Alert bytes before receiving 410 Gone,
+			// and unregister path once drained or after a short grace window.
+			_ = p.outbound.CloseWrite()
+			_ = p.inbound.Close()
+			go func() {
+				time.Sleep(250 * time.Millisecond)
+				p.close()
+			}()
+		}()
+
+		rawStream := &relayDuplexStream{r: p.inbound, w: p.outbound}
+		hsCtx, hsCancel := context.WithTimeout(ctx, 30*time.Second)
+		tlsConn, hsErr := EstablishMTLSStream(hsCtx, rawStream, role, rm.cfg.MTLS)
+		hsCancel()
+		if hsErr != nil {
+			rm.handshakeFailures.Add(1)
+			return
+		}
+		defer tlsConn.Close()
+
+		_, sessErr := ep.RunLiveSession(ctx, tlsConn, p.wakeCh, func(agreed []string) {
+			p.setAgreedScopes(agreed)
+		})
+		if sessErr != nil && (errors.Is(sessErr, ErrNoCommonScope) || errors.Is(sessErr, ErrPeerIdentityMismatch) || errors.Is(sessErr, ErrUnsupportedProfile)) {
+			rm.handshakeFailures.Add(1)
+		}
+	}()
+
+	return p, nil
+}
+
+// -----------------------------------------------------------------------------
+// HTTP Route Handlers for Same-Origin Relay Byte-Stream Mapping
+// -----------------------------------------------------------------------------
+
+type relayOpenRequest struct {
+	Role string `json:"role"`
+}
+
+type relayOpenResponse struct {
+	PathID         string `json:"path_id"`
+	Role           string `json:"role"`
+	MaxFrameBytes  int    `json:"max_frame_bytes"`
+	PollTimeoutMs  int64  `json:"poll_timeout_ms"`
+}
+
+func (h *Handler) handleRelayOpen(w http.ResponseWriter, r *http.Request, principal Principal) {
+	if h.relay == nil {
+		http.NotFound(w, r)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	var req relayOpenRequest
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid relay open request"})
+			return
+		}
+	}
+
+	p, err := h.relay.openPath(principal, req.Role)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrForbidden):
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		case errors.Is(err, ErrInvalidTLSRole):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		case errors.Is(err, ErrRelayPathCapReached):
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to initialize relay path"})
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, relayOpenResponse{
+		PathID:        p.id,
+		Role:          string(p.role),
+		MaxFrameBytes: h.relay.cfg.MaxRelayFrameBytes,
+		PollTimeoutMs: h.relay.cfg.PollTimeout.Milliseconds(),
+	})
+}
+
+func (h *Handler) lookupOwnedRelayPath(w http.ResponseWriter, r *http.Request, principal Principal) (*relayPath, bool) {
+	if h.relay == nil {
+		http.NotFound(w, r)
+		return nil, false
+	}
+	pathID := strings.TrimSpace(r.PathValue("path_id"))
+	if len(pathID) == 0 || len(pathID) > 128 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid path_id"})
+		return nil, false
+	}
+	h.relay.mu.Lock()
+	p, ok := h.relay.paths[pathID]
+	h.relay.mu.Unlock()
+	if !ok {
+		writeJSON(w, http.StatusGone, map[string]string{"error": "relay path closed"})
+		return nil, false
+	}
+	if !p.matchesOwner(principal) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden: relay path owned by another session"})
+		return nil, false
+	}
+	// Re-verify principal's scope authorization on every request so revoked permissions take effect immediately.
+	if _, err := h.relay.resolveScopesForPrincipal(principal); err != nil {
+		p.close()
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return nil, false
+	}
+	return p, true
+}
+
+func (h *Handler) handleRelayRead(w http.ResponseWriter, r *http.Request, principal Principal) {
+	p, ok := h.lookupOwnedRelayPath(w, r, principal)
+	if !ok {
+		return
+	}
+
+	// NOTE: Browser reads NEVER trigger an outbox filesystem scan; they read strictly from p.outbound!
+	chunk, eof, err := p.outbound.PollRead(r.Context(), h.relay.cfg.MaxRelayFrameBytes, h.relay.cfg.PollTimeout)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		p.close()
+		writeJSON(w, http.StatusGone, map[string]string{"error": "relay path closed"})
+		return
+	}
+	if len(chunk) > 0 {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(chunk)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(chunk)
+		return
+	}
+	if eof {
+		p.close()
+		writeJSON(w, http.StatusGone, map[string]string{"error": "relay stream closed"})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) handleRelayWrite(w http.ResponseWriter, r *http.Request, principal Principal) {
+	p, ok := h.lookupOwnedRelayPath(w, r, principal)
+	if !ok {
+		return
+	}
+
+	seqRaw := strings.TrimSpace(r.Header.Get("X-UMAI-Seq"))
+	seq, err := strconv.ParseUint(seqRaw, 10, 64)
+	if err != nil || seq == 0 {
+		p.close()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing or invalid X-UMAI-Seq header"})
+		return
+	}
+
+	maxFrame := int64(h.relay.cfg.MaxRelayFrameBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxFrame)
+	payload, readErr := io.ReadAll(r.Body)
+	if readErr != nil {
+		p.close()
+		if isMaxBytesError(readErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "relay frame exceeds max_frame_bytes"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed reading relay frame body"})
+		return
+	}
+	if len(payload) == 0 {
+		p.close()
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty relay frame body"})
+		return
+	}
+
+	if err := p.inbound.WriteSequenced(r.Context(), seq, payload); err != nil {
+		p.close()
+		if errors.Is(err, ErrRelaySequence) || errors.Is(err, ErrRelayBufferFull) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusGone, map[string]string{"error": "relay path closed"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]uint64{"accepted_seq": seq})
+}
+
+func (h *Handler) handleRelayWake(w http.ResponseWriter, r *http.Request, principal Principal) {
+	p, ok := h.lookupOwnedRelayPath(w, r, principal)
+	if !ok {
+		return
+	}
+	p.triggerWake()
+	writeJSON(w, http.StatusOK, map[string]bool{"woken": true})
+}
+
+func (h *Handler) handleRelayClose(w http.ResponseWriter, r *http.Request, principal Principal) {
+	if h.relay == nil {
+		http.NotFound(w, r)
+		return
+	}
+	pathID := strings.TrimSpace(r.PathValue("path_id"))
+	h.relay.mu.Lock()
+	p, ok := h.relay.paths[pathID]
+	h.relay.mu.Unlock()
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]bool{"closed": true})
+		return
+	}
+	if !p.matchesOwner(principal) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+	p.close()
+	writeJSON(w, http.StatusOK, map[string]bool{"closed": true})
+}
+
+// -----------------------------------------------------------------------------
+// Bounded Byte Pipe (Enforces Monotonic Inbound Seq & Backpressured Outbound)
+// -----------------------------------------------------------------------------
+
+type boundedBytePipe struct {
+	mu           sync.Mutex
+	cond         *sync.Cond
+	buf          []byte
+	maxCap       int
+	nextWriteSeq uint64
+	writeClosed  bool
+	hardClosed   bool
+	onPeak       func(int64)
+}
+
+func newBoundedBytePipe(maxCap int, onPeak func(int64)) *boundedBytePipe {
+	bp := &boundedBytePipe{
+		maxCap:       maxCap,
+		nextWriteSeq: 1,
+		onPeak:       onPeak,
+	}
+	bp.cond = sync.NewCond(&bp.mu)
+	return bp
+}
+
+func (bp *boundedBytePipe) WriteSequenced(ctx context.Context, seq uint64, data []byte) error {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+
+	if bp.writeClosed || bp.hardClosed {
+		return ErrRelayClosed
+	}
+	if seq != bp.nextWriteSeq {
+		bp.hardClosed = true
+		bp.writeClosed = true
+		bp.cond.Broadcast()
+		return fmt.Errorf("%w: got %d, want %d", ErrRelaySequence, seq, bp.nextWriteSeq)
+	}
+	if len(data) > bp.maxCap {
+		bp.hardClosed = true
+		bp.writeClosed = true
+		bp.cond.Broadcast()
+		return ErrRelayBufferFull
+	}
+
+	doneWatch := make(chan struct{})
+	defer close(doneWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			bp.mu.Lock()
+			bp.cond.Broadcast()
+			bp.mu.Unlock()
+		case <-doneWatch:
+		}
+	}()
+
+	for len(bp.buf)+len(data) > bp.maxCap && !bp.writeClosed && !bp.hardClosed && ctx.Err() == nil {
+		bp.cond.Wait()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if bp.writeClosed || bp.hardClosed {
+		return ErrRelayClosed
+	}
+
+	bp.buf = append(bp.buf, data...)
+	bp.nextWriteSeq++
+	if bp.onPeak != nil {
+		bp.onPeak(int64(len(bp.buf)))
+	}
+	bp.cond.Broadcast()
+	return nil
+}
+
+func (bp *boundedBytePipe) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+
+	written := 0
+	for len(p) > 0 {
+		for len(bp.buf) >= bp.maxCap && !bp.writeClosed && !bp.hardClosed {
+			bp.cond.Wait()
+		}
+		if bp.writeClosed || bp.hardClosed {
+			return written, io.ErrClosedPipe
+		}
+		space := bp.maxCap - len(bp.buf)
+		take := len(p)
+		if take > space {
+			take = space
+		}
+		bp.buf = append(bp.buf, p[:take]...)
+		p = p[take:]
+		written += take
+		if bp.onPeak != nil {
+			bp.onPeak(int64(len(bp.buf)))
+		}
+		bp.cond.Broadcast()
+	}
+	return written, nil
+}
+
+func (bp *boundedBytePipe) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+
+	for len(bp.buf) == 0 && !bp.writeClosed && !bp.hardClosed {
+		bp.cond.Wait()
+	}
+	if bp.hardClosed && len(bp.buf) == 0 {
+		return 0, io.EOF
+	}
+	if len(bp.buf) == 0 && bp.writeClosed {
+		return 0, io.EOF
+	}
+	n := copy(p, bp.buf)
+	bp.drainLocked(n)
+	bp.cond.Broadcast()
+	return n, nil
+}
+
+func (bp *boundedBytePipe) PollRead(ctx context.Context, maxBytes int, timeout time.Duration) ([]byte, bool, error) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	doneWatch := make(chan struct{})
+	defer close(doneWatch)
+
+	var timedOut atomic.Bool
+	go func() {
+		select {
+		case <-ctx.Done():
+			bp.mu.Lock()
+			bp.cond.Broadcast()
+			bp.mu.Unlock()
+		case <-timer.C:
+			timedOut.Store(true)
+			bp.mu.Lock()
+			bp.cond.Broadcast()
+			bp.mu.Unlock()
+		case <-doneWatch:
+		}
+	}()
+
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+
+	for len(bp.buf) == 0 && !bp.writeClosed && !bp.hardClosed && !timedOut.Load() && ctx.Err() == nil {
+		bp.cond.Wait()
+	}
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	if len(bp.buf) > 0 {
+		take := len(bp.buf)
+		if take > maxBytes {
+			take = maxBytes
+		}
+		out := make([]byte, take)
+		copy(out, bp.buf[:take])
+		bp.drainLocked(take)
+		bp.cond.Broadcast()
+		return out, false, nil
+	}
+	if bp.writeClosed || bp.hardClosed {
+		return nil, true, nil
+	}
+	return nil, false, nil
+}
+
+func (bp *boundedBytePipe) drainLocked(n int) {
+	if n >= len(bp.buf) {
+		bp.buf = bp.buf[:0]
+		return
+	}
+	remaining := len(bp.buf) - n
+	copy(bp.buf[:remaining], bp.buf[n:])
+	bp.buf = bp.buf[:remaining]
+}
+
+func (bp *boundedBytePipe) CloseWrite() error {
+	bp.mu.Lock()
+	bp.writeClosed = true
+	bp.cond.Broadcast()
+	bp.mu.Unlock()
+	return nil
+}
+
+func (bp *boundedBytePipe) Close() error {
+	bp.mu.Lock()
+	bp.writeClosed = true
+	bp.hardClosed = true
+	bp.buf = nil
+	bp.cond.Broadcast()
+	bp.mu.Unlock()
+	return nil
+}

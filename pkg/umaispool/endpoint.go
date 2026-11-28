@@ -121,9 +121,12 @@ type endpointSession struct {
 	scopeSet     map[string]struct{}
 
 	// Outgoing tracking
+	liveMode          bool
 	sentFinalOffer    bool
+	nextLocalPage     uint64
 	offeredByRef      map[[32]byte]OfferedMessage
 	pendingOutcomes   map[string][32]byte // canonKey -> DescriptorRef awaiting ACK or REFUSE
+	settledRefusals   map[[32]byte]RetryClass
 	inFlightFulfill   int
 
 	// Incoming tracking
@@ -168,14 +171,27 @@ func SyncPair(ctx context.Context, epA, epB *Endpoint) (SessionStats, SessionSta
 // fulfills admitted GETs with streamed PUT/CHUNKs, commits incoming attempts, reconciles ACKs/REFUSEs,
 // and returns once both directions have settled all offered descriptors (aborting any unfinished attempts on error).
 func (ep *Endpoint) RunSyncSession(ctx context.Context, conn io.ReadWriteCloser) (SessionStats, error) {
+	return ep.runSessionInternal(ctx, conn, false, nil, nil)
+}
+
+// RunLiveSession runs a persistent bidirectional UMAI 0.2 session on conn (such as an inner mTLS 1.3
+// relay stream). It performs an initial OFFER scan after HELLO, stays open across idle periods, and
+// emits new OFFER waves whenever signaled on wakeCh until ctx cancels or conn closes.
+func (ep *Endpoint) RunLiveSession(ctx context.Context, conn io.ReadWriteCloser, wakeCh <-chan struct{}, onHello func(agreedScopes []string)) (SessionStats, error) {
+	return ep.runSessionInternal(ctx, conn, true, wakeCh, onHello)
+}
+
+func (ep *Endpoint) runSessionInternal(ctx context.Context, conn io.ReadWriteCloser, liveMode bool, wakeCh <-chan struct{}, onHello func(agreedScopes []string)) (SessionStats, error) {
 	sess := &endpointSession{
 		ep:               ep,
 		ctx:              ctx,
 		conn:             conn,
+		liveMode:         liveMode,
 		sendCh:           make(chan sendTask, 256),
 		doneCheckCh:      make(chan struct{}, 1),
 		offeredByRef:     make(map[[32]byte]OfferedMessage),
 		pendingOutcomes:  make(map[string][32]byte),
+		settledRefusals:  make(map[[32]byte]RetryClass),
 		incomingAttempts: make(map[[16]byte]*incomingAttemptState),
 	}
 	defer sess.abortUnfinishedAttempts()
@@ -183,6 +199,12 @@ func (ep *Endpoint) RunSyncSession(ctx context.Context, conn io.ReadWriteCloser)
 	if err := sess.exchangeHello(); err != nil {
 		_ = conn.Close()
 		return sess.snapshotStats(), err
+	}
+	if onHello != nil {
+		sess.stateMu.Lock()
+		agreedCopy := append([]string(nil), sess.agreedScopes...)
+		sess.stateMu.Unlock()
+		onHello(agreedCopy)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -199,11 +221,38 @@ func (ep *Endpoint) RunSyncSession(ctx context.Context, conn io.ReadWriteCloser)
 		readErrCh <- sess.readLoop(runCtx)
 	}()
 	go func() {
-		offerErrCh <- sess.emitAllOfferPages(runCtx)
+		if !liveMode {
+			offerErrCh <- sess.emitAllOfferPages(runCtx)
+			return
+		}
+		if err := sess.emitAllOfferPages(runCtx); err != nil {
+			offerErrCh <- err
+			return
+		}
+		if wakeCh == nil {
+			offerErrCh <- nil
+			return
+		}
+		for {
+			select {
+			case <-runCtx.Done():
+				offerErrCh <- nil
+				return
+			case _, ok := <-wakeCh:
+				if !ok {
+					offerErrCh <- nil
+					return
+				}
+				if err := sess.emitAllOfferPages(runCtx); err != nil {
+					offerErrCh <- err
+					return
+				}
+			}
+		}
 	}()
 
 	for {
-		if sess.isQuiescent() {
+		if !liveMode && sess.isQuiescent() {
 			// Drain any queued outbound frames before returning cleanly.
 			close(sess.sendCh)
 			if sErr := <-sendErrCh; sErr != nil && !isBenignCloseErr(sErr) {
@@ -231,6 +280,13 @@ func (ep *Endpoint) RunSyncSession(ctx context.Context, conn io.ReadWriteCloser)
 			return sess.snapshotStats(), io.ErrUnexpectedEOF
 		case rErr := <-readErrCh:
 			readErrCh = nil
+			if liveMode {
+				_ = conn.Close()
+				if rErr == nil || errors.Is(rErr, io.EOF) || isBenignCloseErr(rErr) {
+					return sess.snapshotStats(), nil
+				}
+				return sess.snapshotStats(), rErr
+			}
 			if errors.Is(rErr, io.EOF) || isBenignCloseErr(rErr) {
 				if offerErrCh != nil {
 					if oErr := <-offerErrCh; oErr != nil {
@@ -450,6 +506,15 @@ func (s *endpointSession) emitAllOfferPages(ctx context.Context) error {
 			if item.Descriptor.SenderID != s.ep.cfg.LocalIdentity || item.Descriptor.ReceiverID != peerID {
 				continue
 			}
+			if s.liveMode {
+				s.stateMu.Lock()
+				_, alreadyInFlight := s.pendingOutcomes[item.Key.CanonicalString()]
+				prevRetry, wasRefused := s.settledRefusals[item.DescriptorRef]
+				s.stateMu.Unlock()
+				if alreadyInFlight || (wasRefused && prevRetry == RetryNever) {
+					continue
+				}
+			}
 			cost := len(item.DescriptorBytes) + 5
 			if len(pendingBatch) >= maxCnt || (len(pendingBatch) > 0 && pendingBatchBytes+cost > maxBytes) {
 				if err := flushPage(pendingBatch, true); err != nil {
@@ -465,6 +530,16 @@ func (s *endpointSession) emitAllOfferPages(ctx context.Context) error {
 			break
 		}
 		cursor = nextCursor
+	}
+
+	if s.liveMode && pageIndex == 0 && len(pendingBatch) == 0 {
+		s.stateMu.Lock()
+		alreadySentInitial := s.sentFinalOffer
+		s.stateMu.Unlock()
+		if alreadySentInitial {
+			// Subsequent live wakeups with 0 newly eligible items do not emit empty OFFER chatter.
+			return nil
+		}
 	}
 
 	return flushPage(pendingBatch, false)
@@ -704,8 +779,13 @@ func (s *endpointSession) readLoop(ctx context.Context) error {
 func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 	s.stateMu.Lock()
 	if s.peerSentFinalOffer {
-		s.stateMu.Unlock()
-		return fmt.Errorf("%w: received OFFER after final OFFER page", ErrWireProtocol)
+		if !s.liveMode || f.PageIndex != 0 {
+			s.stateMu.Unlock()
+			return fmt.Errorf("%w: received OFFER after final OFFER page", ErrWireProtocol)
+		}
+		// Start of a new OFFER wave on a persistent live session.
+		s.peerSentFinalOffer = false
+		s.nextPeerOfferPage = 0
 	}
 	if f.PageIndex != s.nextPeerOfferPage {
 		s.stateMu.Unlock()
@@ -1222,6 +1302,7 @@ func (s *endpointSession) handleRefuse(f RefuseFrame) error {
 	if expRef, ok := s.pendingOutcomes[canon]; ok && expRef == f.DescriptorRef {
 		delete(s.pendingOutcomes, canon)
 	}
+	s.settledRefusals[f.DescriptorRef] = f.Retry
 	s.stats.Refusals = append(s.stats.Refusals, ev)
 	s.stateMu.Unlock()
 	if s.ep.cfg.OnRefusal != nil {

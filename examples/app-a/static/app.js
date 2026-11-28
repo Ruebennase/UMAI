@@ -160,7 +160,7 @@
     logBox.innerHTML = '';
   });
 
-  function alignLoopbackOrigin(rawOrigin) {
+  function alignLoopbackOrigin(rawOrigin, listenAddr) {
     if (!rawOrigin) return rawOrigin;
     const locHost = window.location.hostname;
     if (locHost !== 'localhost' && locHost !== '127.0.0.1') {
@@ -168,12 +168,41 @@
     }
     try {
       const u = new URL(rawOrigin);
-      if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
+      const listenHost = String(listenAddr || '').split(':')[0];
+      if ((u.hostname === '127.0.0.1' || u.hostname === 'localhost') && (!listenHost || listenHost === u.hostname)) {
         u.hostname = locHost;
         return u.origin;
       }
     } catch (e) {}
     return rawOrigin;
+  }
+
+  const _principalPreviewCache = new Map();
+  async function getPrincipalPreview(box, msg) {
+    const key = box + ':' + (msg.descriptor_ref || msg.id);
+    if (_principalPreviewCache.has(key)) return _principalPreviewCache.get(key);
+    const p = msg.principal || {};
+    if (!p.size || p.size <= 0) {
+      const empty = { subject: '(empty principal)', text: '' };
+      _principalPreviewCache.set(key, empty);
+      return empty;
+    }
+    if (p.size <= 65536 && (!p.media_type || p.media_type === 'application/json')) {
+      try {
+        const res = await api(`/api/${box}/${encodeURIComponent(msg.id)}/principal`);
+        if (res.ok) {
+          const parsed = JSON.parse(await res.text());
+          if (parsed && typeof parsed === 'object') {
+            const out = { subject: parsed.subject || 'JSON principal', text: parsed.text || '' };
+            _principalPreviewCache.set(key, out);
+            return out;
+          }
+        }
+      } catch (_) {}
+    }
+    const bin = { subject: `Binary principal (${formatBytes(p.size)})`, text: p.media_type || '' };
+    _principalPreviewCache.set(key, bin);
+    return bin;
   }
 
   // --- App Initialization & Data Loading ---
@@ -198,7 +227,7 @@
         }, 2000);
       }
 
-      initUmaiSession(alignLoopbackOrigin(serverConfig.peer_origin));
+      initUmaiSession(alignLoopbackOrigin(serverConfig.peer_origin, serverConfig.listen_addr));
     } catch (err) {
       appendLog('error', 'Initialization error:', err.message);
     }
@@ -308,10 +337,11 @@
         return;
       }
 
-      messages.forEach((msg) => {
+      const previews = await Promise.all(messages.map(m => getPrincipalPreview('outbox', m)));
+      messages.forEach((msg, idx) => {
         const li = document.createElement('li');
         li.className = 'list-item';
-        const subj = msg.payload?.subject || 'No subject';
+        const subj = previews[idx].subject;
         const attCount = msg.attachments ? msg.attachments.length : 0;
         li.innerHTML = `
           <div>
@@ -344,11 +374,12 @@
         return;
       }
 
-      messages.forEach((msg) => {
+      const previews = await Promise.all(messages.map(m => getPrincipalPreview('inbox', m)));
+      messages.forEach((msg, idx) => {
         const li = document.createElement('li');
         li.className = 'list-item';
-        const subj = msg.payload?.subject || 'No subject';
-        const note = msg.payload?.text || '';
+        const subj = previews[idx].subject;
+        const note = previews[idx].text;
         li.innerHTML = `
           <div style="flex: 1;">
             <div class="list-item-title">${escapeHtml(msg.id)}: ${escapeHtml(subj)}</div>
@@ -404,36 +435,42 @@
     }
   });
 
-  // --- UMAI Session Storage Adapter ---
-  function createUmaiStorageAdapter() {
-    return UMAI.createHttpSpoolAdapter({
+  // --- UMAI Live mTLS Relay Adapter ---
+  let _quickRefreshTimer = null;
+  function scheduleQuickRefresh() {
+    if (_quickRefreshTimer) return;
+    _quickRefreshTimer = setTimeout(async () => {
+      _quickRefreshTimer = null;
+      if (isAuthenticated) {
+        await loadOutbox();
+        await loadInbox();
+      }
+    }, 250);
+  }
+
+  function createUmaiRelayAdapter() {
+    return UMAI.createHttpRelayAdapter({
       baseUrl: '/api',
       onUnauthorized() {
         isAuthenticated = false;
         showAuth();
-      },
-      onAccepted() {
-        return loadInbox();
-      },
-      onAcknowledged() {
-        return loadOutbox();
       }
     });
   }
 
-  // --- Initialize UMAI Session ---
+  // --- Initialize UMAI Relay ---
   function initUmaiSession(peerOrigin) {
     if (umaiSession) {
       umaiSession.stop();
     }
 
-    const storage = createUmaiStorageAdapter();
+    const relay = createUmaiRelayAdapter();
 
-    umaiSession = new UMAI.UmaiSession({
+    umaiSession = new UMAI.UmaiRelay({
       peerOrigin: peerOrigin,
       role: isChildPeer ? 'embedded' : 'host',
-      storage: storage,
-      onStatusChange({ state, detail }) {
+      relay: relay,
+      onStatusChange({ state }) {
         connBadge.className = `badge badge-${state}`;
         connBadge.textContent = state.charAt(0).toUpperCase() + state.slice(1);
       },
@@ -441,14 +478,11 @@
         appendLog(level, message, details);
       },
       onError(err) {
-        appendLog('error', 'Protocol Error:', err.message);
+        appendLog('error', 'Relay Error:', err.message);
       },
-      onTransfer({ direction, type, id, ids, attachmentCount }) {
-        let text = `${direction === 'incoming' ? '📥' : '📤'} ${type}`;
-        if (id) text += ` [${id}]`;
-        if (ids && ids.length) text += ` [${ids.join(', ')}]`;
-        if (attachmentCount !== undefined) text += ` (${attachmentCount} files)`;
-        appendLog('info', text);
+      onTransfer({ direction, bytes, seq }) {
+        appendLog('info', `${direction === 'incoming' ? '📥' : '📤'} TLS frame #${seq} (${formatBytes(bytes)})`);
+        scheduleQuickRefresh();
       }
     });
 

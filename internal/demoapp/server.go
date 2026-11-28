@@ -93,8 +93,16 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("initializing signing keys: %w", err)
 	}
+	if defaultUserScope, sErr := umaispool.UserScopeForSubject(cfg.AuthUsername); sErr == nil {
+		sigCfg.ExchangeScope = defaultUserScope
+	}
 	if err := storage.SetSigningConfig(sigCfg); err != nil {
 		return nil, fmt.Errorf("configuring spool signing: %w", err)
+	}
+
+	mtlsCfg, err := ResolveDemoMTLSConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("initializing inner mTLS 1.3 credentials: %w", err)
 	}
 
 	docs, err := NewDocStore(cfg.DataDir, cfg.MaxUploadSize)
@@ -104,19 +112,41 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 
 	auth := NewAuthManager(cfg.CookieName, cfg.AuthUsername, cfg.AuthPassword)
 
+	fixedRole := cfg.FixedTLSRole
+	if fixedRole == "" {
+		if cfg.AllowEmbedding {
+			fixedRole = umaispool.TLSRoleEmbedded
+		} else {
+			fixedRole = umaispool.TLSRoleHost
+		}
+	}
+
 	spoolHandler, err := umaispool.NewHandler(umaispool.HandlerConfig{
 		Storage:     storage,
 		RoutePrefix: "/api",
 		ListenAddr:  cfg.ListenAddr,
+		Relay: &umaispool.RelayConfig{
+			MTLS:                  mtlsCfg,
+			FixedTLSRole:          fixedRole,
+			Limits:                cfg.TransferLimits,
+			RequireSignedMessages: true,
+			ScopeResolver:         cfg.ScopeResolver,
+			Pools:                 cfg.RelayPools,
+			OutboxScanInterval:    cfg.OutboxScanInterval,
+			PollTimeout:           cfg.RelayPollTimeout,
+			MaxRelayFrameBytes:    cfg.MaxRelayFrameBytes,
+		},
 		Authorizer: func(r *http.Request, _ umaispool.Operation) (umaispool.Principal, error) {
 			sessionID := auth.GetSessionID(r)
 			sess, ok := auth.ValidateSession(sessionID)
 			if !ok {
 				return umaispool.Principal{}, umaispool.ErrUnauthorized
 			}
+			isRelayOnly := cfg.RelayOnlySubjects != nil && cfg.RelayOnlySubjects[sess.Username]
 			return umaispool.Principal{
 				Subject:    sess.Username,
 				SessionKey: sessionID,
+				RelayOnly:  isRelayOnly,
 			}, nil
 		},
 	})
@@ -205,6 +235,19 @@ func (s *Server) Start() error {
 	return server.ListenAndServe()
 }
 
+// Close releases background relay resources owned by Server.
+func (s *Server) Close() error {
+	if s.spool != nil {
+		return s.spool.Close()
+	}
+	return nil
+}
+
+// SpoolHandler returns the mounted pkg/umaispool.Handler.
+func (s *Server) SpoolHandler() *umaispool.Handler {
+	return s.spool
+}
+
 // Storage returns the underlying reusable spool storage instance.
 func (s *Server) Storage() *umaispool.Storage {
 	return s.storage
@@ -226,8 +269,15 @@ func (s *Server) Auth() *AuthManager {
 }
 
 // CreateOutboxFromDocs snapshots the named documents from s.Docs() into an immutable
-// outbox message in s.Storage() using an explicit principal PayloadSource.
+// outbox message in s.Storage() using an explicit principal PayloadSource (under default scope).
 func (s *Server) CreateOutboxFromDocs(payload umaispool.PayloadSource, docNames []string) (*umaispool.Message, error) {
+	scope, _ := umaispool.UserScopeForSubject(s.cfg.AuthUsername)
+	return s.CreateOutboxFromDocsScoped(scope, payload, docNames)
+}
+
+// CreateOutboxFromDocsScoped snapshots the named documents from s.Docs() into an immutable
+// outbox message under exchangeScope and wakes active live mTLS relay paths.
+func (s *Server) CreateOutboxFromDocsScoped(exchangeScope string, payload umaispool.PayloadSource, docNames []string) (*umaispool.Message, error) {
 	if len(docNames) > umaispool.MaxAttachmentsPerMessage {
 		return nil, umaispool.ErrTooManyAttachments
 	}
@@ -260,7 +310,16 @@ func (s *Server) CreateOutboxFromDocs(payload umaispool.PayloadSource, docNames 
 		})
 	}
 
-	return s.storage.CreateOutboxMessage(payload, readers)
+	msg, err := s.storage.CreateOutbox(umaispool.OutboxRequest{
+		ExchangeScope: exchangeScope,
+		Payload:       payload,
+		Attachments:   readers,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.spool.NotifyOutboxReady()
+	return msg, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -606,7 +665,14 @@ func (s *Server) handleCreateOutbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	msg, err := s.CreateOutboxFromDocs(payloadSrc, req.Documents)
+	sessionID := s.auth.GetSessionID(r)
+	sess, ok := s.auth.ValidateSession(sessionID)
+	scope := ""
+	if ok {
+		scope, _ = umaispool.UserScopeForSubject(sess.Username)
+	}
+
+	msg, err := s.CreateOutboxFromDocsScoped(scope, payloadSrc, req.Documents)
 	if err != nil {
 		status := umaispool.HTTPStatusForError(err)
 		if status == http.StatusInternalServerError {

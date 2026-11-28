@@ -43,6 +43,7 @@ const (
 	OpAcceptanceLookup Operation = "inbox:acceptance"
 	OpInboxAccept      Operation = "inbox:accept"
 	OpInboxRead        Operation = "inbox:read"
+	OpRelay            Operation = "relay:stream"
 )
 
 var (
@@ -54,14 +55,16 @@ var (
 
 // Principal describes the authenticated caller approved by Authorizer.
 type Principal struct {
-	Subject    string
-	SessionKey string
+	Subject       string
+	SessionKey    string
+	AllowedScopes []string // Optional explicit exchangeScope(s) permitted for this caller
+	RelayOnly     bool     // When true, caller may ONLY invoke OpRelay carriage routes (plaintext/admin routes return 403)
 }
 
 // Authorizer authenticates and authorizes incoming HTTP requests for a given spool Operation.
 type Authorizer func(r *http.Request, op Operation) (Principal, error)
 
-// HandlerConfig configures a reusable HTTP spool Handler.
+// HandlerConfig configures a reusable HTTP spool Handler (and optional live mTLS 1.3 relay).
 type HandlerConfig struct {
 	Storage              *Storage
 	Authorizer           Authorizer
@@ -69,9 +72,10 @@ type HandlerConfig struct {
 	ListenAddr           string
 	AllowedServerOrigins []string
 	AllowUnsigned        bool
+	Relay                *RelayConfig
 }
 
-// Handler exposes the UMAI spool HTTP endpoints backed by Storage.
+// Handler exposes the UMAI spool and live mTLS relay HTTP endpoints.
 type Handler struct {
 	storage       *Storage
 	authorizer    Authorizer
@@ -79,18 +83,19 @@ type Handler struct {
 	listenAddr    string
 	allowedOrigin []string
 	allowUnsigned bool
+	relay         *RelayManager
 	mux           *http.ServeMux
 }
 
-// NewHandler validates configuration and returns a ready-to-mount HTTP spool Handler.
+// NewHandler validates configuration and returns a ready-to-mount HTTP spool/relay Handler.
 func NewHandler(cfg HandlerConfig) (*Handler, error) {
-	if cfg.Storage == nil {
+	if cfg.Storage == nil && cfg.Relay == nil {
 		return nil, ErrMissingStorage
 	}
 	if cfg.Authorizer == nil {
 		return nil, ErrMissingAuthorizer
 	}
-	if !cfg.AllowUnsigned && !cfg.Storage.HasSigningConfig() {
+	if cfg.Storage != nil && !cfg.AllowUnsigned && cfg.Relay == nil && !cfg.Storage.HasSigningConfig() {
 		return nil, ErrSigningNotConfigured
 	}
 
@@ -104,6 +109,15 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 		}
 	}
 
+	var rm *RelayManager
+	if cfg.Relay != nil {
+		var err error
+		rm, err = newRelayManager(*cfg.Relay, cfg.Storage)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	h := &Handler{
 		storage:       cfg.Storage,
 		authorizer:    cfg.Authorizer,
@@ -111,10 +125,31 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 		listenAddr:    strings.TrimSpace(cfg.ListenAddr),
 		allowedOrigin: allowed,
 		allowUnsigned: cfg.AllowUnsigned,
+		relay:         rm,
 		mux:           http.NewServeMux(),
 	}
 	h.RegisterRoutes(h.mux)
 	return h, nil
+}
+
+// Close shuts down any background relay scanner and open live mTLS paths owned by h.
+func (h *Handler) Close() error {
+	if h.relay != nil {
+		return h.relay.Close()
+	}
+	return nil
+}
+
+// NotifyOutboxReady wakes active relay paths after in-process message publication.
+func (h *Handler) NotifyOutboxReady() {
+	if h.relay != nil {
+		h.relay.NotifyOutboxReady()
+	}
+}
+
+// Relay returns the underlying RelayManager when live mTLS relay is configured.
+func (h *Handler) Relay() *RelayManager {
+	return h.relay
 }
 
 func normalizeRoutePrefix(raw string) string {
@@ -146,9 +181,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
 }
 
-// RegisterRoutes mounts all UMAI spool endpoints onto mux under h.RoutePrefix().
+// RegisterRoutes mounts all UMAI spool and live mTLS relay endpoints onto mux under h.RoutePrefix().
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	p := h.routePrefix
+
+	// Live mTLS 1.3 byte-stream relay routes (browser wire version 2)
+	mux.HandleFunc("POST "+p+"/relay/open", h.guard(OpRelay, h.handleRelayOpen))
+	mux.HandleFunc("GET "+p+"/relay/{path_id}/read", h.guard(OpRelay, h.handleRelayRead))
+	mux.HandleFunc("POST "+p+"/relay/{path_id}/write", h.guard(OpRelay, h.handleRelayWrite))
+	mux.HandleFunc("POST "+p+"/relay/{path_id}/wake", h.guard(OpRelay, h.handleRelayWake))
+	mux.HandleFunc("POST "+p+"/relay/{path_id}/close", h.guard(OpRelay, h.handleRelayClose))
+
+	if h.storage == nil {
+		return
+	}
 
 	// Outbox endpoints
 	mux.HandleFunc("GET "+p+"/outbox", h.guard(OpOutboxList, h.handleListOutbox))
@@ -217,6 +263,10 @@ func (h *Handler) guard(op Operation, fn func(w http.ResponseWriter, r *http.Req
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
+		if principal.RelayOnly && op != OpRelay {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden: relay-only credential cannot access application or plaintext endpoints"})
+			return
+		}
 
 		fn(w, r, principal)
 	}
@@ -267,14 +317,118 @@ func (h *Handler) isSameServerOrigin(origin string, r *http.Request) bool {
 }
 
 // -----------------------------------------------------------------------------
+// Outbox & Inbox Scope Filtering Helpers
+// -----------------------------------------------------------------------------
+
+// appScopeFilter returns nil when unrestricted (standalone legacy spool without per-principal scopes),
+// or the explicit set of exchangeScope strings permitted for this application caller.
+func (h *Handler) appScopeFilter(principal Principal) (map[string]struct{}, error) {
+	if len(principal.AllowedScopes) > 0 {
+		set := make(map[string]struct{}, len(principal.AllowedScopes))
+		for _, sc := range principal.AllowedScopes {
+			set[sc] = struct{}{}
+		}
+		return set, nil
+	}
+	if h.relay != nil {
+		scopes, err := h.relay.resolveScopesForPrincipal(principal)
+		if err != nil {
+			return nil, err
+		}
+		set := make(map[string]struct{}, len(scopes))
+		for _, sc := range scopes {
+			set[sc] = struct{}{}
+		}
+		return set, nil
+	}
+	return nil, nil
+}
+
+func (h *Handler) findScopedOutboxMsg(id string, principal Principal) (*Message, error) {
+	scopeSet, err := h.appScopeFilter(principal)
+	if err != nil {
+		return nil, ErrForbidden
+	}
+	if scopeSet == nil {
+		return h.storage.GetOutboxMessage(id)
+	}
+	cleanID, err := SanitizeID(id)
+	if err != nil {
+		return nil, err
+	}
+	all, err := h.storage.ListOutbox()
+	if err != nil {
+		return nil, err
+	}
+	foundUnauthorized := false
+	for _, m := range all {
+		if m.ID == cleanID {
+			if _, ok := scopeSet[m.ExchangeScope]; ok {
+				return m, nil
+			}
+			foundUnauthorized = true
+		}
+	}
+	if foundUnauthorized {
+		return nil, ErrForbidden
+	}
+	return nil, ErrNotFound
+}
+
+func (h *Handler) findScopedInboxMsg(id string, principal Principal) (*Message, error) {
+	scopeSet, err := h.appScopeFilter(principal)
+	if err != nil {
+		return nil, ErrForbidden
+	}
+	if scopeSet == nil {
+		return h.storage.GetInboxMessage(id)
+	}
+	cleanID, err := SanitizeID(id)
+	if err != nil {
+		return nil, err
+	}
+	all, err := h.storage.ListInbox()
+	if err != nil {
+		return nil, err
+	}
+	foundUnauthorized := false
+	for _, m := range all {
+		if m.ID == cleanID {
+			if _, ok := scopeSet[m.ExchangeScope]; ok {
+				return m, nil
+			}
+			foundUnauthorized = true
+		}
+	}
+	if foundUnauthorized {
+		return nil, ErrForbidden
+	}
+	return nil, ErrNotFound
+}
+
+// -----------------------------------------------------------------------------
 // Outbox Route Handlers
 // -----------------------------------------------------------------------------
 
 func (h *Handler) handleListOutbox(w http.ResponseWriter, _ *http.Request, principal Principal) {
+	scopeSet, sErr := h.appScopeFilter(principal)
+	if sErr != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
 	msgs, err := h.storage.ListOutboxForSession(principal.SessionKey)
 	if err != nil {
 		writeSpoolError(w, err)
 		return
+	}
+	if scopeSet != nil {
+		filtered := make([]*Message, 0, len(msgs))
+		for _, m := range msgs {
+			if _, ok := scopeSet[m.ExchangeScope]; ok {
+				filtered = append(filtered, m)
+			}
+		}
+		msgs = filtered
 	}
 	if msgs == nil {
 		msgs = []*Message{}
@@ -282,10 +436,14 @@ func (h *Handler) handleListOutbox(w http.ResponseWriter, _ *http.Request, princ
 	writeJSON(w, http.StatusOK, msgs)
 }
 
-func (h *Handler) handleGetOutboxMessage(w http.ResponseWriter, r *http.Request, _ Principal) {
+func (h *Handler) handleGetOutboxMessage(w http.ResponseWriter, r *http.Request, principal Principal) {
 	id := r.PathValue("id")
-	msg, err := h.storage.GetOutboxMessage(id)
+	msg, err := h.findScopedOutboxMsg(id, principal)
 	if err != nil {
+		if errors.Is(err, ErrForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
 		if errors.Is(err, ErrNotFound) {
 			http.NotFound(w, r)
 			return
@@ -296,9 +454,22 @@ func (h *Handler) handleGetOutboxMessage(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, msg)
 }
 
-func (h *Handler) handleGetOutboxPrincipal(w http.ResponseWriter, r *http.Request, _ Principal) {
+func (h *Handler) handleGetOutboxPrincipal(w http.ResponseWriter, r *http.Request, principal Principal) {
 	id := r.PathValue("id")
-	data, err := h.storage.ReadOutboxPrincipal(id)
+	msg, err := h.findScopedOutboxMsg(id, principal)
+	if err != nil {
+		if errors.Is(err, ErrForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+		if errors.Is(err, ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		writeSpoolError(w, err)
+		return
+	}
+	data, err := h.storage.ReadOutboxPrincipalScoped(msg.ScopedKey())
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			http.NotFound(w, r)
@@ -313,7 +484,7 @@ func (h *Handler) handleGetOutboxPrincipal(w http.ResponseWriter, r *http.Reques
 	_, _ = w.Write(data)
 }
 
-func (h *Handler) handleGetOutboxAttachment(w http.ResponseWriter, r *http.Request, _ Principal) {
+func (h *Handler) handleGetOutboxAttachment(w http.ResponseWriter, r *http.Request, principal Principal) {
 	id := r.PathValue("id")
 	filename := r.PathValue("filename")
 	if decodedFile, err := url.PathUnescape(filename); err == nil && decodedFile != "" {
@@ -325,17 +496,35 @@ func (h *Handler) handleGetOutboxAttachment(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	path, err := h.storage.GetOutboxAttachmentPath(id, cleanName)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+	msg, mErr := h.findScopedOutboxMsg(id, principal)
+	if mErr != nil {
+		if errors.Is(mErr, ErrForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+		if errors.Is(mErr, ErrNotFound) {
 			http.NotFound(w, r)
 			return
 		}
-		writeSpoolError(w, err)
+		writeSpoolError(w, mErr)
 		return
 	}
-
-	serveBinaryAttachment(w, r, path, cleanName)
+	for i, att := range msg.Attachments {
+		if att.Name == cleanName {
+			rc, oErr := h.storage.OpenOutboxPart(msg.ScopedKey(), i+1)
+			if oErr != nil {
+				http.NotFound(w, r)
+				return
+			}
+			defer rc.Close()
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", cleanName))
+			_, _ = io.Copy(w, rc)
+			return
+		}
+	}
+	http.NotFound(w, r)
 }
 
 type ackRequest struct {
@@ -381,11 +570,25 @@ func (h *Handler) handleAckOutbox(w http.ResponseWriter, r *http.Request, _ Prin
 // Inbox & Acceptance Route Handlers
 // -----------------------------------------------------------------------------
 
-func (h *Handler) handleListInbox(w http.ResponseWriter, _ *http.Request, _ Principal) {
+func (h *Handler) handleListInbox(w http.ResponseWriter, _ *http.Request, principal Principal) {
+	scopeSet, sErr := h.appScopeFilter(principal)
+	if sErr != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
 	msgs, err := h.storage.ListInbox()
 	if err != nil {
 		writeSpoolError(w, err)
 		return
+	}
+	if scopeSet != nil {
+		filtered := make([]*Message, 0, len(msgs))
+		for _, m := range msgs {
+			if _, ok := scopeSet[m.ExchangeScope]; ok {
+				filtered = append(filtered, m)
+			}
+		}
+		msgs = filtered
 	}
 	if msgs == nil {
 		msgs = []*Message{}
@@ -393,10 +596,14 @@ func (h *Handler) handleListInbox(w http.ResponseWriter, _ *http.Request, _ Prin
 	writeJSON(w, http.StatusOK, msgs)
 }
 
-func (h *Handler) handleGetInboxMessage(w http.ResponseWriter, r *http.Request, _ Principal) {
+func (h *Handler) handleGetInboxMessage(w http.ResponseWriter, r *http.Request, principal Principal) {
 	id := r.PathValue("id")
-	msg, err := h.storage.GetInboxMessage(id)
+	msg, err := h.findScopedInboxMsg(id, principal)
 	if err != nil {
+		if errors.Is(err, ErrForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
 		if errors.Is(err, ErrNotFound) {
 			http.NotFound(w, r)
 			return
@@ -407,9 +614,22 @@ func (h *Handler) handleGetInboxMessage(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, msg)
 }
 
-func (h *Handler) handleGetInboxPrincipal(w http.ResponseWriter, r *http.Request, _ Principal) {
+func (h *Handler) handleGetInboxPrincipal(w http.ResponseWriter, r *http.Request, principal Principal) {
 	id := r.PathValue("id")
-	data, err := h.storage.ReadInboxPrincipal(id)
+	msg, err := h.findScopedInboxMsg(id, principal)
+	if err != nil {
+		if errors.Is(err, ErrForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+		if errors.Is(err, ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		writeSpoolError(w, err)
+		return
+	}
+	data, err := h.storage.ReadInboxPrincipalScoped(msg.ScopedKey())
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			http.NotFound(w, r)
@@ -424,7 +644,7 @@ func (h *Handler) handleGetInboxPrincipal(w http.ResponseWriter, r *http.Request
 	_, _ = w.Write(data)
 }
 
-func (h *Handler) handleGetInboxAttachment(w http.ResponseWriter, r *http.Request, _ Principal) {
+func (h *Handler) handleGetInboxAttachment(w http.ResponseWriter, r *http.Request, principal Principal) {
 	id := r.PathValue("id")
 	filename := r.PathValue("filename")
 	if decodedFile, err := url.PathUnescape(filename); err == nil && decodedFile != "" {
@@ -436,17 +656,35 @@ func (h *Handler) handleGetInboxAttachment(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	path, err := h.storage.GetInboxAttachmentPath(id, cleanName)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+	msg, mErr := h.findScopedInboxMsg(id, principal)
+	if mErr != nil {
+		if errors.Is(mErr, ErrForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+		if errors.Is(mErr, ErrNotFound) {
 			http.NotFound(w, r)
 			return
 		}
-		writeSpoolError(w, err)
+		writeSpoolError(w, mErr)
 		return
 	}
-
-	serveBinaryAttachment(w, r, path, cleanName)
+	for i, att := range msg.Attachments {
+		if att.Name == cleanName {
+			rc, oErr := h.storage.OpenInboxPart(msg.ScopedKey(), i+1)
+			if oErr != nil {
+				http.NotFound(w, r)
+				return
+			}
+			defer rc.Close()
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", cleanName))
+			_, _ = io.Copy(w, rc)
+			return
+		}
+	}
+	http.NotFound(w, r)
 }
 
 func (h *Handler) handleGetAcceptance(w http.ResponseWriter, r *http.Request, _ Principal) {

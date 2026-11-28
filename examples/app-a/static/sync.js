@@ -48,7 +48,7 @@
     return res;
   }
 
-  function alignLoopbackOrigin(rawOrigin) {
+  function alignLoopbackOrigin(rawOrigin, listenAddr) {
     if (!rawOrigin) return rawOrigin;
     const locHost = window.location.hostname;
     if (locHost !== 'localhost' && locHost !== '127.0.0.1') {
@@ -56,7 +56,8 @@
     }
     try {
       const u = new URL(rawOrigin);
-      if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
+      const listenHost = String(listenAddr || '').split(':')[0];
+      if ((u.hostname === '127.0.0.1' || u.hostname === 'localhost') && (!listenHost || listenHost === u.hostname)) {
         u.hostname = locHost;
         return u.origin;
       }
@@ -68,7 +69,7 @@
     try {
       const statusRes = await fetch('/api/status', { credentials: 'include' });
       const status = await statusRes.json();
-      peerOrigin = alignLoopbackOrigin(status.peer_origin || status.peerOrigin || 'http://127.0.0.1:8082');
+      peerOrigin = alignLoopbackOrigin(status.peer_origin || status.peerOrigin || 'http://127.0.0.1:8082', status.listen_addr);
 
       const meRes = await api('/api/auth/me');
       if (meRes.ok) {
@@ -101,7 +102,7 @@
     activeContainer.style.display = 'block';
     notifyParent('AUTH_OK');
 
-    const storageAdapter = UMAI.createHttpSpoolAdapter({
+    const relayAdapter = UMAI.createHttpRelayAdapter({
       baseUrl: '/api',
       onUnauthorized() {
         showAuthRequired();
@@ -112,14 +113,14 @@
       umaiSession.stop();
     }
 
-    umaiSession = new UMAI.UmaiSession({
+    umaiSession = new UMAI.UmaiRelay({
       peerOrigin: peerOrigin,
       role: 'embedded',
-      storage: storageAdapter,
+      relay: relayAdapter,
       onSyncStatus: function (status) {
         if (status.isSyncing) {
           syncDot.className = 'pulse-dot syncing';
-          syncDetail.textContent = status.detail || 'Transferring...';
+          syncDetail.textContent = status.detail || 'Relaying mTLS...';
         } else {
           syncDot.className = 'pulse-dot';
           syncDetail.textContent = 'In sync';
