@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"net"
 	"net/http"
 	"strings"
@@ -13,9 +14,16 @@ import (
 )
 
 const (
-	SessionCookieName = "umai_session"
-	SessionDuration   = 24 * time.Hour
-	MaxActiveSessions = 10000
+	SessionCookieName    = "umai_session"
+	SessionDuration      = 24 * time.Hour
+	MaxActiveSessions    = 10000
+	LoginRateLimitMax    = 10
+	LoginRateLimitWindow = 60 * time.Second
+)
+
+var (
+	ErrSessionCapacity  = errors.New("maximum active sessions reached")
+	ErrLoginRateLimited = errors.New("too many failed login attempts")
 )
 
 // Session represents an active authenticated demo user session.
@@ -31,6 +39,8 @@ type AuthManager struct {
 	mu                        sync.RWMutex
 	sessions                  map[string]*Session
 	users                     map[string]string
+	failedLogins              map[string][]time.Time // clientIP -> timestamps within LoginRateLimitWindow
+	maxSessions               int
 	cookieName                string
 	validUsername             string
 	validPassword             string
@@ -49,10 +59,64 @@ func NewAuthManager(cookieName, username, password string) *AuthManager {
 	return &AuthManager{
 		sessions:      make(map[string]*Session),
 		users:         users,
+		failedLogins:  make(map[string][]time.Time),
+		maxSessions:   MaxActiveSessions,
 		cookieName:    cookieName,
 		validUsername: username,
 		validPassword: password,
 	}
+}
+
+// SetMaxSessions overrides the active session capacity cap (primarily for testing).
+func (am *AuthManager) SetMaxSessions(max int) {
+	if max <= 0 {
+		return
+	}
+	am.mu.Lock()
+	am.maxSessions = max
+	am.mu.Unlock()
+}
+
+// CheckLoginRateLimit reports ErrLoginRateLimited when clientKey has exceeded LoginRateLimitMax
+// failed login attempts within LoginRateLimitWindow.
+func (am *AuthManager) CheckLoginRateLimit(clientKey string) error {
+	now := time.Now().UTC()
+	cutoff := now.Add(-LoginRateLimitWindow)
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	recent := am.failedLogins[clientKey]
+	kept := recent[:0]
+	for _, ts := range recent {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(am.failedLogins, clientKey)
+	} else {
+		am.failedLogins[clientKey] = kept
+	}
+	if len(kept) >= LoginRateLimitMax {
+		return ErrLoginRateLimited
+	}
+	return nil
+}
+
+// RecordFailedLogin records a failed login attempt for clientKey.
+func (am *AuthManager) RecordFailedLogin(clientKey string) {
+	now := time.Now().UTC()
+	cutoff := now.Add(-LoginRateLimitWindow)
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	recent := am.failedLogins[clientKey]
+	kept := recent[:0]
+	for _, ts := range recent {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	kept = append(kept, now)
+	am.failedLogins[clientKey] = kept
 }
 
 // AddUser registers or updates an additional demo user account (e.g. for multi-user scope testing).
@@ -79,7 +143,15 @@ func (am *AuthManager) CookieName() string {
 }
 
 // Authenticate verifies credentials in constant time and returns a new session ID if valid.
+// When the active session table is full, Authenticate rejects the new login rather than evicting
+// an existing authenticated user's session.
 func (am *AuthManager) Authenticate(username, password string) (string, bool) {
+	sessID, err := am.AuthenticateWithError(username, password)
+	return sessID, err == nil
+}
+
+// AuthenticateWithError verifies credentials and distinguishes ErrSessionCapacity from invalid credentials.
+func (am *AuthManager) AuthenticateWithError(username, password string) (string, error) {
 	am.mu.RLock()
 	expectedPass, exists := am.users[username]
 	am.mu.RUnlock()
@@ -88,7 +160,7 @@ func (am *AuthManager) Authenticate(username, password string) (string, bool) {
 	expPHash := sha256.Sum256([]byte(expectedPass))
 	pMatch := subtle.ConstantTimeCompare(pHash[:], expPHash[:])
 	if !exists || pMatch != 1 {
-		return "", false
+		return "", umaispoolUnauthorizedErr
 	}
 
 	now := time.Now().UTC()
@@ -106,24 +178,21 @@ func (am *AuthManager) Authenticate(username, password string) (string, bool) {
 			delete(am.sessions, id)
 		}
 	}
-	if len(am.sessions) >= MaxActiveSessions {
-		var oldestID string
-		var oldestTime time.Time
-		for id, existing := range am.sessions {
-			if oldestID == "" || existing.CreatedAt.Before(oldestTime) {
-				oldestID = id
-				oldestTime = existing.CreatedAt
-			}
-		}
-		if oldestID != "" {
-			delete(am.sessions, oldestID)
-		}
+	maxSess := am.maxSessions
+	if maxSess <= 0 {
+		maxSess = MaxActiveSessions
+	}
+	if len(am.sessions) >= maxSess {
+		am.mu.Unlock()
+		return "", ErrSessionCapacity
 	}
 	am.sessions[sessionID] = sess
 	am.mu.Unlock()
 
-	return sessionID, true
+	return sessionID, nil
 }
+
+var umaispoolUnauthorizedErr = errors.New("invalid username or password")
 
 // ValidateSession checks if a session ID is valid and not expired.
 func (am *AuthManager) ValidateSession(sessionID string) (*Session, bool) {

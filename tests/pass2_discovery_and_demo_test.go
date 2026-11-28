@@ -135,7 +135,7 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 			for k, v := range hdr {
 				req.Header.Set(k, v)
 			}
-			if method == http.MethodPost {
+			if method == http.MethodPost || strings.HasSuffix(path, "/read") {
 				req.Header.Set("X-UMAI-CSRF", "1")
 			}
 			rec := httptest.NewRecorder()
@@ -485,18 +485,37 @@ func TestPass2_4_2_BundledMTLSRequiresExplicitDemoAndLoopback(t *testing.T) {
 		t.Fatalf("expected non-loopback launch with -demo and without mTLS credentials to fail closed")
 	}
 
-	// 3. Production loopback launch WITHOUT -demo SUCCEEDS once explicit mTLS credentials ARE provided!
+	// 3. Production loopback launch WITHOUT -demo passing bundled demo/fixture CA -> MUST FAIL CLOSED!
 	fx := loadTLSFixtures(t)
 	epAFix := fx.Endpoints["app-a"]
-	mtlsCfg, err := umaispool.ParseMTLSConfigFromPEM("app-a", "app-b", []byte(epAFix.CertPEM), []byte(epAFix.KeyPEM), []byte(fx.CACertPEM))
+	demoMTLSCfg, err := umaispool.ParseMTLSConfigFromPEM("app-a", "app-b", []byte(epAFix.CertPEM), []byte(epAFix.KeyPEM), []byte(fx.CACertPEM))
 	if err != nil {
-		t.Fatalf("ParseMTLSConfigFromPEM: %v", err)
+		t.Fatalf("ParseMTLSConfigFromPEM demo: %v", err)
+	}
+	cfgWithDemoCA := cfg
+	cfgWithDemoCA.MTLSOverride = &demoMTLSCfg
+	if _, err := demoapp.NewServer(cfgWithDemoCA, ""); err == nil {
+		t.Fatalf("expected production launch with bundled demo/test CA certificate to fail closed")
+	}
+
+	// 4. Production loopback launch WITHOUT -demo SUCCEEDS once dedicated non-demo mTLS credentials ARE provided!
+	prodCA, prodCAKey, prodCAPEM, err := umaispool.GenerateP256CA("Production Test CA")
+	if err != nil {
+		t.Fatalf("GenerateP256CA: %v", err)
+	}
+	prodCertA, prodKeyA, err := umaispool.IssueP256EndpointCert(prodCA, prodCAKey, "app-a", 101, nil, nil)
+	if err != nil {
+		t.Fatalf("IssueP256EndpointCert: %v", err)
+	}
+	mtlsCfg, err := umaispool.ParseMTLSConfigFromPEM("app-a", "app-b", prodCertA, prodKeyA, prodCAPEM)
+	if err != nil {
+		t.Fatalf("ParseMTLSConfigFromPEM prod: %v", err)
 	}
 	cfgWithMTLS := cfg
 	cfgWithMTLS.MTLSOverride = &mtlsCfg
 	srv, err := demoapp.NewServer(cfgWithMTLS, "")
 	if err != nil {
-		t.Fatalf("expected production launch with custom password, Ed25519 keys, and explicit mTLS to succeed: %v", err)
+		t.Fatalf("expected production launch with custom password, Ed25519 keys, and dedicated production mTLS to succeed: %v", err)
 	}
 	_ = srv.Close()
 }

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -449,7 +450,7 @@ func TestReviewFollowup_4_DemoRefusalsIsolatedByScopedKeyAndDescriptorRef(t *tes
 	doRelay := func(h http.Handler, cookieName, sessID, method, path string, extra map[string]string, body []byte) (int, []byte) {
 		req := httptest.NewRequest(method, "http://127.0.0.1"+path, bytes.NewReader(body))
 		req.AddCookie(&http.Cookie{Name: cookieName, Value: sessID})
-		if method == http.MethodPost {
+		if method == http.MethodPost || strings.HasSuffix(path, "/read") {
 			req.Header.Set("X-UMAI-CSRF", "1")
 		}
 		for k, v := range extra {

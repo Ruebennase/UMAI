@@ -129,11 +129,15 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("initializing inner mTLS 1.3 credentials: %w", err)
 	}
+	if !cfg.AllowDemoDefaults && IsBundledDemoMTLS(mtlsCfg) {
+		return nil, fmt.Errorf("production mode refuses certificates issued by the bundled demo/test CA: provision dedicated production mTLS PKI or pass -demo for local evaluation")
+	}
 
 	docs, err := NewDocStore(cfg.DataDir, cfg.MaxUploadSize)
 	if err != nil {
 		return nil, fmt.Errorf("initializing document store: %w", err)
 	}
+	docs.SetDefaultUser(cfg.AuthUsername)
 
 	auth := NewAuthManager(cfg.CookieName, cfg.AuthUsername, cfg.AuthPassword)
 
@@ -343,12 +347,18 @@ func (s *Server) Auth() *AuthManager {
 // outbox message in s.Storage() using an explicit principal PayloadSource (under default scope).
 func (s *Server) CreateOutboxFromDocs(payload umaispool.PayloadSource, docNames []string) (*umaispool.Message, error) {
 	scope, _ := umaispool.UserScopeForSubject(s.cfg.AuthUsername)
-	return s.CreateOutboxFromDocsScoped(scope, payload, docNames)
+	return s.CreateOutboxFromDocsForUser(s.cfg.AuthUsername, scope, payload, docNames)
 }
 
-// CreateOutboxFromDocsScoped snapshots the named documents from s.Docs() into an immutable
+// CreateOutboxFromDocsScoped snapshots the named documents from the default user's workspace into an immutable
 // outbox message under exchangeScope and wakes active live mTLS relay paths.
 func (s *Server) CreateOutboxFromDocsScoped(exchangeScope string, payload umaispool.PayloadSource, docNames []string) (*umaispool.Message, error) {
+	return s.CreateOutboxFromDocsForUser(s.cfg.AuthUsername, exchangeScope, payload, docNames)
+}
+
+// CreateOutboxFromDocsForUser snapshots the named documents from username's isolated document workspace
+// into an immutable outbox message under exchangeScope and wakes active live mTLS relay paths.
+func (s *Server) CreateOutboxFromDocsForUser(username, exchangeScope string, payload umaispool.PayloadSource, docNames []string) (*umaispool.Message, error) {
 	if len(docNames) > umaispool.MaxAttachmentsPerMessage {
 		return nil, umaispool.ErrTooManyAttachments
 	}
@@ -366,7 +376,7 @@ func (s *Server) CreateOutboxFromDocsScoped(exchangeScope string, payload umaisp
 		if err != nil {
 			return nil, err
 		}
-		docPath, err := s.docs.GetDocumentPath(cleanName)
+		docPath, err := s.docs.GetDocumentPathForUser(username, cleanName)
 		if err != nil {
 			return nil, fmt.Errorf("attachment document %s not found: %w", cleanName, err)
 		}
@@ -626,8 +636,22 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessionID, ok := s.auth.Authenticate(req.Username, req.Password)
-	if !ok {
+	clientKey, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || clientKey == "" {
+		clientKey = r.RemoteAddr
+	}
+	if err := s.auth.CheckLoginRateLimit(clientKey); err != nil {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many failed login attempts; try again later"})
+		return
+	}
+
+	sessionID, authErr := s.auth.AuthenticateWithError(req.Username, req.Password)
+	if authErr != nil {
+		if errors.Is(authErr, ErrSessionCapacity) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "active session capacity reached; try again later"})
+			return
+		}
+		s.auth.RecordFailedLogin(clientKey)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid username or password"})
 		return
 	}
@@ -665,8 +689,17 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleListDocs(w http.ResponseWriter, _ *http.Request) {
-	docs, err := s.docs.ListDocuments()
+func (s *Server) currentUsername(r *http.Request) string {
+	sessionID := s.auth.GetSessionID(r)
+	sess, ok := s.auth.ValidateSession(sessionID)
+	if !ok || sess == nil {
+		return ""
+	}
+	return sess.Username
+}
+
+func (s *Server) handleListDocs(w http.ResponseWriter, r *http.Request) {
+	docs, err := s.docs.ListDocumentsForUser(s.currentUsername(r))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -713,6 +746,7 @@ func (s *Server) handleUploadDoc(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	user := s.currentUsername(r)
 	var saved []DocumentInfo
 	for _, fh := range files {
 		f, err := fh.Open()
@@ -720,7 +754,7 @@ func (s *Server) handleUploadDoc(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal storage error"})
 			return
 		}
-		doc, err := s.docs.SaveDocument(fh.Filename, f)
+		doc, err := s.docs.SaveDocumentForUser(user, fh.Filename, f)
 		_ = f.Close()
 		if err != nil {
 			status := umaispool.HTTPStatusForError(err)
@@ -743,7 +777,7 @@ func (s *Server) handleDownloadDoc(w http.ResponseWriter, r *http.Request) {
 		name = decodedName
 	}
 
-	path, err := s.docs.GetDocumentPath(name)
+	path, err := s.docs.GetDocumentPathForUser(s.currentUsername(r), name)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -751,7 +785,7 @@ func (s *Server) handleDownloadDoc(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(path)))
+	w.Header().Set("Content-Disposition", umaispool.FormatContentDispositionAttachment(filepath.Base(path)))
 	http.ServeFile(w, r, path)
 }
 
@@ -761,7 +795,7 @@ func (s *Server) handleDeleteDoc(w http.ResponseWriter, r *http.Request) {
 		name = decodedName
 	}
 
-	if err := s.docs.DeleteDocument(name); err != nil {
+	if err := s.docs.DeleteDocumentForUser(s.currentUsername(r), name); err != nil {
 		if errors.Is(err, umaispool.ErrNotFound) {
 			http.NotFound(w, r)
 			return
@@ -811,11 +845,13 @@ func (s *Server) handleCreateOutbox(w http.ResponseWriter, r *http.Request) {
 	sessionID := s.auth.GetSessionID(r)
 	sess, ok := s.auth.ValidateSession(sessionID)
 	scope := ""
+	username := ""
 	if ok {
+		username = sess.Username
 		scope, _ = umaispool.UserScopeForSubject(sess.Username)
 	}
 
-	msg, err := s.CreateOutboxFromDocsScoped(scope, payloadSrc, req.Documents)
+	msg, err := s.CreateOutboxFromDocsForUser(username, scope, payloadSrc, req.Documents)
 	if err != nil {
 		status := umaispool.HTTPStatusForError(err)
 		if status == http.StatusInternalServerError {

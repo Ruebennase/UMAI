@@ -10,9 +10,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
+
+	umaijs "github.com/umai-protocol/umai/js"
 )
 
 // Operation identifies the spool or relay action being authorized by an Authorizer.
@@ -227,6 +228,15 @@ func (h *Handler) guard(op Operation, fn func(w http.ResponseWriter, r *http.Req
 			} else if r.Header.Get("Cookie") != "" && r.Header.Get("X-UMAI-CSRF") == "" {
 				writeJSON(w, http.StatusForbidden, map[string]string{
 					"error": "forbidden: missing Origin or X-UMAI-CSRF header on cookie-authenticated request",
+				})
+				return
+			}
+		} else if op == OpRelay && r.Method == http.MethodGet {
+			// GET /relay/{path_id}/read drains stateful mTLS stream bytes; require custom CSRF header to block
+			// cross-site simple GET/navigation requests from draining or aborting an active relay stream.
+			if r.Header.Get("X-UMAI-CSRF") == "" {
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error": "forbidden: missing X-UMAI-CSRF header on relay read",
 				})
 				return
 			}
@@ -524,7 +534,7 @@ func (h *Handler) handleGetOutboxAttachment(w http.ResponseWriter, r *http.Reque
 			defer rc.Close()
 			w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", cleanName))
+			w.Header().Set("Content-Disposition", FormatContentDispositionAttachment(cleanName))
 			_, _ = io.Copy(w, rc)
 			return
 		}
@@ -636,7 +646,7 @@ func (h *Handler) handleGetInboxAttachment(w http.ResponseWriter, r *http.Reques
 			defer rc.Close()
 			w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", cleanName))
+			w.Header().Set("Content-Disposition", FormatContentDispositionAttachment(cleanName))
 			_, _ = io.Copy(w, rc)
 			return
 		}
@@ -644,44 +654,74 @@ func (h *Handler) handleGetInboxAttachment(w http.ResponseWriter, r *http.Reques
 	http.NotFound(w, r)
 }
 
+// FormatContentDispositionAttachment emits an RFC 6266 / RFC 5987 Content-Disposition attachment header
+// with an ASCII-safe fallback filename and a UTF-8 percent-encoded filename* parameter.
+func FormatContentDispositionAttachment(filename string) string {
+	var asciiBuf strings.Builder
+	for i := 0; i < len(filename); i++ {
+		c := filename[i]
+		if c >= 0x20 && c <= 0x7e && c != '"' && c != '\\' && c != ';' && c != '/' {
+			asciiBuf.WriteByte(c)
+		} else {
+			asciiBuf.WriteByte('_')
+		}
+	}
+	fallback := strings.TrimSpace(asciiBuf.String())
+	if fallback == "" || fallback == "." || fallback == ".." {
+		fallback = "download.bin"
+	}
+
+	var pctBuf strings.Builder
+	const hexDigits = "0123456789ABCDEF"
+	for i := 0; i < len(filename); i++ {
+		c := filename[i]
+		isAttrChar := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '!' || c == '#' || c == '$' || c == '&' || c == '+' || c == '-' || c == '.' ||
+			c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+		if isAttrChar {
+			pctBuf.WriteByte(c)
+		} else {
+			pctBuf.WriteByte('%')
+			pctBuf.WriteByte(hexDigits[c>>4])
+			pctBuf.WriteByte(hexDigits[c&0x0f])
+		}
+	}
+	return fmt.Sprintf("attachment; filename=\"%s\"; filename*=UTF-8''%s", fallback, pctBuf.String())
+}
+
 // -----------------------------------------------------------------------------
-// Static Client Script Helper
+// Static Client Script Helper (Deterministic //go:embed Default)
 // -----------------------------------------------------------------------------
 
 // ServeClientScripts registers GET /js/umai.js and GET /js/umai-spool.js on mux.
+// When jsDir is empty, scripts are served deterministically from the embedded js/ assets
+// (no working-directory filesystem guessing). When jsDir is non-empty, files are read strictly from jsDir.
 func ServeClientScripts(mux *http.ServeMux, jsDir string) {
 	mux.HandleFunc("GET /js/umai.js", func(w http.ResponseWriter, r *http.Request) {
-		serveJSFile(w, r, jsDir, "umai.js")
+		serveJSFile(w, r, jsDir, "umai.js", umaijs.UmaiJS)
 	})
 	mux.HandleFunc("GET /js/umai-spool.js", func(w http.ResponseWriter, r *http.Request) {
-		serveJSFile(w, r, jsDir, "umai-spool.js")
+		serveJSFile(w, r, jsDir, "umai-spool.js", umaijs.UmaiSpoolJS)
 	})
 }
 
-func serveJSFile(w http.ResponseWriter, r *http.Request, jsDir string, filename string) {
-	var candidates []string
-	if strings.TrimSpace(jsDir) != "" {
-		candidates = append(candidates, filepath.Join(jsDir, filename))
-	}
-	candidates = append(candidates,
-		filepath.Join("./js", filename),
-		filepath.Join("../js", filename),
-		filepath.Join("../../js", filename),
-	)
-	if _, callerFile, _, ok := runtime.Caller(0); ok {
-		candidates = append(candidates, filepath.Join(filepath.Dir(callerFile), "..", "..", "js", filename))
-	}
-
-	for _, p := range candidates {
-		if data, err := os.ReadFile(p); err == nil {
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-			_, _ = w.Write(data)
+func serveJSFile(w http.ResponseWriter, r *http.Request, jsDir string, filename string, embedded []byte) {
+	var data []byte
+	if dir := strings.TrimSpace(jsDir); dir != "" {
+		b, err := os.ReadFile(filepath.Join(dir, filename))
+		if err != nil {
+			http.NotFound(w, r)
 			return
 		}
+		data = b
+	} else {
+		data = embedded
 	}
-	http.NotFound(w, r)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
 }
 
 // -----------------------------------------------------------------------------

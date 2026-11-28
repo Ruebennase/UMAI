@@ -35,10 +35,14 @@ handler, err := umaispool.NewHandler(umaispool.HandlerConfig{
     RoutePrefix: "/umai",
     ListenAddr:  "127.0.0.1:8082",
     Relay: &umaispool.RelayConfig{
-        MTLS:                  mtlsCfg,
-        FixedTLSRole:          umaispool.TLSRoleHost, // "host" initiates TLS; "embedded" accepts TLS
-        Limits:                umaispool.DefaultTransferLimits(),
-        RequireSignedMessages: true,
+        MTLS:          mtlsCfg,
+        FixedTLSRole:  umaispool.TLSRoleHost, // "host" initiates TLS; "embedded" accepts TLS
+        Limits:        umaispool.DefaultTransferLimits(),
+        ScopeResolver: umaispool.BlindCourierScopeResolver, // Explicit: "*" blind-courier, or custom group/pairing resolver
+        AdmissionPolicy: func(p umaispool.Principal, desc umaispool.Descriptor, _ [32]byte) umaispool.AdmissionPolicyDecision {
+            // Optionally filter or temporarily defer messages for this session (RetryAfterBackoff):
+            return umaispool.AdmissionPolicyDecision{Admit: true}
+        },
         OnRefusal: func(ev umaispool.RefusalEvent) {
             log.Printf("peer refused %s: code=%s retry=%s limit=%s",
                 ev.Key.MessageID, ev.Outcome, ev.Retry, ev.LimitName)
@@ -50,7 +54,7 @@ handler, err := umaispool.NewHandler(umaispool.HandlerConfig{
             return umaispool.Principal{}, umaispool.ErrUnauthorized
         }
         return umaispool.Principal{
-            Subject:    user.ID, // Default ScopeResolver maps Subject -> "user:" + user.ID
+            Subject:    user.ID,
             SessionKey: sessID,
         }, nil
     },
@@ -59,6 +63,8 @@ if err != nil {
     log.Fatal(err)
 }
 handler.RegisterRoutes(mux)
+umaispool.ServeClientScripts(mux, "") // Serves deterministic //go:embed /js/umai.js & /js/umai-spool.js
+// On user logout, call handler.RevokeSession(sessID) to immediately terminate active relay paths.
 ```
 
 #### 2. Browser Relay Bootstrap (`js/umai.js` + `js/umai-spool.js`)
@@ -102,7 +108,7 @@ You do **not** need the filesystem spool to use Go's mTLS 1.3 relay, framing, wo
 - **`MessageSink` & `SinkAttempt`:**
   - `SinkCapabilities() SinkCapabilities` — Set `RequiresOrderedRanges: true` if your sink streams sequentially (`AttemptCoordinator` automatically clamps `W = 1` and delivers chunks `0 .. N-1` in order on one session), or `false` if your sink writes random-access offsets across concurrent/replacement paths.
   - `LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupResult, error)` — Batch lookup against your durable acceptance table (`UNIQUE(sender_id, receiver_id, exchange_scope, message_id)`).
-  - `BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, sigHex string, requireSignature bool) (SinkAttempt, error)` — Reserve transient staging quota (`ErrQuotaUnavailable` when full) and return a private `SinkAttempt`.
+  - `BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, sigHex string) (SinkAttempt, error)` — Reserve transient staging quota (`ErrQuotaUnavailable` when full) and return a private `SinkAttempt`. Ed25519 signature verification is always enforced at the endpoint before commit (`PeerSigningPublicKey` / `PeerSigningPublicKeys` / `VerifyObjectSignature`).
   - `SinkAttempt.WriteChunk(chunkIndex uint64, r io.Reader) error`, `Commit() (CommitResult, error)`, and `Abort() error`.
 
 > [!IMPORTANT]
@@ -135,7 +141,7 @@ External producer processes (cron jobs, ERP exporters, document generators) and 
 ```text
 <dataDir>/
 ├── format.json                       # {"spool_format": 2} (initialized only in empty/new dir)
-├── accepted.json                     # Durable scoped acceptance ledger (retained after inbox deletion!)
+├── accepted.ndjson                   # Append-only NDJSON acceptance ledger (retained after inbox deletion!)
 ├── prepare/                          # Producer-owned temporary staging before atomic publish
 ├── outbox/
 │   └── m-<sha256_scoped_key>/        # Immutable published outgoing snapshot
@@ -162,8 +168,8 @@ External producer processes (cron jobs, ERP exporters, document generators) and 
      -signing-key-file /etc/umai/app-a.ed25519.hex
    ```
    The running `RelayManager` discovers external drops automatically via its **single shared periodic scan** (`OutboxScanInterval`, default `1 s`)—browser `/read` polls never scan disk.
-2. **Consuming & Removing Inbox Messages:** Once a directory appears under `<dataDir>/inbox/m-<hash>/`, all parts are verified and committed. Your consumer reads `descriptor.cbor` and `parts/part-*.bin`, imports them into your business system, and removes the whole `inbox/m-<hash>/` directory in one operation (`storage.DeleteInboxMessageScoped(key)` or atomic move out of `inbox/` + `rm -rf`). **Never edit or truncate `accepted.json`**: keeping `accepted.json` intact allows the receiver to re-issue valid `ACK`s if a previous `ACK` was lost in transit.
-3. **Single-Owner Assumption & Ledger Scaling:** One `Storage` process owns `<dataDir>` on a POSIX/atomic-rename local filesystem (do not share one `<dataDir>` across uncoordinated NFS/SMB writers). In reference workload benchmarks (`TestAcceptedLedgerGrowth_And_CommitLatency_ReferenceWorkload`), `500` signed acceptance records occupy **`258.4 KiB` (`516.9 B/record`)** in `accepted.json`, with commit latency dominated by hardware file/directory `fsync` (`~92 ms` file-synced / `~177 ms` full directory-synced p50 on macOS APFS) rather than JSON serialization (`< 2 ms`). Deployments retaining tens of thousands of historical records at high commit rates can implement `MessageSink` backed by SQLite WAL or PostgreSQL while preserving identical wire behaviour.
+2. **Consuming & Removing Inbox Messages:** Once a directory appears under `<dataDir>/inbox/m-<hash>/`, all parts are verified and committed. Your consumer reads `descriptor.cbor` and `parts/part-*.bin`, imports them into your business system, and removes the whole `inbox/m-<hash>/` directory in one operation (`storage.DeleteInboxMessageScoped(key)` or atomic move out of `inbox/` + `rm -rf`). **Never edit or truncate `accepted.ndjson`**: keeping `accepted.ndjson` intact allows the receiver to re-issue valid signed `ACK`s if a previous `ACK` was lost in transit.
+3. **Single-Owner Assumption & Ledger Scaling (`pkg/umaispool/ledger.go`):** One `Storage` process owns `<dataDir>` on a POSIX/atomic-rename local filesystem (do not share one `<dataDir>` across uncoordinated NFS/SMB writers). Acceptance commits append one JSON line (`O_APPEND` + `fsync` = **O(1)** per commit) to `accepted.ndjson` and rebuild the in-memory `acceptedRecords` map on startup (safely truncating any torn trailing line from an abrupt crash). If your deployment outgrows an in-memory map (e.g., millions of records or multi-node shared storage), implement `MessageSink` (see `pkg/umaispool/sink.go` and `pkg/umaispool/ledger.go`) backed by SQLite WAL or PostgreSQL while keeping the wire protocol unchanged.
 
 ---
 
@@ -191,13 +197,15 @@ When a receiver rejects an offered descriptor prior to body transfer (for exampl
 Each endpoint requires:
 1. An **ECDSA P-256 X.509 leaf certificate** carrying Extended Key Usage `ServerAuth, ClientAuth` and a Subject Alternative Name `URI` of `urn:umai:endpoint:<localID>` (see `umaispool.GenerateP256CA` and `umaispool.IssueP256EndpointCert` in [`pkg/umaispool/mtls.go`](pkg/umaispool/mtls.go), or standard `openssl` PKI tooling).
 2. A **PEM bundle of CA root(s)** trusted to issue the peer's certificate (`UMAI_TLS_PEER_CA_FILE`).
-3. When `RequireSignedMessages` is enabled, a 32-byte **Ed25519** private seed (`UMAI_SIGNING_PRIVATE_KEY`) and the peer's 32-byte Ed25519 public key (`UMAI_PEER_PUBLIC_KEY`).
+3. A mandatory 32-byte **Ed25519** private seed (`UMAI_SIGNING_PRIVATE_KEY`) and the peer's 32-byte Ed25519 public key (`UMAI_PEER_PUBLIC_KEY`; plus optional `AdditionalPeerPublicKeys` during rotation), kept separate from the ECDSA P-256 mTLS keys.
 
-See [`SECURITY.md` §2](SECURITY.md) for zero-downtime leaf/CA certificate rotation, `RevokedSerials` emergency revocation, and Ed25519 key rotation across historical receipts.
+See [`SECURITY.md` §2](SECURITY.md) for zero-downtime leaf/CA certificate rotation, `RevokedCerts` / `RevokedSPKISHA256` emergency revocation, and Ed25519 key rotation across historical receipts.
 
-### User-Scoped Default vs. Explicit Pool Carriage
-- **User-Scoped (Default):** Omit `Pools` and map each authenticated user in `ScopeResolver` to their authorized bilateral scope(s) (default `"user:" + principal.Subject`). Both origins must authorize matching scopes inside mTLS `HELLO` before any `OFFER` is sent.
-- **Explicit Pool (`PoolGrant`):** To let dedicated operator/kiosk sessions carry encrypted mTLS traffic for shared queues without reading plaintext, return `Principal{Subject: "pool-worker-1", RelayOnly: true}` from `Authorizer` and register `Pools: map[string]umaispool.PoolGrant{"pool-worker-1": {PeerIdentity: "app-a", AllowedScopes: []string{"queue:claims"}}}`. `Handler` automatically blocks `RelayOnly` principals (`403 Forbidden`) from all non-relay routes.
+### Explicit Scope Authorization & Session Policies (`ScopeResolver` + `AdmissionPolicy`)
+`RelayConfig.ScopeResolver` is mandatory (there is no silent username-equality default):
+- **Blind-Courier Mode (`BlindCourierScopeResolver` → `"*"`):** Recommended default for independent organizations with separate user directories. The authenticated user's browser carries encrypted mTLS bytes between both backends without requiring matching usernames; each receiver enforces per-session filtering or temporary deferral (`AdmissionPolicyFunc` returning `RetryAfterBackoff`) and routes accepted messages to local recipients/groups.
+- **Federated Subject Mode (`SharedSubjectScopeResolver` → `"user:<subject>"`):** Use **only** when both applications share a federated identity provider (OIDC/SAML) guaranteeing identical `Subject` IDs for the same person.
+- **Custom Pairing / Group Scopes & `RelayOnly` Credentials:** Map principals to explicit bilateral pairing tokens or group scopes (`"group:finance"`, `"pair:<id>"`). To let dedicated kiosk/carrier sessions relay encrypted mTLS traffic without reading plaintext UI routes, return `Principal{Subject: "carrier-1", RelayOnly: true}` from `Authorizer`; `Handler` blocks `RelayOnly` principals (`403 Forbidden`) from all non-relay routes automatically.
 
 ---
 

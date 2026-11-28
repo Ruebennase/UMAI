@@ -279,6 +279,32 @@ const (
 		"-----END PRIVATE KEY-----\n"
 )
 
+// IsBundledDemoMTLS reports whether cfg uses a certificate issued by the repository's hardcoded
+// demo/test CA ("UMAI Interop Test Root CA P-256"), which must never be used in non-demo mode.
+func IsBundledDemoMTLS(cfg umaispool.MTLSConfig) bool {
+	if len(cfg.Certificate.Certificate) == 0 {
+		return false
+	}
+	leaf := cfg.Certificate.Leaf
+	if leaf == nil {
+		parsed, err := x509.ParseCertificate(cfg.Certificate.Certificate[0])
+		if err != nil {
+			return false
+		}
+		leaf = parsed
+	}
+	demoPool := x509.NewCertPool()
+	if !demoPool.AppendCertsFromPEM([]byte(loopbackDemoCACertPEM)) {
+		return false
+	}
+	_, err := leaf.Verify(x509.VerifyOptions{
+		Roots:       demoPool,
+		CurrentTime: leaf.NotBefore.Add(time.Minute),
+		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	})
+	return err == nil
+}
+
 func buildLoopbackDemoMTLS(localID, peerID string) (umaispool.MTLSConfig, error) {
 	if (localID == "app-a" || localID == "app-b") && (peerID == "app-a" || peerID == "app-b") && localID != peerID {
 		if localID == "app-a" {

@@ -1,10 +1,12 @@
 package umaispool
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -48,18 +50,28 @@ func EndpointIdentityURI(endpointID string) string {
 	return "urn:umai:endpoint:" + trimmed
 }
 
+// RevokedCertID uniquely identifies a revoked X.509 certificate by its DER-encoded issuer
+// and serial number (preventing cross-CA serial collisions).
+type RevokedCertID struct {
+	IssuerRaw []byte
+	Serial    *big.Int
+}
+
 // MTLSConfig configures mutual TLS 1.3 peer authentication for an inner UMAI stream.
 type MTLSConfig struct {
 	LocalIdentity        string
 	ExpectedPeerIdentity string
 	Certificate          tls.Certificate
 	PeerRootCAs          *x509.CertPool
-	RevokedSerials       []*big.Int
+	RevokedSerials       []*big.Int      // Legacy single-CA serial revocation
+	RevokedCerts         []RevokedCertID // Multi-CA issuer+serial revocation
+	RevokedSPKISHA256    [][32]byte      // Revocation by SHA-256(SubjectPublicKeyInfo)
 	VerifyPeerLeaf       func(leaf *x509.Certificate) error
 	Now                  func() time.Time
 }
 
-// Validate checks that all mandatory mTLS 1.3 credentials and identities are configured.
+// Validate checks that all mandatory mTLS 1.3 credentials and identities are configured,
+// including binding the local leaf certificate's URI SAN to LocalIdentity.
 func (c MTLSConfig) Validate() error {
 	if err := ValidateEndpointIdentity(c.LocalIdentity); err != nil {
 		return fmt.Errorf("mTLS local identity: %w", err)
@@ -76,7 +88,31 @@ func (c MTLSConfig) Validate() error {
 	if c.PeerRootCAs == nil {
 		return fmt.Errorf("%w: missing PeerRootCAs pool", ErrMTLSHandshakeFailed)
 	}
+	leaf := c.Certificate.Leaf
+	if leaf == nil {
+		parsed, err := x509.ParseCertificate(c.Certificate.Certificate[0])
+		if err != nil {
+			return fmt.Errorf("%w: parsing local leaf certificate: %v", ErrMTLSHandshakeFailed, err)
+		}
+		leaf = parsed
+	}
+	expectedLocalURI := EndpointIdentityURI(c.LocalIdentity)
+	if !certHasSANURI(leaf, expectedLocalURI) {
+		return fmt.Errorf("%w: local certificate SAN URIs %v do not contain LocalIdentity URI %q", ErrMTLSHandshakeFailed, leaf.URIs, expectedLocalURI)
+	}
 	return nil
+}
+
+func certHasSANURI(leaf *x509.Certificate, wantURI string) bool {
+	if leaf == nil {
+		return false
+	}
+	for _, u := range leaf.URIs {
+		if u != nil && u.String() == wantURI {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseMTLSConfigFromPEM constructs a validated MTLSConfig from PEM-encoded leaf cert, private key, and peer CA bundle.
@@ -154,15 +190,23 @@ func BuildTLSConfig(role TLSRole, cfg MTLSConfig) (*tls.Config, error) {
 				return nil, ErrCertRevoked
 			}
 		}
-
-		matchedSAN := false
-		for _, u := range leaf.URIs {
-			if u != nil && u.String() == expectedURI {
-				matchedSAN = true
-				break
+		for _, rc := range cfg.RevokedCerts {
+			if rc.Serial != nil && leaf.SerialNumber != nil &&
+				leaf.SerialNumber.Cmp(rc.Serial) == 0 &&
+				bytes.Equal(leaf.RawIssuer, rc.IssuerRaw) {
+				return nil, ErrCertRevoked
 			}
 		}
-		if !matchedSAN {
+		if len(cfg.RevokedSPKISHA256) > 0 && len(leaf.RawSubjectPublicKeyInfo) > 0 {
+			spkiSum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+			for _, revHash := range cfg.RevokedSPKISHA256 {
+				if spkiSum == revHash {
+					return nil, ErrCertRevoked
+				}
+			}
+		}
+
+		if !certHasSANURI(leaf, expectedURI) {
 			return nil, fmt.Errorf("%w: peer leaf SAN URIs %v do not contain expected %q", ErrMTLSHandshakeFailed, leaf.URIs, expectedURI)
 		}
 
@@ -175,11 +219,12 @@ func BuildTLSConfig(role TLSRole, cfg MTLSConfig) (*tls.Config, error) {
 	}
 
 	base := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		MaxVersion:   tls.VersionTLS13,
-		NextProtos:   []string{ProfileUMAIMTLS1},
-		Certificates: []tls.Certificate{cfg.Certificate},
-		Time:         nowFn,
+		MinVersion:             tls.VersionTLS13,
+		MaxVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+		NextProtos:             []string{ProfileUMAIMTLS1},
+		Certificates:           []tls.Certificate{cfg.Certificate},
+		Time:                   nowFn,
 	}
 
 	if role == TLSRoleEmbedded {

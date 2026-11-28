@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -92,7 +93,7 @@ func pumpHTTPByteBridge(t *testing.T, hHost, hEmb http.Handler, hdrHost, hdrEmb 
 		for k, v := range extraHdr {
 			req.Header.Set(k, v)
 		}
-		if method == http.MethodPost {
+		if method == http.MethodPost || strings.HasSuffix(path, "/read") {
 			req.Header.Set("X-UMAI-CSRF", "1")
 		}
 		rec := httptest.NewRecorder()
@@ -567,7 +568,7 @@ func TestDemoApp_MaxUploadAlignsTransferLimits_And_SurfacesRefusals(t *testing.T
 		for k, v := range hdrs {
 			req.Header.Set(k, v)
 		}
-		if method == http.MethodPost || method == http.MethodDelete {
+		if method == http.MethodPost || method == http.MethodDelete || strings.HasSuffix(path, "/read") {
 			req.Header.Set("X-UMAI-CSRF", "1")
 		}
 		rec := httptest.NewRecorder()

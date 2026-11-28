@@ -3,6 +3,7 @@ package umaispool
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -453,6 +454,13 @@ func (s *endpointSession) exchangeHello() error {
 	}
 	if s.ep.cfg.PeerIdentity != "" && peerHello.EndpointID != s.ep.cfg.PeerIdentity {
 		return fmt.Errorf("%w: got %q, want %q", ErrPeerIdentityMismatch, peerHello.EndpointID, s.ep.cfg.PeerIdentity)
+	}
+	// When running over an authenticated *tls.Conn, bind HELLO.EndpointID directly to the peer certificate's URI SAN.
+	if tlsConn, ok := s.conn.(*tls.Conn); ok {
+		cs := tlsConn.ConnectionState()
+		if len(cs.PeerCertificates) == 0 || !certHasSANURI(cs.PeerCertificates[0], EndpointIdentityURI(peerHello.EndpointID)) {
+			return fmt.Errorf("%w: HELLO endpoint %q not authorized by TLS peer certificate SAN", ErrPeerIdentityMismatch, peerHello.EndpointID)
+		}
 	}
 
 	localScopeSet := make(map[string]struct{}, len(s.ep.cfg.AllowedScopes))

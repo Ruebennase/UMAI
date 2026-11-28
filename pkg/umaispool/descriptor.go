@@ -11,6 +11,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -251,7 +252,8 @@ func ValidateExchangeScope(scope string) error {
 }
 
 // ValidatePartDisplayName validates an attachment or principal display name (1..255 UTF-8 bytes,
-// no '/' or '\\', no control chars, not "." or "..", and no ".." sequence).
+// no '/' or '\\', no C0/C1/DEL control chars, no Unicode format/Bidi override characters,
+// not "." or "..", and no ".." sequence).
 // Unlike SanitizeFilename, it never strips path prefixes silently and compares exact UTF-8 bytes.
 func ValidatePartDisplayName(name string) error {
 	if name == "" || len(name) > MaxPartNameBytes || !utf8.ValidString(name) {
@@ -260,9 +262,8 @@ func ValidatePartDisplayName(name string) error {
 	if name == "." || name == ".." || name == ".DS_Store" || strings.Contains(name, "..") {
 		return ErrTraversal
 	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c <= 0x1f || c == 0x7f || c == '/' || c == '\\' {
+	for _, r := range name {
+		if r <= 0x1f || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == '/' || r == '\\' || unicode.Is(unicode.Cf, r) {
 			return ErrTraversal
 		}
 	}

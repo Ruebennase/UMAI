@@ -345,6 +345,7 @@ func startHTTPRelayBridge(
 			if err != nil {
 				return
 			}
+			rReq.Header.Set("X-UMAI-CSRF", "1")
 			rReq.Header.Set("Authorization", "Bearer "+srcToken)
 			rResp, err := client.Do(rReq)
 			if err != nil {
@@ -748,6 +749,7 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 	// Note: B is host and A is embedded, so B->A is "host->emb"! Wait: A sent billMsg2 to B, so B sends ACK to A over "host->emb"!
 	// Let's also verify cross-session hijack on pathHost1 while open or right before revoking tok-bill-1:
 	hijackReq, _ := http.NewRequest("GET", srvB.URL+"/api/relay/"+pathHost1+"/read", nil)
+	hijackReq.Header.Set("X-UMAI-CSRF", "1")
 	hijackReq.Header.Set("Authorization", "Bearer tok-bill-2") // Same user Bill, DIFFERENT session key!
 	hijackResp, _ := srvB.Client().Do(hijackReq)
 	_ = hijackResp.Body.Close()

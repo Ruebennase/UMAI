@@ -92,7 +92,7 @@ part       = [byteLength, displayNameOrNull, mediaTypeOrNull, sha256BytesOrNull]
 | `totalContentBytes` | `uint` | `0 .. 9,007,199,254,740,991` (`2^53 - 1`, `MaxSafeContentBytes`). MUST equal the checked sum of all `part.byteLength` values. |
 | `parts` | `array` | `1 .. 51` elements (`parts[0]` = principal; `parts[1..50]` = up to `50` attachments). Empty `parts` (`0x80`) MUST be rejected. |
 | `part.byteLength` | `uint` | `0 .. 9,007,199,254,740,991` (`2^53 - 1`). |
-| `part.displayNameOrNull` | `tstr` / `null` | Principal (`parts[0]`): `null` (`0xf6`) OR valid display name. Attachment (`parts[1..k]`): MUST NOT be `null`; `1 .. 255` UTF-8 bytes, valid UTF-8, no `/`, `\`, or control chars (`<= 0x1F`, `0x7F`), not `"."` or `".."`, and containing no `".."`. Duplicate attachment names (compared by **exact UTF-8 bytes** without Unicode or case normalization) MUST be rejected. |
+| `part.displayNameOrNull` | `tstr` / `null` | Principal (`parts[0]`): `null` (`0xf6`) OR valid display name. Attachment (`parts[1..k]`): MUST NOT be `null`; `1 .. 255` UTF-8 bytes, valid UTF-8, no `/`, `\`, C0/C1/DEL control chars (`<= 0x1F`, `0x7F`, `0x80..0x9F`), or Unicode format/Bidi characters (`unicode.Cf`), not `"."` or `".."`, and containing no `".."`. Duplicate attachment names (compared by **exact UTF-8 bytes** without Unicode or case normalization) MUST be rejected. |
 | `part.mediaTypeOrNull` | `tstr` / `null` | `null` (`0xf6`) when absent, OR `1 .. 127` ASCII bytes in canonical lowercase `type/subtype` syntax without parameters (`;` forbidden), where both `type` and `subtype` match `^[a-z0-9][a-z0-9!#$&-^_.+]*$`. Empty string `""` or uppercase characters in wire CBOR MUST be rejected as non-canonical. |
 | `part.sha256BytesOrNull` | `bstr` / `null` | `null` (`0xf6`) OR a 32-byte CBOR byte string (`0x58 0x20 <32 raw SHA-256 bytes>`). Any other byte-string length MUST be rejected. |
 
@@ -303,56 +303,54 @@ All browser control and port messages carry `protocol: "UMAI"` and `version: 2`:
    - **Ambiguous Write / Continuity Loss:** If a backend write fails, times out, or produces an uncertain HTTP outcome, or if an out-of-sequence/duplicate/oversized port frame arrives, the browser MUST NOT replay TLS bytes; it MUST send `{ protocol: "UMAI", version: 2, type: "PATH_CLOSE", generation }`, close its local backend path, discard buffered relay state, and reconnect under a fresh `generation`.
 
 ### 7.3 Same-Origin HTTP(S) Byte-Stream Mapping (`js/umai-spool.js` & `pkg/umaispool`)
-The reference browser-to-own-backend adapter uses ordinary same-origin HTTP(S) requests (no WebSocket requirement) with `credentials: "include"`, `redirect: "error"`, and `X-UMAI-CSRF: 1` on state-changing requests:
+The reference browser-to-own-backend adapter uses ordinary same-origin HTTP(S) requests (no WebSocket requirement) with `credentials: "include"`, `redirect: "error"`, and `X-UMAI-CSRF: 1` on **all** `/relay/*` requests (including `GET /relay/{path_id}/read` so cross-site simple GET requests cannot drain an active stream):
 
 | Route (under `<prefix>`) | Method | Purpose & Semantics |
 |---|---|---|
-| `/relay/open` | `POST` | Authenticates caller (`OpRelay`), resolves TLS role (`"host"` or `"embedded"`) and authorized `exchangeScope`s, starts one backend mTLS + `Endpoint` stream instance, and returns `{ path_id, role, max_frame_bytes, poll_timeout_ms }`. |
-| `/relay/{path_id}/read` | `GET` | Verifies the same authenticated owner, long-polls up to `poll_timeout_ms` for outbound TLS bytes: returns `200 OK` (`application/octet-stream`, `1..max_frame_bytes` bytes) immediately when available, `204 No Content` on normal idle timeout (browser renews while open), or `410 Gone` when the stream has closed. **Never triggers an outbox filesystem scan.** |
-| `/relay/{path_id}/write` | `POST` | Verifies the same authenticated owner and `X-UMAI-Seq` (`1, 2, ...`), enforces `max_frame_bytes` before buffering, copies raw TLS bytes into the path's bounded input buffer (`<= 4 MiB` default), and returns `200 OK` (`{"accepted_seq": seq}`). Sequence mismatch or overflow closes the path (`409`/`410`). |
+| `/relay/open` | `POST` | Authenticates caller (`OpRelay`), resolves TLS role (`"host"` or `"embedded"`) and authorized `exchangeScope`s, enforces `MaxPathsPerSubject` & `MaxActivePaths`, starts one backend mTLS + `Endpoint` stream instance, and returns `{ path_id, role, max_frame_bytes, poll_timeout_ms }`. |
+| `/relay/{path_id}/read` | `GET` | Requires `X-UMAI-CSRF: 1`, verifies the same authenticated owner and current scope grants, long-polls up to `poll_timeout_ms` for outbound TLS bytes: returns `200 OK` (`application/octet-stream`, `1..max_frame_bytes` bytes) immediately when available, `204 No Content` on normal idle timeout (browser renews while open), or `410 Gone` when the stream has closed. **Never triggers an outbox filesystem scan.** |
+| `/relay/{path_id}/write` | `POST` | Verifies the same authenticated owner, current scope grants, single in-flight write, and `X-UMAI-Seq` (`1, 2, ...`) *before* reading the request body, enforces `max_frame_bytes`, copies raw TLS bytes into the path's bounded input buffer (`<= 4 MiB` default), and returns `200 OK` (`{"accepted_seq": seq}`). Sequence mismatch, concurrent write, or overflow closes the path (`409`/`410`). |
 | `/relay/{path_id}/wake` | `POST` | Optional authenticated hint after local UI message creation to wake eligible paths without expanding scope grants. |
-| `/relay/{path_id}/close` | `POST` | Verifies owner and idempotently closes `path_id` and its mTLS instance. |
+| `/relay/{path_id}/close` | `POST` | Verifies owner and idempotently closes `path_id` and its mTLS instance (browser sends best-effort `keepalive: true` on `pagehide`). |
 
-### 7.4 Relay Authorization: User-Scoped Default vs. Explicit Pool
-1. **User-Scoped Policy (Default):**
-   - Each backend derives `Principal` from its own origin's authenticated session (`Authorizer`) and maps `Principal.Subject` to its permitted bilateral `exchangeScope`(s) (by default `"user:" + Subject`). Missing or unauthenticated subjects fail closed (`401`/`403`).
-   - Inside mTLS `HELLO`, both endpoints compute `agreedScopes = localPermittedScopes ∩ peerHello.Scopes`. Mismatched accounts (e.g. `user:bill` on one side and `user:john` on the other) yield an empty intersection and close before any `OFFER` or message ID is sent.
-   - Re-authentication runs on every HTTP relay request; logout, session expiry, or revocation invalidates the path before granting further reads, writes, commits, or retirements. Another authorized session for the same user/scope may open a new mTLS connection to reconcile or complete pending work.
-2. **Explicit Pool Policy (`PoolGrant`):**
-   - Operators MAY explicitly configure named relay-only/pool principals permitted to carry encrypted mTLS bytes for specified `(peerIdentity, exchangeScopes)` when both endpoints authorize those scopes.
-   - Pool / `RelayOnly` credentials receive **carriage permission (`OpRelay`) only**: any attempt by a `RelayOnly` credential to invoke plaintext/application routes (`GET /outbox*`, `GET /inbox*`, or part downloads) MUST be rejected with `403 Forbidden`.
-3. **Backend-Owned Outbox Discovery:**
-   - Each spool runs **at most one** shared configurable periodic scan across all active relay paths (plus optional in-process wakeup on `CreateOutbox`), filtering offers per path by `agreedScopes`.
+### 7.4 Relay Authorization: Explicit Scope Resolution & Session Policies
+1. **Mandatory Explicit `ScopeResolver` (Fail-Closed):**
+   - Each backend derives `Principal` from its own origin's authenticated session (`Authorizer`) and maps it explicitly via `ScopeResolver` to permitted `exchangeScope`(s). Missing resolvers or empty scope sets MUST fail closed (`403`).
+   - **Blind-Courier Wildcard (`"*"`):** Independent organizations with separate user directories MAY advertise `"*"` (`BlindCourierScope`). Inside mTLS `HELLO`, `"*" ∩ "*"` yields `"*"` and `"*" ∩ S` yields `S`. The browser remains a blind ciphertext courier while each endpoint enforces receiver `AdmissionPolicyFunc(principal, desc, descRef)` (including temporary per-session deferral via `RetryAfterBackoff`, muted for the remainder of the current live session and eligible on other/later sessions).
+   - **Federated Subject Mode (`"user:<subject>"`):** Appropriate ONLY when both origins share a federated identity provider guaranteeing identical `Subject` IDs for the same person.
+   - Re-authentication and full bound-scope re-verification run on every HTTP relay request; logout (`Handler.RevokeSession`), session expiry, or partial scope revocation immediately closes the path.
+2. **Carriage-Only (`RelayOnly`) Principals:**
+   - Operators MAY authenticate carriage-only principals (`Principal{RelayOnly: true}`) authorized to relay encrypted mTLS bytes (`OpRelay`) ONLY: any attempt by a `RelayOnly` principal to invoke plaintext/application routes (`GET /outbox*`, `GET /inbox*`, or part downloads) MUST be rejected with `403 Forbidden`.
+3. **Backend-Owned Outbox Discovery & Idle Reaping:**
+   - Each spool runs **at most one** shared configurable periodic scan across all active relay paths (plus optional in-process wakeup on `CreateOutbox`), filtering offers per path by `agreedScopes`, and reaps abandoned relay paths after `IdleTimeout`.
 
 ---
 
-## 8. Multi-Chunk Scheduling, Work Leases, Path Handover & 64-Bit Range Addressing
+## 8. Multi-Chunk Scheduling, Single-Owner Attempts, Resume & 64-Bit Range Addressing
 
 The exact same inner framing (`GET`, `PUT`, `CHUNK`, `ACK`, `REFUSE`) scales from 0-chunk and 1-chunk transfers to multi-chunk and multi-gigabyte messages (`L <= 2^53 - 1`, including offsets `>= 2^32`).
 
-### 8.1 Windowed Range Grants & Bounded Work Leases
-1. **Concurrency Window (`W`):**
-   - After `HELLO`, let $W = \min(\text{maxInFlightChunks}_S, \text{maxInFlightChunks}_R)$ ($W \ge 1$).
-   - If the receiver's `MessageSink` declares `RequiresOrderedRanges == true`, the receiver MUST force an effective grant window of $1$ contiguous chunk at a time in strict ascending index order (`0, 1, ..., N-1`) and bind at most one active session at a time to that attempt.
-   - If `RequiresOrderedRanges == false` (such as the reference filesystem spool), the receiver's `AttemptCoordinator` MAY lease up to $W$ uncompleted chunks per `GET` grant (`[startChunkIdx, startChunkIdx + chunkCount)`), issuing the next `GET` window as leased chunks complete.
-2. **Bounded Work Leases & Expiry Cleanup:**
-   - Each leased chunk index carries a monotonic deadline (`LeaseDuration`, default `30 s`).
-   - Each uncommitted `attemptID` carries an idle expiration deadline (`AttemptTTL`, default `2 min`), refreshed whenever a verified chunk completes.
-   - If an uncommitted attempt exceeds `AttemptTTL` with no remaining active work, the coordinator aborts the `SinkAttempt`, deletes private `.staging/` data, releases reserved staging quota, and allows a subsequent offer to begin a fresh attempt from zero.
-3. **Idempotent `PUT` Confirmation Across Windows & Paths:**
-   - Each `GET` fulfillment sends `PUT(descriptorRef, attemptID, totalChunks, objectSigOrNull)` followed by the solicited `CHUNK` frames. Receivers MUST accept repeated `PUT` frames for an active `attemptID` when `(descriptorRef, totalChunks, objectSigOrNull)` are byte-identical, and MUST fail closed on any mismatch.
+### 8.1 Single-Owner Attempts, Windowed Range Grants & Idle Eviction
+1. **Exclusive Single-Owner Model:**
+   - At most one live session owns a given uncommitted `(ScopedKey, DescriptorRef)` attempt at any instant. If another healthy session offers the same message while the current owner is making active progress, the receiver replies `REFUSE(QUOTA_UNAVAILABLE, BACKOFF)` rather than splitting chunks across concurrent tabs.
+   - After `HELLO`, let $W = \min(\text{maxInFlightChunks}_S, \text{maxInFlightChunks}_R)$ ($W \ge 1$). Ordered sinks (`RequiresOrderedRanges == true`) force $W = 1$ in ascending chunk order (`0, 1, ..., N-1`).
+2. **Progress-Tracked Idle Eviction & `AttemptTTL`:**
+   - Every active attempt tracks monotonic `lastActivity`, refreshed continuously as chunk bytes stream in (so healthy slow writers are never evicted).
+   - If an owner stalls with no byte progress for `OwnerIdleTimeout` (default `30 s`), ownership is revoked (and a replacement session MAY evict the stalled owner and resume from the first uncompleted chunk). A late chunk arriving from an evicted owner MUST fail closed (`ErrWireProtocol`) without touching `SinkAttempt`.
+   - Each paused uncommitted attempt expires after `AttemptTTL` (default `5 min`), aborting its `SinkAttempt` and releasing `.staging/` quota.
+3. **Idempotent `PUT` Confirmation:**
+   - Each `GET` fulfillment sends `PUT(descriptorRef, attemptID, totalChunks, objectSig)` followed by the solicited `CHUNK` frames. Receivers MUST verify the mandatory `UMAI-SIG-V2` signature on the first `PUT` before accepting chunks and MUST fail closed on any conflicting repeated `PUT`.
 
-### 8.2 Connection Interruption, Single-Chunk Retry & Multi-Path Handover
-1. **Mid-Chunk Path Drop:**
+### 8.2 Connection Interruption, Single-Chunk Resume & Backend Restart
+1. **Mid-Chunk Path Drop & Sequential Resume:**
    - A `CHUNK` range is marked complete in the coordinator's compact progress bitset **only** after all `expectedLen` bytes of that chunk are written into private staging.
-   - If a live browser tab or mTLS connection drops partway through chunk $i$, the coordinator immediately releases that connection's unfinished chunk lease(s) while preserving all previously verified chunks of `attemptID` up to `AttemptTTL`.
-   - When a second authorized connection for the same `(ScopedKey, DescriptorRef)` connects (and its advertised `maxChunkBytes >= C`), the coordinator attaches to the existing `attemptID` and issues `GET` **only** for the uncompleted/unleased chunk(s) (overwriting any partial bytes at `[i * C, i * C + expectedLen)` cleanly in private staging).
-2. **Duplicate & Out-of-Order Chunks:**
-   - Random-access sinks (`RequiresOrderedRanges == false`) accept leased chunks in any completion order across paths and verify full-part SHA-256 digests in logical byte order (`part 0 .. part M`) prior to atomic commit.
-   - A late or duplicate chunk with identical bytes contributes at most once to coverage; conflicting bytes at an already-verified range fail closed with `CONFLICT` (`6`).
-   - Whichever path completes the final missing chunk invokes `Commit()` once; co-participating or subsequent paths receive the resulting durable `ACK`.
+   - If a live browser tab or mTLS connection drops partway through chunk $i$, the coordinator immediately releases ownership while preserving all previously verified chunks of `attemptID` up to `AttemptTTL`.
+   - When a replacement connection for the same `(ScopedKey, DescriptorRef)` connects (with `maxChunkBytes >= C`), the coordinator resumes `attemptID` and issues `GET` starting from the first missing chunk $i$.
+2. **Duplicate Chunks & Single Finalizer:**
+   - Identical duplicate chunk bytes contribute at most once; conflicting bytes at an already-verified range fail closed with `CONFLICT` (`6`).
+   - `SinkAttempt.Commit()` executes at most once per attempt; re-offers arriving while `Commit()` is in flight attach as observers and receive the identical terminal `ACK`.
 3. **Backend Process Restart:**
-   - On backend process restart, the store resolves any pending durability commits (`accepted.json` / `.committing/`) first and discards uncommitted `.staging/` directories; reconnecting peers reconcile committed messages via repeat `ACK` or restart uncommitted transfers cleanly under a fresh `attemptID`.
+   - On backend process restart, the store replays `accepted.ndjson` (safely truncating any torn trailing line), resolves pending `.committing/` commits (verifying existing inbox copies before deleting `.committing/`), and discards uncommitted `.staging/` directories; reconnecting peers reconcile committed messages via repeat `ACK` or restart uncommitted transfers cleanly under a fresh `attemptID`.
 
 ### 8.3 64-Bit Multi-Chunk Fixtures
 Normative 64-bit (`5 GiB > 2^32`) descriptor and multi-chunk range vectors are published in `testdata/fixtures/multichunk_and_64bit_v2.json`.
@@ -364,33 +362,33 @@ Normative 64-bit (`5 GiB > 2^32`) descriptor and multi-chunk range vectors are p
 
 ---
 
-## 9. Standalone Object Signatures & Signed Receipts (`UMAI-SIG-V2` / `UMAI-ACK-V2`)
+## 9. Mandatory Standalone Object Signatures & Signed Receipts (`UMAI-SIG-V2` / `UMAI-ACK-V2`)
 
-While mTLS 1.3 (`umai-mtls-1`) authenticates live peer endpoints in transit, profiles or deployments requiring stored object origin authentication and independently verifiable acceptance receipts use **Ed25519** ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032.html)) signatures bound to `DescriptorRef`.
+While mTLS 1.3 (`umai-mtls-1`) authenticates live peer endpoints in transit, every UMAI 0.2 message and durable acceptance receipt MUST also carry **Ed25519** ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032.html)) signatures bound to `DescriptorRef` (kept separate from the ECDSA P-256 mTLS transport keys).
 
 ### 9.1 Standalone Object Signature (`UMAI-SIG-V2`)
-1. **Mandatory Part Digests:** A descriptor signed under `UMAI-SIG-V2` MUST carry a non-null 32-byte `sha256` digest on **every** entry in `descriptor.parts` (`parts[0..m]`). Signing or verifying a descriptor with any `null` part digest MUST fail closed (`INVALID_DATA`). Because `DescriptorRef` commits to the canonical CBOR descriptor (including `senderID`, `receiverID`, `exchangeScope`, `messageID`, `totalContentBytes`, part order, display names, media types, and every part's SHA-256 digest), signing `DescriptorRef` authenticates the entire message metadata and all part bytes without re-buffering content in memory.
+1. **Mandatory Part Digests:** Every published descriptor MUST carry a non-null 32-byte `sha256` digest on **every** entry in `descriptor.parts` (`parts[0..m]`). Signing or verifying a descriptor with any `null` part digest MUST fail closed (`INVALID_DATA`). Because `DescriptorRef` commits to the canonical CBOR descriptor (including `senderID`, `receiverID`, `exchangeScope`, `messageID`, `totalContentBytes`, part order, display names, media types, and every part's SHA-256 digest), signing `DescriptorRef` authenticates the entire message metadata and all part bytes without re-buffering content in memory.
 2. **Exact Signed Byte Sequence (`44` bytes):**
    ```text
    sig_input = "UMAI-SIG-V2" || 0x00 || DescriptorRef
    signature = Ed25519.Sign(sender_private_key, sig_input)   // 64 raw bytes
    ```
 3. **Wire & Spool Encoding:**
-   - On the inner UMAI wire (`PUT` frame field `objectSigOrNull`), the signature is carried as a 64-byte CBOR byte string (`0x58 0x40 <64 raw bytes>`), or `null` (`0xf6`) when unsigned.
+   - On the inner UMAI wire (`PUT` frame field `objectSigOrNull`), the signature is carried as a 64-byte CBOR byte string (`0x58 0x40 <64 raw bytes>`).
    - In spool metadata (`meta.json`), it is stored as 128 lowercase hexadecimal ASCII characters.
-4. **Verification Rule:** When `requireSignedMessages` is enabled (the reference production default), the receiver MUST verify `Ed25519.Verify(peer_public_key, sig_input, signature)` AND confirm `descriptor.senderID == expectedPeerIdentity` and `descriptor.receiverID == localIdentity` **before** committing the attempt.
+4. **Verification Rule:** The receiver MUST verify `Ed25519.Verify(peer_public_key, sig_input, signature)` against its configured peer verification key set AND confirm `descriptor.senderID == expectedPeerIdentity` and `descriptor.receiverID == localIdentity` **before** committing the attempt. Missing verifier configuration MUST fail closed.
 
 ### 9.2 Standalone Acceptance Receipt (`UMAI-ACK-V2`)
-1. **Direct Binding to `DescriptorRef`:** UMAI `0.2` binds durable receiver acceptance directly to the 32-byte `DescriptorRef`. Consequently, `UMAI-ACK-V2` works uniformly whether or not an independent `UMAI-SIG-V2` object signature was attached.
+1. **Direct Binding to `DescriptorRef`:** UMAI `0.2` binds durable receiver acceptance directly to the 32-byte `DescriptorRef`.
 2. **Exact Signed Byte Sequence (`44` bytes):**
    ```text
    ack_input = "UMAI-ACK-V2" || 0x00 || DescriptorRef
    receipt   = Ed25519.Sign(receiver_private_key, ack_input) // 64 raw bytes
    ```
 3. **Wire, Persistence & Key Rotation:**
-   - On the inner UMAI wire (`ACK` frame field `receiptOrNull`), `receipt` is carried as a 64-byte CBOR byte string (`0x58 0x40 <64 raw bytes>`), or `null` (`0xf6`) when omitted.
-   - A receiver promising signed receipts MUST persist `receipt` in its durable acceptance record (`accepted.json`) so lost-`ACK` reconciliations return the original signed receipt even after inbox content deletion.
-   - During Ed25519 key rotation, endpoints SHOULD verify incoming signatures and historical receipts against an ordered verification set `[activePeerPublicKey, ...retiringPeerPublicKeys]` while signing new outbound descriptors and receipts with the active private key.
+   - On the inner UMAI wire (`ACK` frame field `receiptOrNull`), `receipt` is carried as a 64-byte CBOR byte string (`0x58 0x40 <64 raw bytes>`).
+   - A receiver MUST persist `receipt` in its durable acceptance ledger (`accepted.ndjson`) so lost-`ACK` reconciliations return the original signed receipt even after inbox content deletion.
+   - During Ed25519 key rotation, endpoints verify incoming signatures and historical receipts against an ordered verification set `[activePeerPublicKey, ...additionalPeerPublicKeys]` while signing new outbound descriptors and receipts with the active private key.
 
 ### 9.3 Normative Ed25519 Signature & Receipt Vectors
 Machine-readable RFC 8032 vectors over Section 3 Fixture 2 (`DescriptorRef = 80b53d388cac57ab049b30f83d6074fece18b922b81ca66c5d4ba5bb08e9d0a8`) are published in `testdata/fixtures/signatures_ed25519_v2.json`:
@@ -435,9 +433,9 @@ Machine-readable RFC 8032 vectors over Section 3 Fixture 2 (`DescriptorRef = 80b
 | `maxStagingBytes` | Reserved uncommitted content bytes | Receiver sink | `256 MiB` (`268,435,456` B) | Refuses with `QUOTA_UNAVAILABLE` (`BACKOFF`) when exceeded. |
 | `maxRelayFrameBytes` | Outer TLS ciphertext bytes | Browser + own HTTP relay | `2 MiB` (`2,097,152` B) | Independent of `C`; `1` outstanding frame per direction (`FRAME_CREDIT = 1`). |
 | `maxBufferedBytesPerDir` | Per-path backend TLS queue bytes | Own HTTP relay | `4 MiB` (`4,194,304` B) | Bounds in-memory TLS ciphertext per relay direction; overflow closes path (`410`). |
-| `maxActivePaths` | Concurrent live relay paths | Own HTTP relay | `64` | Rejects excess `/relay/open` requests (`503`) without disturbing active paths. |
-| `chunkLeaseDuration` | Monotonic duration | Receiver coordinator | `30 s` | Unfinished chunk lease becomes available to replacement paths after expiry or disconnect. |
-| `attemptTTL` | Monotonic idle duration | Receiver coordinator | `2 min` | Uncommitted idle attempt aborts and releases `.staging/` quota after expiry. |
+| `maxActivePaths` | Concurrent live relay paths | Own HTTP relay | `64` (`8` per subject) | Rejects excess `/relay/open` requests (`503`) without disturbing active paths; reaps idle paths after `IdleTimeout`. |
+| `ownerIdleTimeout` | Monotonic duration | Receiver coordinator | `30 s` | Stalled single-owner attempt becomes evictable for replacement resume after idle timeout (refreshed on byte progress). |
+| `attemptTTL` | Monotonic idle duration | Receiver coordinator | `5 min` | Uncommitted idle attempt aborts and releases `.staging/` quota after expiry. |
 | `relayPollTimeout` | Monotonic duration | Own HTTP relay | `15 s` | `GET /relay/{id}/read` returns `204 No Content` on idle timeout; browser renews while open. |
 | `outboxScanInterval` | Monotonic duration | Sender spool manager | `1 s` | Single shared outbox scan schedule across all active relay paths. |
 

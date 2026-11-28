@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1038,6 +1039,7 @@ func runBoundedSmallFrameBridge(
 		var seq uint64 = 1
 		for ctx.Err() == nil {
 			rReq := mustNewHTTPReqWithCtx(ctx, "GET", src.URL+"/api/relay/"+srcPath+"/read", nil)
+			rReq.Header.Set("X-UMAI-CSRF", "1")
 			rReq.Header.Set("X-Sess", srcSess)
 			rResp, err := src.Client().Do(rReq)
 			if err != nil {
@@ -1160,9 +1162,31 @@ type syntheticLargeSource struct {
 	prinLen uint64
 }
 
+func sha256OfPrecomputedRange(offset, length uint64) [32]byte {
+	h := sha256.New()
+	cur := offset
+	rem := length
+	for rem > 0 {
+		blkOff := int(cur % 65536)
+		avail := uint64(65536 - blkOff)
+		take := rem
+		if take > avail {
+			take = avail
+		}
+		_, _ = h.Write(precomputed64KiBBlock[blkOff : blkOff+int(take)])
+		cur += take
+		rem -= take
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
 func newSyntheticLargeSource(sender, receiver, scope string, prinLen, attLen uint64, signingKey ed25519.PrivateKey) *syntheticLargeSource {
 	attName := "beyond-32bit-part.bin"
 	mt := "application/octet-stream"
+	prinSHA := sha256OfPrecomputedRange(0, prinLen)
+	attSHA := sha256OfPrecomputedRange(prinLen, attLen)
 	desc := umaispool.Descriptor{
 		Version:           1,
 		SenderID:          sender,
@@ -1171,8 +1195,8 @@ func newSyntheticLargeSource(sender, receiver, scope string, prinLen, attLen uin
 		MessageID:         "88000000-0000-4000-8000-000000005000",
 		TotalContentBytes: prinLen + attLen,
 		Parts: []umaispool.PartDescriptor{
-			{ByteLength: prinLen, MediaType: &mt},
-			{ByteLength: attLen, DisplayName: &attName, MediaType: &mt},
+			{ByteLength: prinLen, MediaType: &mt, SHA256: &prinSHA},
+			{ByteLength: attLen, DisplayName: &attName, MediaType: &mt, SHA256: &attSHA},
 		},
 	}
 	rawDesc, err := umaispool.EncodeDescriptor(desc)

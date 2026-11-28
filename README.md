@@ -15,12 +15,13 @@ A minimal, vendor-neutral open-source protocol for exchanging immutable opaque b
 It enables two independent web applications running on different origins to exchange arbitrary binary/structured payloads and multiple attachments without direct server-to-server network routes, VPNs, API gateways, cloud message brokers, or cross-origin HTTP (`CORS`).
 
 ### Key Properties of UMAI 0.2 (`Wire Version 2`)
-- **End-to-End Protected Tunnel (`umai-mtls-1`):** Both backends establish a mutually authenticated **TLS 1.3** connection (`ECDSA P-256`, 0-RTT disabled, `urn:umai:endpoint:<id>` SAN URI verification) carried across two same-origin HTTPS sessions and a browser `MessagePort`. The browser sees only bounded ciphertext `ArrayBuffer` slices.
+- **End-to-End Protected Tunnel (`umai-mtls-1`):** Both backends establish a mutually authenticated **TLS 1.3** connection (`ECDSA P-256`, 0-RTT and session tickets disabled, `urn:umai:endpoint:<id>` SAN URI verification on both local and peer certs, bound to `HELLO.EndpointID`) carried across two same-origin HTTPS sessions and a browser `MessagePort`. The browser sees only bounded ciphertext `ArrayBuffer` slices.
+- **Mandatory Ed25519 Object Signatures & Receipts (`UMAI-SIG-V2` / `UMAI-ACK-V2`):** Every message carries mandatory per-part SHA-256 digests and an Ed25519 object signature, and every durable commit issues a signed Ed25519 receipt—kept cryptographically separate from mTLS transport keys, with multi-key rotation (`AdditionalPeerPublicKeys`).
 - **Exact Opaque Byte Semantics:** Every message consists of one mandatory principal part (`0` or more raw bytes—empty `0 B`, binary, or serialized JSON) plus `0..50` ordered attachments described by a compact deterministic CBOR Descriptor v1 (`<= 64 KiB`) and a 32-byte `DescriptorRef`.
-- **Explicit Per-Direction Flow Control (`FRAME_CREDIT`):** Each browser direction allows one outstanding relay frame (`2 MiB` default) across `MessagePort`, releasing credit only after the receiving backend buffers the bytes (`HTTP 200`). Ordinary same-origin HTTPS requests (`fetch`) suffice—no WebSockets required.
-- **Pre-Body Admission, Streaming & 64-Bit Handover:** Receivers enforce logical message, chunk, and staging limits *before* body transfer (`GET` / `REFUSE`), stream large chunks without whole-chunk allocation, and coordinate multi-chunk work leases and mid-chunk retries across reconnections (verified past `5 GiB > 2^32`).
-- **User-Scoped Default & Optional Pool Carriage:** By default, each user session carries only scopes authorized for that authenticated user on *both* origins (`"user:<subject>"`). Operators may optionally configure `RelayOnly` pool principals that carry encrypted mTLS bytes without plaintext read permissions.
-- **Zero External Dependencies:** Pure Go standard library (`pkg/umaispool`, `cmd/umai-spool`, `cmd/umai-conformance`) and zero-dependency browser JavaScript (`js/umai.js`, `js/umai-spool.js`).
+- **Explicit Per-Direction Flow Control (`FRAME_CREDIT`):** Each browser direction allows one outstanding relay frame (`2 MiB` default) across `MessagePort`, releasing credit only after the receiving backend buffers the bytes (`HTTP 200`). Ordinary same-origin HTTPS requests (`fetch` + `X-UMAI-CSRF: 1` on all relay routes including `/read`) suffice—no WebSockets required.
+- **Pre-Body Admission, Streaming & Single-Owner Resume:** Receivers enforce logical message, chunk, and staging limits *before* body transfer (`GET` / `REFUSE`), stream large chunks without whole-chunk allocation, and coordinate single-owner multi-chunk attempts with stalled-owner idle eviction and sequential single-chunk resume across disconnects (verified past `5 GiB > 2^32`).
+- **Explicit Scope Authorization & Session Policy (Fail-Closed):** `RelayConfig.ScopeResolver` is mandatory with no silent username-equality default—choose `BlindCourierScopeResolver` (`"*"`) for independent organizations without federated SSO, `SharedSubjectScopeResolver` (`"user:<subject>"`) only with a shared IdP, or custom group/pairing scopes, combined with session-aware `AdmissionPolicyFunc` (supporting temporary per-session deferral via `RetryAfterBackoff`).
+- **Append-Only Acceptance Ledger & Zero External Dependencies:** O(1) append-only `accepted.ndjson` rebuilt in memory on startup (`pkg/umaispool/ledger.go`), pure Go standard library (`pkg/umaispool`, `cmd/umai-spool`, `cmd/umai-conformance`) with deterministic `//go:embed` browser scripts (`js/umai.js`, `js/umai-spool.js`).
 
 ```text
 Trusted Backend A                                               Trusted Backend B
@@ -56,16 +57,15 @@ go build -o bin/umai-conformance ./cmd/umai-conformance
 ```
 
 1. Sign in at `http://127.0.0.1:8081` and `http://127.0.0.1:8082` (`admin` / `umai123` in loopback `-demo` mode).
-2. Create a message with binary attachments on either side—or publish externally from the command line into `./tmp-data-a/outbox/`:
+2. Create a message with binary attachments on either side—or publish externally from the command line into `./tmp-data-a/outbox/` (Ed25519 signing is mandatory):
    ```bash
    ./bin/umai-spool publish \
      -data ./tmp-data-a \
      -sender app-a -receiver app-b -scope user:admin \
      -payload '{"invoice":"INV-2026-01"}' -payload-type application/json \
      -attach ./README.md -attach-type README.md=text/markdown \
-     -unsigned
+     -signing-key-file /path/to/app-a.ed25519.hex
    ```
-   *(When `RequireSignedMessages` is active, pass `-signing-key-file <ed25519-seed-hex-file>` instead of `-unsigned`.)*
 3. Application B and Application A automatically negotiate inner mTLS 1.3 over the browser relay (`iframe` or `window.open` companion window when third-party cookies are blocked), verify part SHA-256 digests, commit atomically to `inbox/`, and retire the sender's `outbox/` copy upon verified `ACK`.
 
 ---
@@ -87,7 +87,7 @@ go test -short -race -count=1 ./...
 # Run full suite (including 5 GiB 64-bit streaming & real headless Chrome 2-origin HTTPS relay)
 go test -count=1 ./...
 
-# Run browser relay & HTTP byte-adapter JS unit tests (9 test groups)
+# Run browser relay & HTTP byte-adapter JS unit tests (10 test groups)
 node tests/umai_js_test.js
 ```
 
@@ -97,10 +97,10 @@ node tests/umai_js_test.js
 |---|---|---|---|---|
 | **50 MiB slow-receiver single chunk** | `C = 50 MiB`, `N = 1`, streamed body | `0.26 MiB` | `32 KiB` pipe buffer | Zero whole-chunk allocation |
 | **50 MiB over 16 KiB relay + mid-chunk drop** | `16 KiB` outer frames, drop @ `22 MiB` (`-race`) | `2.58 MiB` | `64 KiB` peak relay queue | Resumed cleanly on fresh mTLS path |
-| **64 MiB multi-chunk control** | `C = 4 MiB`, `W = 4`, `16` chunks over mTLS 1.3 | `1.16 MiB` | `8 B` progress bitset (`36 ms`) | Byte-identical commit & `ACK` |
-| **5 GiB (`> 2^32`) 64-bit transfer** | `C = 4 MiB`, `W = 4`, `1,280` chunks over mTLS 1.3 | `2.98 MiB` | `160 B` progress bitset (`2.39 s`) | Verified across `4 GiB` boundary |
-| **Real headless Chrome 2-origin HTTPS** | Third-party cookies blocked → companion window | — | `20,805 B` peak relay queue | Bidirectional mTLS 1.3 sync (`5.05 s`) |
-| **Accepted ledger (`accepted.json`)** | `500` signed records (inbox bodies deleted) | — | `516.9 B/record` (`258 KiB`) | `fsync`-dominated (`~92–177 ms`), `< 2 ms` JSON CPU |
+| **64 MiB multi-chunk control** | `C = 4 MiB`, `W = 4`, `16` chunks over mTLS 1.3 (synthetic source/sink) | `1.16 MiB` | `8 B` progress bitset | Byte-identical commit & `ACK` |
+| **5 GiB (`> 2^32`) 64-bit transfer** | `C = 4 MiB`, `W = 4`, `1,280` chunks over mTLS 1.3 (synthetic source/sink) | `2.98 MiB` | `160 B` progress bitset | Verified across `4 GiB` boundary |
+| **Real headless Chrome 2-origin HTTPS** | Third-party cookies blocked → companion window | — | `~20 KiB` peak relay queue | Bidirectional mTLS 1.3 sync |
+| **Accepted ledger (`accepted.ndjson`)** | Append-only NDJSON, O(1) commit + startup index rebuild | — | `~350–480 B/record` | O(1) `O_APPEND` + `fsync` per commit |
 
 ---
 

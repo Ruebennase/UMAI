@@ -124,6 +124,7 @@ type AttemptCoordinator struct {
 	byKey             map[string]*managedAttempt   // ScopedKey.CanonicalString() -> active attempt
 	byID              map[[16]byte]*managedAttempt // AttemptID -> active attempt
 	sessionClosers    map[uint64]func()            // sessionID -> connection closer for stalled-owner eviction
+	commitEpoch       uint64                       // Incremented whenever any attempt commits and unregisters
 	nextSessID        atomic.Uint64
 	expiredCount      atomic.Uint64
 	resumedCount      atomic.Uint64
@@ -498,6 +499,36 @@ func (ac *AttemptCoordinator) AcquireOrResumeOffer(
 		ac.mu.Unlock()
 	}
 
+	// Check durable acceptance in Sink before opening a fresh SinkAttempt so a concurrent
+	// re-offer arriving right after another attempt committed & unregistered never double-commits.
+	checkAlreadyAccepted := func() (*CommitResult, error) {
+		lookupMap, lErr := ac.cfg.Sink.LookupAcceptance([]ScopedKey{key})
+		if lErr != nil {
+			return nil, lErr
+		}
+		if res, ok := lookupMap[key]; ok && res.Accepted {
+			if res.DescriptorRef != descRef {
+				return nil, ErrConflictingDuplicate
+			}
+			acceptedAt := time.Now().UTC()
+			if res.AcceptedAt != nil && !res.AcceptedAt.IsZero() {
+				acceptedAt = res.AcceptedAt.UTC()
+			}
+			return &CommitResult{AcceptedAt: acceptedAt, AckReceipt: res.AckReceipt}, nil
+		}
+		return nil, nil
+	}
+
+	if already, lErr := checkAlreadyAccepted(); lErr != nil {
+		return nil, nil, nil, lErr
+	} else if already != nil {
+		return nil, nil, already, nil
+	}
+
+	ac.mu.Lock()
+	startEpoch := ac.commitEpoch
+	ac.mu.Unlock()
+
 	var attemptID [16]byte
 	if _, err := rand.Read(attemptID[:]); err != nil {
 		return nil, nil, nil, err
@@ -533,6 +564,18 @@ func (ac *AttemptCoordinator) AcquireOrResumeOffer(
 	ac.recordProgressBytes(int64(created.progressIndexBytesLocked()))
 
 	ac.mu.Lock()
+	for ac.commitEpoch != startEpoch {
+		startEpoch = ac.commitEpoch
+		ac.mu.Unlock()
+		if already, lErr := checkAlreadyAccepted(); lErr != nil {
+			_ = sinkAtt.Abort()
+			return nil, nil, nil, lErr
+		} else if already != nil {
+			_ = sinkAtt.Abort()
+			return nil, nil, already, nil
+		}
+		ac.mu.Lock()
+	}
 	if winner, raced := ac.byKey[canon]; raced {
 		winner.mu.Lock()
 		if winner.descRef != descRef {
@@ -880,6 +923,7 @@ func (ac *AttemptCoordinator) FinalizeCommit(ma *managedAttempt) (CommitResult, 
 		ma.committed = true
 		ma.commitRes = res
 		ma.commitErr = nil
+		ac.commitEpoch++
 	} else {
 		ma.aborted = true
 		ma.commitErr = err

@@ -21,13 +21,14 @@ type DocumentInfo struct {
 	SHA256  string    `json:"sha256,omitempty"`
 }
 
-// DocStore manages the demo application's local document workspace (<dataDir>/docs/),
+// DocStore manages the demo application's per-user local document workspaces (<dataDir>/docs/u-<hash>/),
 // completely decoupled from pkg/umaispool's outbox/inbox spool directories.
 type DocStore struct {
 	mu            sync.RWMutex
 	docsDir       string
 	stagingDir    string
 	maxUploadSize int64
+	defaultUser   string
 }
 
 // NewDocStore initializes <dataDir>/docs/ and its private staging folder (<dataDir>/.docs-staging/).
@@ -53,15 +54,53 @@ func NewDocStore(dataDir string, maxUploadSize int64) (*DocStore, error) {
 		docsDir:       docsDir,
 		stagingDir:    stagingDir,
 		maxUploadSize: maxUploadSize,
+		defaultUser:   "admin",
 	}, nil
 }
 
-// ListDocuments lists all regular files in docsDir.
+// SetDefaultUser sets the default username used by single-user helper methods.
+func (ds *DocStore) SetDefaultUser(username string) {
+	if username == "" {
+		return
+	}
+	ds.mu.Lock()
+	ds.defaultUser = username
+	ds.mu.Unlock()
+}
+
+func (ds *DocStore) userDirLocked(username string) (string, error) {
+	if username == "" {
+		username = ds.defaultUser
+	}
+	if username == "" {
+		username = "admin"
+	}
+	sum := sha256.Sum256([]byte("umai-demo-user:" + username))
+	dir := filepath.Join(ds.docsDir, "u-"+hex.EncodeToString(sum[:16]))
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// ListDocuments lists all regular files in the default user's document workspace.
 func (ds *DocStore) ListDocuments() ([]DocumentInfo, error) {
+	return ds.ListDocumentsForUser("")
+}
+
+// ListDocumentsForUser lists all regular files in username's isolated document workspace.
+func (ds *DocStore) ListDocumentsForUser(username string) ([]DocumentInfo, error) {
+	ds.mu.Lock()
+	userDir, err := ds.userDirLocked(username)
+	ds.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
 	ds.mu.RLock()
 	defer ds.mu.RUnlock()
 
-	entries, err := os.ReadDir(ds.docsDir)
+	entries, err := os.ReadDir(userDir)
 	if err != nil {
 		return nil, err
 	}
@@ -84,8 +123,13 @@ func (ds *DocStore) ListDocuments() ([]DocumentInfo, error) {
 	return docs, nil
 }
 
-// SaveDocument atomically writes an uploaded document into docsDir.
+// SaveDocument atomically writes an uploaded document into the default user's workspace.
 func (ds *DocStore) SaveDocument(filename string, r io.Reader) (*DocumentInfo, error) {
+	return ds.SaveDocumentForUser("", filename, r)
+}
+
+// SaveDocumentForUser atomically writes an uploaded document into username's isolated workspace.
+func (ds *DocStore) SaveDocumentForUser(username, filename string, r io.Reader) (*DocumentInfo, error) {
 	cleanName, err := umaispool.SanitizeFilename(filename)
 	if err != nil {
 		return nil, err
@@ -94,7 +138,11 @@ func (ds *DocStore) SaveDocument(filename string, r io.Reader) (*DocumentInfo, e
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 
-	targetPath := filepath.Join(ds.docsDir, cleanName)
+	userDir, err := ds.userDirLocked(username)
+	if err != nil {
+		return nil, err
+	}
+	targetPath := filepath.Join(userDir, cleanName)
 	nameHash := sha256.Sum256([]byte(cleanName))
 	tmpPath := filepath.Join(ds.stagingDir, fmt.Sprintf("doc-%s-%d", hex.EncodeToString(nameHash[:8]), time.Now().UTC().UnixNano()))
 
@@ -135,7 +183,7 @@ func (ds *DocStore) SaveDocument(filename string, r io.Reader) (*DocumentInfo, e
 		_ = os.Remove(tmpPath)
 		return nil, err
 	}
-	if err := umaispool.SyncDir(ds.docsDir); err != nil {
+	if err := umaispool.SyncDir(userDir); err != nil {
 		return nil, err
 	}
 
@@ -147,9 +195,21 @@ func (ds *DocStore) SaveDocument(filename string, r io.Reader) (*DocumentInfo, e
 	}, nil
 }
 
-// GetDocumentPath returns the validated path of a regular document file in docsDir.
+// GetDocumentPath returns the validated path of a regular document file in the default user's workspace.
 func (ds *DocStore) GetDocumentPath(filename string) (string, error) {
+	return ds.GetDocumentPathForUser("", filename)
+}
+
+// GetDocumentPathForUser returns the validated path of a regular document file in username's isolated workspace.
+func (ds *DocStore) GetDocumentPathForUser(username, filename string) (string, error) {
 	cleanName, err := umaispool.SanitizeFilename(filename)
+	if err != nil {
+		return "", err
+	}
+
+	ds.mu.Lock()
+	userDir, err := ds.userDirLocked(username)
+	ds.mu.Unlock()
 	if err != nil {
 		return "", err
 	}
@@ -157,15 +217,20 @@ func (ds *DocStore) GetDocumentPath(filename string) (string, error) {
 	ds.mu.RLock()
 	defer ds.mu.RUnlock()
 
-	targetPath := filepath.Join(ds.docsDir, cleanName)
+	targetPath := filepath.Join(userDir, cleanName)
 	if fi, err := os.Lstat(targetPath); err != nil || !fi.Mode().IsRegular() {
 		return "", umaispool.ErrNotFound
 	}
 	return targetPath, nil
 }
 
-// DeleteDocument removes a document from docsDir.
+// DeleteDocument removes a document from the default user's workspace.
 func (ds *DocStore) DeleteDocument(filename string) error {
+	return ds.DeleteDocumentForUser("", filename)
+}
+
+// DeleteDocumentForUser removes a document from username's isolated workspace.
+func (ds *DocStore) DeleteDocumentForUser(username, filename string) error {
 	cleanName, err := umaispool.SanitizeFilename(filename)
 	if err != nil {
 		return err
@@ -174,7 +239,11 @@ func (ds *DocStore) DeleteDocument(filename string) error {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 
-	targetPath := filepath.Join(ds.docsDir, cleanName)
+	userDir, err := ds.userDirLocked(username)
+	if err != nil {
+		return err
+	}
+	targetPath := filepath.Join(userDir, cleanName)
 	if err := os.Remove(targetPath); err != nil {
 		if os.IsNotExist(err) {
 			return umaispool.ErrNotFound

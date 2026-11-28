@@ -201,7 +201,7 @@
             method: 'GET',
             signal: p.signal
           },
-          false
+          true
         );
         if (res.status === 204) {
           return { closed: false, data: null };
