@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -494,14 +495,14 @@ func TestDemoApp_CrossProcessLoopbackMTLS_OutOfTheBox(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		cB, err := umaispool.EstablishMTLSStream(t.Context(), rawB, umaispool.TLSRoleHost, cfgB)
+		cB, err := umaispool.EstablishMTLSStream(context.Background(), rawB, umaispool.TLSRoleHost, cfgB)
 		errB = err
 		if cB != nil {
 			_ = rawB.Close()
 			_ = cB.Close()
 		}
 	}()
-	cA, err := umaispool.EstablishMTLSStream(t.Context(), rawA, umaispool.TLSRoleEmbedded, cfgA)
+	cA, err := umaispool.EstablishMTLSStream(context.Background(), rawA, umaispool.TLSRoleEmbedded, cfgA)
 	errA = err
 	_ = rawA.Close()
 	if cA != nil {
@@ -510,6 +511,135 @@ func TestDemoApp_CrossProcessLoopbackMTLS_OutOfTheBox(t *testing.T) {
 	<-done
 	if errB != nil || errA != nil {
 		t.Fatalf("loopback -demo mTLS 1.3 handshake failed: host=%v embedded=%v", errB, errA)
+	}
+}
+
+func TestDemoApp_MaxUploadAlignsTransferLimits_And_SurfacesRefusals(t *testing.T) {
+	// Server B allows 10 MiB (-max-upload), Server A allows only 1 MiB (-max-upload).
+	// Verify:
+	//   1) A 2 MiB message queued on B is refused by A with LIMIT_EXCEEDED (max_message_bytes),
+	//   2) GET /api/outbox/refusals on B exposes the actionable refusal reason, and
+	//   3) DELETE /api/outbox/{id} on B cleanly removes the refused outbox snapshot.
+	cfgA := demoapp.DefaultConfig("app-a")
+	cfgA.AllowDemoDefaults = true
+	cfgA.DataDir = t.TempDir()
+	cfgA.ListenAddr = "127.0.0.1:0"
+	cfgA.MaxUploadSize = 1 << 20 // 1 MiB
+	cfgA.OutboxScanInterval = 50 * time.Millisecond
+	cfgA.RelayPollTimeout = 40 * time.Millisecond
+
+	cfgB := demoapp.DefaultConfig("app-b")
+	cfgB.AllowDemoDefaults = true
+	cfgB.DataDir = t.TempDir()
+	cfgB.ListenAddr = "127.0.0.1:0"
+	cfgB.MaxUploadSize = 10 << 20 // 10 MiB
+	cfgB.OutboxScanInterval = 50 * time.Millisecond
+	cfgB.RelayPollTimeout = 40 * time.Millisecond
+
+	srvA, err := demoapp.NewServer(cfgA, filepath.Join("..", "examples", "app-a", "static"))
+	if err != nil {
+		t.Fatalf("NewServer A: %v", err)
+	}
+	t.Cleanup(func() { _ = srvA.Close() })
+
+	srvB, err := demoapp.NewServer(cfgB, filepath.Join("..", "examples", "app-b", "static"))
+	if err != nil {
+		t.Fatalf("NewServer B: %v", err)
+	}
+	t.Cleanup(func() { _ = srvB.Close() })
+
+	sessA, _ := srvA.Auth().Authenticate("admin", "umai123")
+	sessB, _ := srvB.Auth().Authenticate("admin", "umai123")
+	cookieA := map[string]string{"Cookie": cfgA.CookieName + "=" + sessA}
+	cookieB := map[string]string{"Cookie": cfgB.CookieName + "=" + sessB}
+
+	if _, err := srvB. Docs().SaveDocument("clip.mov", bytes.NewReader(bytes.Repeat([]byte("V"), 2<<20))); err != nil {
+		t.Fatalf("SaveDocument: %v", err)
+	}
+	msg, err := srvB.CreateOutboxFromDocs(umaispool.BytesPayload([]byte(`{"subject":"2 MiB clip"}`)), []string{"clip.mov"})
+	if err != nil {
+		t.Fatalf("CreateOutboxFromDocs: %v", err)
+	}
+
+	// Pump B (host) <-> A (embedded) over /api/relay/* until B records A's refusal
+	doAppReq := func(h http.Handler, method, path string, hdrs map[string]string, body []byte) (int, []byte) {
+		req := httptest.NewRequest(method, "http://127.0.0.1"+path, bytes.NewReader(body))
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		if method == http.MethodPost || method == http.MethodDelete {
+			req.Header.Set("X-UMAI-CSRF", "1")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.Bytes()
+	}
+
+	_, rawOpenB := doAppReq(srvB.Handler(), http.MethodPost, "/api/relay/open", cookieB, []byte(`{"role":"host"}`))
+	_, rawOpenA := doAppReq(srvA.Handler(), http.MethodPost, "/api/relay/open", cookieA, []byte(`{"role":"embedded"}`))
+	var openB, openA struct {
+		PathID string `json:"path_id"`
+	}
+	_ = json.Unmarshal(rawOpenB, &openB)
+	_ = json.Unmarshal(rawOpenA, &openA)
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	pumpDir := func(srcH, dstH http.Handler, srcCookie, dstCookie map[string]string, srcPath, dstPath string) {
+		seq := 1
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			rc, frame := doAppReq(srcH, http.MethodGet, "/api/relay/"+srcPath+"/read", srcCookie, nil)
+			if rc == http.StatusNoContent {
+				continue
+			}
+			if rc != http.StatusOK {
+				return
+			}
+			wcHdr := map[string]string{
+				"Cookie":     dstCookie["Cookie"],
+				"X-UMAI-Seq": strconv.Itoa(seq),
+			}
+			seq++
+			if wc, _ := doAppReq(dstH, http.MethodPost, "/api/relay/"+dstPath+"/write", wcHdr, frame); wc != http.StatusOK {
+				return
+			}
+		}
+	}
+	go pumpDir(srvB.Handler(), srvA.Handler(), cookieB, cookieA, openB.PathID, openA.PathID)
+	go pumpDir(srvA.Handler(), srvB.Handler(), cookieA, cookieB, openA.PathID, openB.PathID)
+
+	var refusals map[string]demoapp.OutboxRefusalInfo
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		code, raw := doAppReq(srvB.Handler(), http.MethodGet, "/api/outbox/refusals", cookieB, nil)
+		if code == http.StatusOK {
+			_ = json.Unmarshal(raw, &refusals)
+			if _, ok := refusals[msg.ID]; ok {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	refInfo, ok := refusals[msg.ID]
+	if !ok {
+		t.Fatalf("expected refusal for %s in /api/outbox/refusals, got %+v", msg.ID, refusals)
+	}
+	if refInfo.Outcome != "LIMIT_EXCEEDED" || refInfo.LimitName != "max_message_bytes" {
+		t.Fatalf("unexpected refusal details: %+v", refInfo)
+	}
+
+	delCode, _ := doAppReq(srvB.Handler(), http.MethodDelete, "/api/outbox/"+msg.ID, cookieB, nil)
+	if delCode != http.StatusOK {
+		t.Fatalf("DELETE /api/outbox/%s returned %d", msg.ID, delCode)
+	}
+	outAfter, _ := srvB.Storage().ListOutbox()
+	if len(outAfter) != 0 {
+		t.Fatalf("expected 0 outbox items after DELETE, got %d", len(outAfter))
 	}
 }
 

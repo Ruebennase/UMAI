@@ -378,10 +378,16 @@
   }
 
   // --- Outbox & Inbox ---
+  const _loggedRefusalKeys = new Set();
+
   async function loadOutbox() {
     try {
-      const res = await api('/api/outbox');
+      const [res, refRes] = await Promise.all([
+        api('/api/outbox'),
+        api('/api/outbox/refusals').catch(() => null),
+      ]);
       const messages = await res.json();
+      const refusals = (refRes && refRes.ok) ? await refRes.json() : {};
       outboxCount.textContent = messages.length;
       bStatOutbox.textContent = `Outbox: ${messages.length}`;
 
@@ -397,8 +403,22 @@
         li.className = 'list-item';
         const subj = previews[idx].subject;
         const attCount = msg.attachments ? msg.attachments.length : 0;
+        const ref = refusals[msg.id];
+        if (ref) {
+          const logKey = `${msg.id}:${ref.descriptor_ref}:${ref.outcome}`;
+          if (!_loggedRefusalKeys.has(logKey)) {
+            _loggedRefusalKeys.add(logKey);
+            appendLog('error', `Peer refused outbox message ${msg.id}: ${ref.reason} (retry=${ref.retry})`);
+          }
+        }
+        const statusHtml = ref
+          ? `<span class="badge" style="font-size: 11px; background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5;">Refused</span>`
+          : `<span class="badge badge-handshaking" style="font-size: 11px;">Pending</span>`;
+        const refusalNoteHtml = ref
+          ? `<div style="margin-top: 4px; font-size: 12px; color: #b91c1c; font-weight: 500;">⚠️ ${escapeHtml(ref.reason)}</div>`
+          : '';
         li.innerHTML = `
-          <div>
+          <div style="flex: 1;">
             <div class="list-item-title">${escapeHtml(msg.id)}: ${escapeHtml(subj)}</div>
             <div class="list-item-sub">
               ${attCount} attachment(s) • Created ${new Date(msg.created_at).toLocaleTimeString()}
@@ -406,10 +426,23 @@
             <div>
               ${(msg.attachments || []).map(a => `<span class="attachment-badge">${escapeHtml(a.name)} (${formatBytes(a.size)})</span>`).join('')}
             </div>
+            ${refusalNoteHtml}
           </div>
-          <span class="badge badge-handshaking" style="font-size: 11px;">Pending</span>
+          <div style="display: flex; align-items: center; gap: 6px;">
+            ${statusHtml}
+            <button class="btn btn-danger btn-sm btn-cancel-outbox" data-id="${escapeHtml(msg.id)}">Remove</button>
+          </div>
         `;
         outboxList.appendChild(li);
+      });
+
+      outboxList.querySelectorAll('.btn-cancel-outbox').forEach((btn) => {
+        btn.addEventListener('click', async (e) => {
+          const id = e.currentTarget.dataset.id;
+          await api(`/api/outbox/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          appendLog('info', `Removed outbox message ${id}`);
+          await loadOutbox();
+        });
       });
     } catch (err) {
       appendLog('error', 'Failed loading outbox', err.message);

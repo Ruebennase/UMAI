@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/umai-protocol/umai/pkg/umaispool"
@@ -25,16 +26,30 @@ func init() {
 	_ = mime.AddExtensionType(".json", "application/json; charset=utf-8")
 }
 
+// OutboxRefusalInfo summarizes a peer's authenticated REFUSE outcome for a local outbox message.
+type OutboxRefusalInfo struct {
+	MessageID      string  `json:"message_id"`
+	DescriptorRef  string  `json:"descriptor_ref"`
+	Outcome        string  `json:"outcome"`
+	Retry          string  `json:"retry"`
+	LimitName      string  `json:"limit_name,omitempty"`
+	PermittedValue *uint64 `json:"permitted_value,omitempty"`
+	Reason         string  `json:"reason"`
+	RefusedAt      string  `json:"refused_at"`
+}
+
 // Server coordinates the demo application UI, demo login sessions, sample documents,
 // and the reusable pkg/umaispool HTTP spool handler.
 type Server struct {
-	cfg     Config
-	storage *umaispool.Storage
-	spool   *umaispool.Handler
-	docs    *DocStore
-	auth    *AuthManager
-	mux     *http.ServeMux
-	fs      http.Handler
+	cfg        Config
+	storage    *umaispool.Storage
+	spool      *umaispool.Handler
+	docs       *DocStore
+	auth       *AuthManager
+	mux        *http.ServeMux
+	fs         http.Handler
+	refusalsMu sync.RWMutex
+	refusals   map[string]OutboxRefusalInfo
 }
 
 // NewServer initializes a demo UMAI server mounted over reusable pkg/umaispool components.
@@ -127,6 +142,37 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 		}
 	}
 
+	effMaxUpload := cfg.MaxUploadSize
+	if effMaxUpload <= 0 {
+		effMaxUpload = umaispool.DefaultMaxUploadSize
+	}
+	limits := cfg.TransferLimits
+	if limits.MaxMessageBytes == 0 && effMaxUpload > 0 {
+		// Allow MaxUploadSize plus 64 KiB JSON principal headroom when TransferLimits wasn't explicitly set.
+		limits.MaxMessageBytes = uint64(effMaxUpload) + 64*1024
+	}
+	limits = limits.Normalize()
+	if cfg.TransferLimits.MaxChunksPerMessage == 0 {
+		needed := umaispool.RequiredChunkCount(limits.MaxMessageBytes, limits.MaxChunkBytes)
+		if needed > limits.MaxChunksPerMessage {
+			limits.MaxChunksPerMessage = needed
+		}
+	}
+	if cfg.TransferLimits.MaxStagingBytes == 0 && limits.MaxStagingBytes < limits.MaxMessageBytes*2 {
+		limits.MaxStagingBytes = limits.MaxMessageBytes * 2
+	}
+	storage.SetStagingLimits(limits.MaxActiveAttempts, limits.MaxStagingBytes)
+
+	s := &Server{
+		cfg:      cfg,
+		storage:  storage,
+		docs:     docs,
+		auth:     auth,
+		mux:      http.NewServeMux(),
+		fs:       newStaticFileHandler(staticDir),
+		refusals: make(map[string]OutboxRefusalInfo),
+	}
+
 	spoolHandler, err := umaispool.NewHandler(umaispool.HandlerConfig{
 		Storage:     storage,
 		RoutePrefix: "/api",
@@ -134,13 +180,21 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 		Relay: &umaispool.RelayConfig{
 			MTLS:                  mtlsCfg,
 			FixedTLSRole:          fixedRole,
-			Limits:                cfg.TransferLimits,
+			Limits:                limits,
 			RequireSignedMessages: true,
 			ScopeResolver:         cfg.ScopeResolver,
 			Pools:                 cfg.RelayPools,
 			OutboxScanInterval:    cfg.OutboxScanInterval,
 			PollTimeout:           cfg.RelayPollTimeout,
 			MaxRelayFrameBytes:    cfg.MaxRelayFrameBytes,
+			OnRefusal:             s.recordRefusal,
+			OnAccepted: func(key umaispool.ScopedKey, _ [32]byte) {
+				log.Printf("[%s] Accepted incoming message %s from %s", cfg.AppName, key.MessageID, key.SenderID)
+			},
+			OnRetired: func(key umaispool.ScopedKey, _ [32]byte) {
+				s.clearRefusal(key.MessageID)
+				log.Printf("[%s] Delivered & retired outbox message %s (ACK verified)", cfg.AppName, key.MessageID)
+			},
 		},
 		Authorizer: func(r *http.Request, _ umaispool.Operation) (umaispool.Principal, error) {
 			sessionID := auth.GetSessionID(r)
@@ -159,16 +213,7 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("initializing spool HTTP handler: %w", err)
 	}
-
-	s := &Server{
-		cfg:     cfg,
-		storage: storage,
-		spool:   spoolHandler,
-		docs:    docs,
-		auth:    auth,
-		mux:     http.NewServeMux(),
-		fs:      newStaticFileHandler(staticDir),
-	}
+	s.spool = spoolHandler
 
 	s.registerRoutes()
 	return s, nil
@@ -237,7 +282,12 @@ func (s *Server) Start() error {
 	if s.cfg.AuthPassword == "umai123" {
 		log.Printf("[%s] SECURITY NOTICE: Using default demo credentials (%s / umai123). Override via -user/-pass or UMAI_AUTH_USER/UMAI_AUTH_PASS.", s.cfg.AppName, s.cfg.AuthUsername)
 	}
-	log.Printf("[%s] Starting on http://%s (Peer: %s, Data: %s)", s.cfg.AppName, s.cfg.ListenAddr, s.cfg.PeerOrigin, s.cfg.DataDir)
+	effMax := s.cfg.MaxUploadSize
+	if effMax <= 0 {
+		effMax = umaispool.DefaultMaxUploadSize
+	}
+	log.Printf("[%s] Starting on http://%s (Peer: %s, MaxUpload: %s, Data: %s)",
+		s.cfg.AppName, s.cfg.ListenAddr, s.cfg.PeerOrigin, formatHumanBytes(uint64(effMax)), s.cfg.DataDir)
 	return server.ListenAndServe()
 }
 
@@ -433,8 +483,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/docs/{name}", s.requireAuth(s.handleDownloadDoc))
 	s.mux.HandleFunc("DELETE /api/docs/{name}", s.requireAuth(s.handleDeleteDoc))
 
-	// Demo Outbox Composition (snapshots local docs into reusable spool)
+	// Demo Outbox Composition, Refusal Feedback & Cancellation
 	s.mux.HandleFunc("POST /api/outbox", s.requireAuth(s.handleCreateOutbox))
+	s.mux.HandleFunc("GET /api/outbox/refusals", s.requireAuth(s.handleListOutboxRefusals))
+	s.mux.HandleFunc("DELETE /api/outbox/{id}", s.requireAuth(s.handleDeleteOutbox))
 
 	// Reusable UMAI Spool Endpoints (/api/outbox, /api/outbox/{id}, /api/outbox/ack, /api/inbox, /api/inbox/acceptance, etc.)
 	s.spool.RegisterRoutes(s.mux)
@@ -690,6 +742,97 @@ func (s *Server) handleCreateOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, msg)
+}
+
+func formatHumanBytes(b uint64) string {
+	const mib = 1024 * 1024
+	const kib = 1024
+	if b >= mib {
+		return fmt.Sprintf("%.1f MiB (%d B)", float64(b)/float64(mib), b)
+	}
+	if b >= kib {
+		return fmt.Sprintf("%.1f KiB (%d B)", float64(b)/float64(kib), b)
+	}
+	return fmt.Sprintf("%d B", b)
+}
+
+func (s *Server) recordRefusal(ev umaispool.RefusalEvent) {
+	reason := ev.Outcome.String()
+	if ev.LimitName != "" && ev.PermittedValue != nil {
+		reason = fmt.Sprintf("%s: exceeds peer %s limit of %s", ev.Outcome, ev.LimitName, formatHumanBytes(*ev.PermittedValue))
+	} else if ev.LimitName != "" {
+		reason = fmt.Sprintf("%s (%s)", ev.Outcome, ev.LimitName)
+	}
+	var permCopy *uint64
+	if ev.PermittedValue != nil {
+		v := *ev.PermittedValue
+		permCopy = &v
+	}
+	info := OutboxRefusalInfo{
+		MessageID:      ev.Key.MessageID,
+		DescriptorRef:  fmt.Sprintf("%x", ev.DescriptorRef),
+		Outcome:        ev.Outcome.String(),
+		Retry:          ev.Retry.String(),
+		LimitName:      ev.LimitName,
+		PermittedValue: permCopy,
+		Reason:         reason,
+		RefusedAt:      time.Now().UTC().Format(time.RFC3339),
+	}
+	s.refusalsMu.Lock()
+	s.refusals[ev.Key.MessageID] = info
+	s.refusalsMu.Unlock()
+
+	log.Printf("[%s] Peer %s REFUSED outbox message %s: %s (retry=%s)",
+		s.cfg.AppName, ev.Key.ReceiverID, ev.Key.MessageID, reason, ev.Retry)
+}
+
+func (s *Server) clearRefusal(msgID string) {
+	s.refusalsMu.Lock()
+	delete(s.refusals, msgID)
+	s.refusalsMu.Unlock()
+}
+
+func (s *Server) handleListOutboxRefusals(w http.ResponseWriter, _ *http.Request) {
+	outboxIDs, _ := s.storage.ListOutboxIDs()
+	present := make(map[string]struct{}, len(outboxIDs))
+	for _, id := range outboxIDs {
+		present[id] = struct{}{}
+	}
+	s.refusalsMu.Lock()
+	out := make(map[string]OutboxRefusalInfo, len(s.refusals))
+	for id, info := range s.refusals {
+		if _, ok := present[id]; !ok {
+			delete(s.refusals, id)
+			continue
+		}
+		out[id] = info
+	}
+	s.refusalsMu.Unlock()
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleDeleteOutbox(w http.ResponseWriter, r *http.Request) {
+	rawID := r.PathValue("id")
+	cleanID, err := umaispool.SanitizeID(rawID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid message ID"})
+		return
+	}
+	if _, err := s.storage.GetOutboxMessage(cleanID); err != nil {
+		if errors.Is(err, umaispool.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal storage error"})
+		return
+	}
+	if err := s.storage.AcknowledgeMessages([]string{cleanID}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to remove outbox message"})
+		return
+	}
+	s.clearRefusal(cleanID)
+	log.Printf("[%s] Removed outbox message %s via local UI", s.cfg.AppName, cleanID)
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
 // -----------------------------------------------------------------------------
