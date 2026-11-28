@@ -150,13 +150,12 @@ type AttachmentReader struct {
 
 // OutboxRequest configures outbox publication via Storage.CreateOutbox.
 type OutboxRequest struct {
-	ID              string // Optional; UUIDv4 generated if empty
-	SenderID        string // Optional; defaults to Storage LocalIdentity
-	ReceiverID      string // Optional; defaults to Storage PeerIdentity
-	ExchangeScope   string // Optional; defaults to Storage DefaultScope ("default")
-	Payload         PayloadSource
-	Attachments     []AttachmentReader
-	OmitPartDigests bool
+	ID            string // Optional; UUIDv4 generated if empty
+	SenderID      string // Optional; defaults to Storage LocalIdentity
+	ReceiverID    string // Optional; defaults to Storage PeerIdentity
+	ExchangeScope string // Optional; defaults to Storage DefaultScope ("default")
+	Payload       PayloadSource
+	Attachments   []AttachmentReader
 }
 
 // AckConfirmation binds an incoming ACK to both the ScopedKey and the exact published DescriptorRef.
@@ -183,13 +182,28 @@ type AcceptanceStatus struct {
 	AckReceipt    string     `json:"ack_receipt,omitempty"`
 }
 
-// SigningConfig configures explicit local/peer logical identities and Ed25519 keys for standalone object signing.
+// SigningConfig configures explicit local/peer logical identities and Ed25519 keys for mandatory object and receipt signing.
 type SigningConfig struct {
-	LocalIdentity string
-	PeerIdentity  string
-	ExchangeScope string // Optional; defaults to "default" when empty
-	PrivateKey    ed25519.PrivateKey
-	PeerPublicKey ed25519.PublicKey
+	LocalIdentity            string
+	PeerIdentity             string
+	ExchangeScope            string // Optional; defaults to "default" when empty
+	PrivateKey               ed25519.PrivateKey
+	PeerPublicKey            ed25519.PublicKey
+	AdditionalPeerPublicKeys []ed25519.PublicKey // Optional extra peer public keys for zero-downtime key rotation
+}
+
+// AllPeerPublicKeys returns all valid 32-byte peer Ed25519 public keys configured in c.
+func (c SigningConfig) AllPeerPublicKeys() []ed25519.PublicKey {
+	keys := make([]ed25519.PublicKey, 0, 1+len(c.AdditionalPeerPublicKeys))
+	if len(c.PeerPublicKey) == ed25519.PublicKeySize {
+		keys = append(keys, c.PeerPublicKey)
+	}
+	for _, k := range c.AdditionalPeerPublicKeys {
+		if len(k) == ed25519.PublicKeySize {
+			keys = append(keys, k)
+		}
+	}
+	return keys
 }
 
 // Storage manages versioned UMAI 0.2 outbox snapshots, atomic inbox commits, and durable scoped acceptance records.
@@ -212,6 +226,7 @@ type Storage struct {
 	ownPubKey         ed25519.PublicKey
 	ownPrivKey        ed25519.PrivateKey
 	peerPubKey        ed25519.PublicKey
+	peerPubKeys       []ed25519.PublicKey
 	maxActiveAttempts int
 	maxStagingBytes   uint64
 	activeAttempts    int
@@ -501,16 +516,29 @@ func (s *Storage) SetSigningConfig(cfg SigningConfig) error {
 		}
 		scope = cfg.ExchangeScope
 	}
-	if len(cfg.PrivateKey) != ed25519.PrivateKeySize || len(cfg.PeerPublicKey) != ed25519.PublicKeySize {
+	if len(cfg.PrivateKey) != ed25519.PrivateKeySize {
 		return ErrSigningNotConfigured
+	}
+	allPeerKeys := cfg.AllPeerPublicKeys()
+	if len(allPeerKeys) == 0 {
+		return ErrSigningNotConfigured
+	}
+	for _, extra := range cfg.AdditionalPeerPublicKeys {
+		if len(extra) != ed25519.PublicKeySize {
+			return ErrSigningNotConfigured
+		}
 	}
 
 	ownPriv := make(ed25519.PrivateKey, ed25519.PrivateKeySize)
 	copy(ownPriv, cfg.PrivateKey)
 	ownPub := ownPriv.Public().(ed25519.PublicKey)
 
-	peerPub := make(ed25519.PublicKey, ed25519.PublicKeySize)
-	copy(peerPub, cfg.PeerPublicKey)
+	copiedPeerKeys := make([]ed25519.PublicKey, len(allPeerKeys))
+	for i, k := range allPeerKeys {
+		cp := make(ed25519.PublicKey, ed25519.PublicKeySize)
+		copy(cp, k)
+		copiedPeerKeys[i] = cp
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -519,7 +547,8 @@ func (s *Storage) SetSigningConfig(cfg SigningConfig) error {
 	s.defaultScope = scope
 	s.ownPubKey = ownPub
 	s.ownPrivKey = ownPriv
-	s.peerPubKey = peerPub
+	s.peerPubKey = copiedPeerKeys[0]
+	s.peerPubKeys = copiedPeerKeys
 	s.signingConfigured = true
 	return nil
 }
@@ -873,7 +902,7 @@ type stageBuildParams struct {
 	maxAttachBytes    int64
 	computeDigests    bool
 	signPrivKey       ed25519.PrivateKey
-	verifyPeerPub     ed25519.PublicKey
+	verifyPeerPubs    []ed25519.PublicKey
 	incomingSigHex    string
 	requireIncomingSg bool
 	createdAt         *time.Time
@@ -1024,8 +1053,8 @@ func stageFromReaders(p stageBuildParams) (string, *Message, [32]byte, error) {
 			_ = os.RemoveAll(tmpDir)
 			return "", nil, [32]byte{}, err
 		}
-	} else if (p.requireIncomingSg || sigHex != "") && len(p.verifyPeerPub) == ed25519.PublicKeySize {
-		if err := VerifyDescriptor(p.verifyPeerPub, p.key.SenderID, p.key.ReceiverID, descBytes, sigHex); err != nil {
+	} else if p.requireIncomingSg || sigHex != "" {
+		if err := VerifyDescriptorAny(p.verifyPeerPubs, p.key.SenderID, p.key.ReceiverID, descBytes, sigHex); err != nil {
 			_ = os.RemoveAll(tmpDir)
 			return "", nil, [32]byte{}, err
 		}
@@ -1098,12 +1127,12 @@ func (s *Storage) CreateOutbox(req OutboxRequest) (*Message, error) {
 	s.mu.RLock()
 	defKey := s.defaultOutboxKeyLocked(msgID)
 	signing := s.signingConfigured
-	var privKey ed25519.PrivateKey
-	if signing {
-		privKey = s.ownPrivKey
-	}
+	privKey := s.ownPrivKey
 	syncFn := s.syncDirFn
 	s.mu.RUnlock()
+	if !signing || len(privKey) != ed25519.PrivateKeySize {
+		return nil, ErrSigningNotConfigured
+	}
 	if syncFn == nil {
 		syncFn = SyncDir
 	}
@@ -1125,9 +1154,6 @@ func (s *Storage) CreateOutbox(req OutboxRequest) (*Message, error) {
 	}
 	if err := key.Validate(); err != nil {
 		return nil, err
-	}
-	if signing && req.OmitPartDigests {
-		return nil, ErrMissingPartDigests
 	}
 
 	dirKey := scopedStorageDirKeyUnchecked(key)
@@ -1154,7 +1180,7 @@ func (s *Storage) CreateOutbox(req OutboxRequest) (*Message, error) {
 		attachments:     req.Attachments,
 		maxPayloadBytes: s.maxUploadSize,
 		maxAttachBytes:  s.maxUploadSize,
-		computeDigests:  !req.OmitPartDigests,
+		computeDigests:  true,
 		signPrivKey:     privKey,
 		createdAt:       &now,
 		syncDir:         syncFn,
@@ -1464,13 +1490,13 @@ func (s *Storage) GetOutboxAttachmentPath(id, attachmentName string) (string, er
 	return "", ErrNotFound
 }
 
-// AcknowledgeOutbox retires acknowledged outbox snapshots ONLY when both ScopedKey and DescriptorRef match
-// (and verifies the cryptographic receipt when requireSignedReceipt is true).
-func (s *Storage) AcknowledgeOutbox(acks []AckConfirmation, requireSignedReceipt bool) error {
+// AcknowledgeOutbox retires acknowledged outbox snapshots ONLY when ScopedKey, DescriptorRef,
+// peer receiver identity, and the mandatory Ed25519 acceptance receipt (UMAI-ACK-V2) all verify.
+func (s *Storage) AcknowledgeOutbox(acks []AckConfirmation) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if requireSignedReceipt && !s.signingConfigured {
+	if !s.signingConfigured || len(s.peerPubKeys) == 0 {
 		return ErrSigningNotConfigured
 	}
 
@@ -1494,14 +1520,11 @@ func (s *Storage) AcknowledgeOutbox(acks []AckConfirmation, requireSignedReceipt
 		if outRef != ack.DescriptorRef {
 			return fmt.Errorf("ACK descriptor_ref mismatch for %s: %w", ack.Key.MessageID, ErrConflictingDuplicate)
 		}
-
-		if requireSignedReceipt {
-			if outMsg.ReceiverID != s.peerIdentity {
-				return fmt.Errorf("ACK receipt peer mismatch for %s (receiver=%q, configured peer=%q): %w", ack.Key.MessageID, outMsg.ReceiverID, s.peerIdentity, ErrInvalidReceipt)
-			}
-			if err := VerifyDescriptorReceipt(s.peerPubKey, outRef, ack.AckReceipt); err != nil {
-				return fmt.Errorf("ACK receipt verification failed for %s: %w", ack.Key.MessageID, err)
-			}
+		if outMsg.ReceiverID != s.peerIdentity {
+			return fmt.Errorf("ACK receipt peer mismatch for %s (receiver=%q, configured peer=%q): %w", ack.Key.MessageID, outMsg.ReceiverID, s.peerIdentity, ErrInvalidReceipt)
+		}
+		if err := VerifyDescriptorReceiptAny(s.peerPubKeys, outRef, ack.AckReceipt); err != nil {
+			return fmt.Errorf("ACK receipt verification failed for %s: %w", ack.Key.MessageID, err)
 		}
 
 		if err := os.RemoveAll(msgDir); err != nil {
@@ -1518,38 +1541,33 @@ func (s *Storage) AcknowledgeOutbox(acks []AckConfirmation, requireSignedReceipt
 	return nil
 }
 
-// AcknowledgeMessages removes acknowledged messages by ID under default scope without receipt verification.
-func (s *Storage) AcknowledgeMessages(ids []string) error {
+// CancelOutboxScoped locally removes an unacknowledged outbox message owned by this spool
+// (matching exact ScopedKey and DescriptorRef), e.g. when a local operator cancels a refused message.
+func (s *Storage) CancelOutboxScoped(key ScopedKey, expectedRef [32]byte) error {
+	if err := key.Validate(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	removedAny := false
-	for _, rawID := range ids {
-		cleanID, err := SanitizeID(rawID)
-		if err != nil {
-			continue
-		}
-		key := s.defaultOutboxKeyLocked(cleanID)
-		msgDir, _, resolveErr := s.resolveOutboxScopedLocked(key)
-		if errors.Is(resolveErr, ErrNotFound) {
-			msgDir, _, resolveErr = s.findUniqueDirByIDLocked(s.outboxDir, cleanID)
-		}
-		if resolveErr == nil && msgDir != "" {
-			if err := os.RemoveAll(msgDir); err != nil {
-				return err
-			}
-			removedAny = true
-		}
+	msgDir, outMsg, err := s.resolveOutboxScopedLocked(key)
+	if err != nil {
+		return err
 	}
-	if removedAny {
-		if err := s.syncDirLocked(s.outboxDir); err != nil {
-			return err
-		}
+	outRef, err := outMsg.DescriptorRefBytes()
+	if err != nil {
+		return err
 	}
-	return nil
+	if outRef != expectedRef {
+		return ErrConflictingDuplicate
+	}
+	if err := os.RemoveAll(msgDir); err != nil {
+		return err
+	}
+	return s.syncDirLocked(s.outboxDir)
 }
 
-// AcknowledgeMessagesVerified verifies standalone receipts and retires acknowledged messages under default scope.
+// AcknowledgeMessagesVerified verifies standalone Ed25519 receipts and retires acknowledged messages under default scope.
 func (s *Storage) AcknowledgeMessagesVerified(ids []string, receipts map[string]string) error {
 	s.mu.RLock()
 	if !s.signingConfigured {
@@ -1591,7 +1609,7 @@ func (s *Storage) AcknowledgeMessagesVerified(ids []string, receipts map[string]
 	}
 	s.mu.RUnlock()
 
-	return s.AcknowledgeOutbox(acks, true)
+	return s.AcknowledgeOutbox(acks)
 }
 
 // -----------------------------------------------------------------------------
@@ -1992,9 +2010,9 @@ func (s *Storage) DeleteInboxMessage(id string) error {
 	return s.DeleteInboxMessageScoped(key)
 }
 
-// AcceptDescriptorMessage validates canonicalDescBytes, streams and verifies all part lengths and supplied SHA-256 digests
-// (outside the global mutex), verifies any required signature, and commits atomically under key = desc.ScopedKey().
-func (s *Storage) AcceptDescriptorMessage(canonicalDescBytes []byte, partReaders []io.Reader, sigHex string, requireSignature bool) (*Message, error) {
+// AcceptDescriptorMessage validates canonicalDescBytes, verifies the mandatory Ed25519 object signature
+// and every part's SHA-256 digest (outside the global mutex), signs an Ed25519 receipt, and commits atomically.
+func (s *Storage) AcceptDescriptorMessage(canonicalDescBytes []byte, partReaders []io.Reader, sigHex string) (*Message, error) {
 	desc, err := DecodeDescriptor(canonicalDescBytes)
 	if err != nil {
 		return nil, err
@@ -2002,12 +2020,15 @@ func (s *Storage) AcceptDescriptorMessage(canonicalDescBytes []byte, partReaders
 	if len(partReaders) != len(desc.Parts) {
 		return nil, fmt.Errorf("%w: got %d part readers for %d declared parts", ErrInvalidDescriptor, len(partReaders), len(desc.Parts))
 	}
+	if !desc.HasAllPartDigests() {
+		return nil, ErrMissingPartDigests
+	}
 
 	s.mu.RLock()
 	signing := s.signingConfigured
 	localID := s.localIdentity
 	peerID := s.peerIdentity
-	peerPub := s.peerPubKey
+	peerPubs := append([]ed25519.PublicKey(nil), s.peerPubKeys...)
 	ownPriv := s.ownPrivKey
 	syncFn := s.syncDirFn
 	s.mu.RUnlock()
@@ -2015,18 +2036,16 @@ func (s *Storage) AcceptDescriptorMessage(canonicalDescBytes []byte, partReaders
 		syncFn = SyncDir
 	}
 
-	if requireSignature && !signing {
+	if !signing || len(peerPubs) == 0 || len(ownPriv) != ed25519.PrivateKeySize {
 		return nil, ErrSigningNotConfigured
 	}
-	if signing && (desc.SenderID != peerID || desc.ReceiverID != localID) {
+	if desc.SenderID != peerID || desc.ReceiverID != localID {
 		return nil, ErrInvalidSignature
 	}
 
 	sigTrimmed := strings.TrimSpace(sigHex)
-	if (requireSignature || sigTrimmed != "") && signing {
-		if err := VerifyDescriptor(peerPub, peerID, localID, canonicalDescBytes, sigTrimmed); err != nil {
-			return nil, err
-		}
+	if err := VerifyDescriptorAny(peerPubs, peerID, localID, canonicalDescBytes, sigTrimmed); err != nil {
+		return nil, err
 	}
 
 	key := desc.ScopedKey()
@@ -2059,13 +2078,10 @@ func (s *Storage) AcceptDescriptorMessage(canonicalDescBytes []byte, partReaders
 
 	descRef := computeDescriptorRefUnchecked(canonicalDescBytes)
 	refHex := hex.EncodeToString(descRef[:])
-	ackReceipt := ""
-	if signing {
-		ackReceipt, err = SignDescriptorReceipt(ownPriv, descRef)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return nil, err
-		}
+	ackReceipt, err := SignDescriptorReceipt(ownPriv, descRef)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, err
 	}
 
 	acceptedAt := time.Now().UTC()
@@ -2095,20 +2111,15 @@ func (s *Storage) AcceptDescriptorMessage(canonicalDescBytes []byte, partReaders
 	}
 
 	msg := buildMessageModel(desc, canonicalDescBytes, descRef, meta)
-	return s.commitStagedInboxMessage(key, dirKey, tmpDir, msg, refHex, sigTrimmed, requireSignature)
-}
-
-// AcceptMessage performs all-or-nothing acceptance under the default inbox context without requiring signatures.
-func (s *Storage) AcceptMessage(id string, payload PayloadSource, attachments []AttachmentReader) (*Message, error) {
-	return s.acceptFromSources(id, payload, attachments, "", false)
+	return s.commitStagedInboxMessage(key, dirKey, tmpDir, msg, refHex, sigTrimmed)
 }
 
 // AcceptSignedMessage performs all-or-nothing acceptance under the default inbox context, strictly verifying the sender signature.
 func (s *Storage) AcceptSignedMessage(id string, payload PayloadSource, attachments []AttachmentReader, sigHex string) (*Message, error) {
-	return s.acceptFromSources(id, payload, attachments, sigHex, true)
+	return s.acceptFromSources(id, payload, attachments, sigHex)
 }
 
-func (s *Storage) acceptFromSources(id string, payload PayloadSource, attachments []AttachmentReader, sigHex string, requireSignature bool) (*Message, error) {
+func (s *Storage) acceptFromSources(id string, payload PayloadSource, attachments []AttachmentReader, sigHex string) (*Message, error) {
 	if !payload.IsConfigured() {
 		return nil, ErrMissingPayload
 	}
@@ -2123,7 +2134,7 @@ func (s *Storage) acceptFromSources(id string, payload PayloadSource, attachment
 	s.mu.RLock()
 	signing := s.signingConfigured
 	key := s.defaultInboxKeyLocked(cleanID)
-	peerPub := s.peerPubKey
+	peerPubs := append([]ed25519.PublicKey(nil), s.peerPubKeys...)
 	ownPriv := s.ownPrivKey
 	syncFn := s.syncDirFn
 	s.mu.RUnlock()
@@ -2131,15 +2142,8 @@ func (s *Storage) acceptFromSources(id string, payload PayloadSource, attachment
 		syncFn = SyncDir
 	}
 
-	if requireSignature && !signing {
+	if !signing || len(peerPubs) == 0 || len(ownPriv) != ed25519.PrivateKeySize {
 		return nil, ErrSigningNotConfigured
-	}
-
-	var receiptKey ed25519.PrivateKey
-	var verifyPub ed25519.PublicKey
-	if signing {
-		receiptKey = ownPriv
-		verifyPub = peerPub
 	}
 
 	now := time.Now().UTC()
@@ -2152,11 +2156,11 @@ func (s *Storage) acceptFromSources(id string, payload PayloadSource, attachment
 		maxPayloadBytes:   s.maxUploadSize,
 		maxAttachBytes:    s.maxUploadSize,
 		computeDigests:    true,
-		verifyPeerPub:     verifyPub,
+		verifyPeerPubs:    peerPubs,
 		incomingSigHex:    sigHex,
-		requireIncomingSg: requireSignature,
+		requireIncomingSg: true,
 		acceptedAt:        &now,
-		receiptPrivKey:    receiptKey,
+		receiptPrivKey:    ownPriv,
 		syncDir:           syncFn,
 	})
 	if err != nil {
@@ -2165,7 +2169,7 @@ func (s *Storage) acceptFromSources(id string, payload PayloadSource, attachment
 
 	dirKey := scopedStorageDirKeyUnchecked(key)
 	refHex := hex.EncodeToString(descRef[:])
-	return s.commitStagedInboxMessage(key, dirKey, tmpDir, msg, refHex, strings.TrimSpace(sigHex), requireSignature)
+	return s.commitStagedInboxMessage(key, dirKey, tmpDir, msg, refHex, strings.TrimSpace(sigHex))
 }
 
 func (s *Storage) commitStagedInboxMessage(
@@ -2175,12 +2179,11 @@ func (s *Storage) commitStagedInboxMessage(
 	stagedMsg *Message,
 	incomingRefHex string,
 	sigTrimmed string,
-	requireSignature bool,
 ) (*Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if requireSignature && !s.signingConfigured {
+	if !s.signingConfigured {
 		_ = os.RemoveAll(tmpDir)
 		return nil, ErrSigningNotConfigured
 	}
@@ -2193,7 +2196,7 @@ func (s *Storage) commitStagedInboxMessage(
 		if expectedRefHex == "" || !strings.EqualFold(incomingRefHex, expectedRefHex) {
 			return ErrConflictingDuplicate
 		}
-		if (requireSignature || sigTrimmed != "") && s.signingConfigured && expectedReceipt != "" {
+		if expectedReceipt != "" {
 			var expRef [32]byte
 			raw, err := hex.DecodeString(expectedRefHex)
 			if err != nil || len(raw) != 32 {

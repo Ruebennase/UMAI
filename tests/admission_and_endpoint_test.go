@@ -556,20 +556,18 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 					MaxInFlightChunks:   1,
 				}
 				epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         senderID,
-					PeerIdentity:          receiverID,
-					AllowedScopes:         []string{scope},
-					Limits:                singleChunkLim,
-					Source:                sender,
-					RequireSignedMessages: true,
+					LocalIdentity: senderID,
+					PeerIdentity:  receiverID,
+					AllowedScopes: []string{scope},
+					Limits:        singleChunkLim,
+					Source:        sender,
 				})
 				epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         receiverID,
-					PeerIdentity:          senderID,
-					AllowedScopes:         []string{scope},
-					Limits:                singleChunkLim,
-					Sink:                  rx.sink,
-					RequireSignedMessages: true,
+					LocalIdentity: receiverID,
+					PeerIdentity:  senderID,
+					AllowedScopes: []string{scope},
+					Limits:        singleChunkLim,
+					Sink:          rx.sink,
 				})
 
 				statsA, statsB, err := umaispool.SyncPair(context.Background(), epA, epB)
@@ -641,20 +639,18 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				}
 
 				epFitA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         senderID,
-					PeerIdentity:          receiverID,
-					AllowedScopes:         []string{scope},
-					Limits:                txLimits,
-					Source:                senderFit,
-					RequireSignedMessages: true,
+					LocalIdentity: senderID,
+					PeerIdentity:  receiverID,
+					AllowedScopes: []string{scope},
+					Limits:        txLimits,
+					Source:        senderFit,
 				})
 				epFitB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         receiverID,
-					PeerIdentity:          senderID,
-					AllowedScopes:         []string{scope},
-					Limits:                rxLimits,
-					Sink:                  rx.sink,
-					RequireSignedMessages: true,
+					LocalIdentity: receiverID,
+					PeerIdentity:  senderID,
+					AllowedScopes: []string{scope},
+					Limits:        rxLimits,
+					Sink:          rx.sink,
 				})
 
 				statsFitA, _, err := umaispool.SyncPair(context.Background(), epFitA, epFitB)
@@ -690,23 +686,21 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 
 				var callbackRefusals []umaispool.RefusalEvent
 				epOverA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         senderID,
-					PeerIdentity:          receiverID,
-					AllowedScopes:         []string{scope},
-					Limits:                txLimits,
-					Source:                senderOver,
-					RequireSignedMessages: true,
+					LocalIdentity: senderID,
+					PeerIdentity:  receiverID,
+					AllowedScopes: []string{scope},
+					Limits:        txLimits,
+					Source:        senderOver,
 					OnRefusal: func(ev umaispool.RefusalEvent) {
 						callbackRefusals = append(callbackRefusals, ev)
 					},
 				})
 				epOverB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         receiverID,
-					PeerIdentity:          senderID,
-					AllowedScopes:         []string{scope},
-					Limits:                rxLimits,
-					Sink:                  rx.sink,
-					RequireSignedMessages: true,
+					LocalIdentity: receiverID,
+					PeerIdentity:  senderID,
+					AllowedScopes: []string{scope},
+					Limits:        rxLimits,
+					Sink:          rx.sink,
 				})
 
 				statsOverA, _, err := umaispool.SyncPair(context.Background(), epOverA, epOverB)
@@ -755,23 +749,21 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 
 				lim := umaispool.DefaultTransferLimits()
 				epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         senderID,
-					PeerIdentity:          receiverID,
-					AllowedScopes:         []string{scope},
-					Limits:                lim,
-					Source:                sender,
-					RequireSignedMessages: true,
+					LocalIdentity: senderID,
+					PeerIdentity:  receiverID,
+					AllowedScopes: []string{scope},
+					Limits:        lim,
+					Source:        sender,
 				})
 
 				// 4a. Application policy refuses before body
 				epPolicyDeny, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         receiverID,
-					PeerIdentity:          senderID,
-					AllowedScopes:         []string{scope},
-					Limits:                lim,
-					Sink:                  rx.sink,
-					RequireSignedMessages: true,
-					AdmissionPolicy: func(_ umaispool.Descriptor, _ [32]byte) umaispool.AdmissionPolicyDecision {
+					LocalIdentity: receiverID,
+					PeerIdentity:  senderID,
+					AllowedScopes: []string{scope},
+					Limits:        lim,
+					Sink:          rx.sink,
+					AdmissionPolicy: func(_ umaispool.Principal, _ umaispool.Descriptor, _ [32]byte) umaispool.AdmissionPolicyDecision {
 						return umaispool.AdmissionPolicyDecision{Admit: false, Outcome: umaispool.OutcomePolicyRefused}
 					},
 				})
@@ -788,7 +780,7 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				for i := 0; i < 16; i++ {
 					var aid [16]byte
 					aid[0] = byte(i + 1)
-					att, bErr := rx.sink.BeginAttempt(aid, msg.DescriptorBytes, 4096, "", false)
+					att, bErr := rx.sink.BeginAttempt(aid, msg.DescriptorBytes, 4096, msg.Signature)
 					if bErr != nil {
 						t.Fatalf("BeginAttempt slot %d: %v", i, bErr)
 					}
@@ -796,12 +788,11 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				}
 
 				epQuotaB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         receiverID,
-					PeerIdentity:          senderID,
-					AllowedScopes:         []string{scope},
-					Limits:                lim,
-					Sink:                  rx.sink,
-					RequireSignedMessages: true,
+					LocalIdentity: receiverID,
+					PeerIdentity:  senderID,
+					AllowedScopes: []string{scope},
+					Limits:        lim,
+					Sink:          rx.sink,
 				})
 				stQuota, _, err := umaispool.SyncPair(context.Background(), epA, epQuotaB)
 				if err != nil {
@@ -845,22 +836,20 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 
 				lim := umaispool.DefaultTransferLimits()
 				epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         senderID,
-					PeerIdentity:          receiverID,
-					AllowedScopes:         []string{scope},
-					Limits:                lim,
-					Source:                sender,
-					RequireSignedMessages: true,
-					OfferPageMaxCount:     3,   // Force at least 4 OFFER pages
-					OfferPageMaxBytes:     400, // Tight byte limit per OFFER page
+					LocalIdentity:     senderID,
+					PeerIdentity:      receiverID,
+					AllowedScopes:     []string{scope},
+					Limits:            lim,
+					Source:            sender,
+					OfferPageMaxCount: 3,   // Force at least 4 OFFER pages
+					OfferPageMaxBytes: 400, // Tight byte limit per OFFER page
 				})
 				epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         receiverID,
-					PeerIdentity:          senderID,
-					AllowedScopes:         []string{scope},
-					Limits:                lim,
-					Sink:                  rx.sink,
-					RequireSignedMessages: true,
+					LocalIdentity: receiverID,
+					PeerIdentity:  senderID,
+					AllowedScopes: []string{scope},
+					Limits:        lim,
+					Sink:          rx.sink,
 				})
 
 				stA, stB, err := umaispool.SyncPair(context.Background(), epA, epB)
@@ -893,20 +882,18 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				lim := umaispool.DefaultTransferLimits()
 				makePair := func() (*umaispool.Endpoint, *umaispool.Endpoint) {
 					epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-						LocalIdentity:         senderID,
-						PeerIdentity:          receiverID,
-						AllowedScopes:         []string{scope},
-						Limits:                lim,
-						Source:                sender,
-						RequireSignedMessages: true,
+						LocalIdentity: senderID,
+						PeerIdentity:  receiverID,
+						AllowedScopes: []string{scope},
+						Limits:        lim,
+						Source:        sender,
 					})
 					epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-						LocalIdentity:         receiverID,
-						PeerIdentity:          senderID,
-						AllowedScopes:         []string{scope},
-						Limits:                lim,
-						Sink:                  rx.sink,
-						RequireSignedMessages: true,
+						LocalIdentity: receiverID,
+						PeerIdentity:  senderID,
+						AllowedScopes: []string{scope},
+						Limits:        lim,
+						Sink:          rx.sink,
 					})
 					return epA, epB
 				}
@@ -965,20 +952,18 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 
 				lim := umaispool.DefaultTransferLimits()
 				epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         senderID,
-					PeerIdentity:          receiverID,
-					AllowedScopes:         []string{scope},
-					Limits:                lim,
-					Source:                sender,
-					RequireSignedMessages: true,
+					LocalIdentity: senderID,
+					PeerIdentity:  receiverID,
+					AllowedScopes: []string{scope},
+					Limits:        lim,
+					Source:        sender,
 				})
 				epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         receiverID,
-					PeerIdentity:          senderID,
-					AllowedScopes:         []string{scope},
-					Limits:                lim,
-					Sink:                  rx.sink,
-					RequireSignedMessages: true,
+					LocalIdentity: receiverID,
+					PeerIdentity:  senderID,
+					AllowedScopes: []string{scope},
+					Limits:        lim,
+					Sink:          rx.sink,
 				})
 
 				rx.setUnknownFault(true)
@@ -1081,20 +1066,18 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 
 				lim := umaispool.DefaultTransferLimits()
 				ep1A, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         senderID,
-					PeerIdentity:          receiverID,
-					AllowedScopes:         []string{scope},
-					Limits:                lim,
-					Source:                sender1,
-					RequireSignedMessages: true,
+					LocalIdentity: senderID,
+					PeerIdentity:  receiverID,
+					AllowedScopes: []string{scope},
+					Limits:        lim,
+					Source:        sender1,
 				})
 				epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         receiverID,
-					PeerIdentity:          senderID,
-					AllowedScopes:         []string{scope},
-					Limits:                lim,
-					Sink:                  rx.sink,
-					RequireSignedMessages: true,
+					LocalIdentity: receiverID,
+					PeerIdentity:  senderID,
+					AllowedScopes: []string{scope},
+					Limits:        lim,
+					Sink:          rx.sink,
 				})
 				if _, _, err := umaispool.SyncPair(context.Background(), ep1A, epB); err != nil {
 					t.Fatalf("initial delivery failed: %v", err)
@@ -1124,12 +1107,11 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 
 				// Verify wire sync refuses BEFORE body transfer with OutcomeConflict + RetryNever!
 				ep2A, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-					LocalIdentity:         senderID,
-					PeerIdentity:          receiverID,
-					AllowedScopes:         []string{scope},
-					Limits:                lim,
-					Source:                sender2,
-					RequireSignedMessages: true,
+					LocalIdentity: senderID,
+					PeerIdentity:  receiverID,
+					AllowedScopes: []string{scope},
+					Limits:        lim,
+					Source:        sender2,
 				})
 				stConfA, _, err := umaispool.SyncPair(context.Background(), ep2A, epB)
 				if err != nil {
@@ -1165,13 +1147,33 @@ func TestEndpoint_50MiBSingleChunk_SlowReceiver_BoundedMemory(t *testing.T) {
 		total50MiB     = principalBytes + attachBytes
 	)
 
+	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
+	pubB, privB, _ := ed25519.GenerateKey(rand.Reader)
 	sender, err := umaispool.NewStorage(t.TempDir(), 64<<20)
 	if err != nil {
 		t.Fatalf("sender NewStorage: %v", err)
 	}
+	if err := sender.SetSigningConfig(umaispool.SigningConfig{
+		LocalIdentity: senderID,
+		PeerIdentity:  receiverID,
+		ExchangeScope: scope,
+		PrivateKey:    privA,
+		PeerPublicKey: pubB,
+	}); err != nil {
+		t.Fatalf("sender SetSigningConfig: %v", err)
+	}
 	receiver, err := umaispool.NewStorage(t.TempDir(), 64<<20)
 	if err != nil {
 		t.Fatalf("receiver NewStorage: %v", err)
+	}
+	if err := receiver.SetSigningConfig(umaispool.SigningConfig{
+		LocalIdentity: receiverID,
+		PeerIdentity:  senderID,
+		ExchangeScope: scope,
+		PrivateKey:    privB,
+		PeerPublicKey: pubA,
+	}); err != nil {
+		t.Fatalf("receiver SetSigningConfig: %v", err)
 	}
 
 	prinHash := sha256OfPattern(principalBytes, 0x41)

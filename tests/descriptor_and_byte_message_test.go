@@ -181,12 +181,19 @@ func TestSpoolFormatV2_MarkerInitialization_And_LegacyStoreProtection(t *testing
 		t.Fatalf("Expected format.json with spool_format=2, got %q (err=%v)", string(markerBytes), err)
 	}
 
+	_, privFmt, _ := ed25519.GenerateKey(rand.Reader)
+	fmtSign := &umaispool.SigningConfig{
+		LocalIdentity: "fmt-a",
+		PeerIdentity:  "fmt-b",
+		PrivateKey:    privFmt,
+	}
+
 	// 2. Existing completely empty directory -> initializes format.json cleanly
 	emptyDir := t.TempDir()
 	if _, err := umaispool.Publish(umaispool.PublishRequest{
-		DataDir:       emptyDir,
-		Payload:       umaispool.EmptyPayload(),
-		AllowUnsigned: true,
+		DataDir: emptyDir,
+		Payload: umaispool.EmptyPayload(),
+		Signing: fmtSign,
 	}); err != nil {
 		t.Fatalf("Publish into empty directory failed: %v", err)
 	}
@@ -202,9 +209,9 @@ func TestSpoolFormatV2_MarkerInitialization_And_LegacyStoreProtection(t *testing
 		t.Fatalf("Expected ErrLegacyStoreFormat from NewStorage on legacy 0.1 store, got %v", err)
 	}
 	if _, err := umaispool.Publish(umaispool.PublishRequest{
-		DataDir:       legacyDir,
-		Payload:       umaispool.EmptyPayload(),
-		AllowUnsigned: true,
+		DataDir: legacyDir,
+		Payload: umaispool.EmptyPayload(),
+		Signing: fmtSign,
 	}); !errors.Is(err, umaispool.ErrLegacyStoreFormat) {
 		t.Fatalf("Expected ErrLegacyStoreFormat from Publish on legacy 0.1 store, got %v", err)
 	}
@@ -241,7 +248,8 @@ func TestSpoolFormatV2_MarkerInitialization_And_LegacyStoreProtection(t *testing
 	if out, err := exec.Command("go", "build", "-o", binPath, "../cmd/umai-spool").CombinedOutput(); err != nil {
 		t.Fatalf("go build cmd/umai-spool: %v\n%s", err, string(out))
 	}
-	cliCmd := exec.Command(binPath, "publish", "-data", legacyDir, "-unsigned", "-empty-payload")
+	cliCmd := exec.Command(binPath, "publish", "-data", legacyDir, "-sender", "fmt-a", "-receiver", "fmt-b", "-empty-payload")
+	cliCmd.Env = append(os.Environ(), "UMAI_SIGNING_PRIVATE_KEY="+hex.EncodeToString(privFmt.Seed()))
 	if out, err := cliCmd.CombinedOutput(); err == nil {
 		t.Fatalf("Expected CLI publish to fail on legacy store, got success: %s", string(out))
 	}
@@ -250,18 +258,18 @@ func TestSpoolFormatV2_MarkerInitialization_And_LegacyStoreProtection(t *testing
 func TestByteMessage_PayloadSources_GeneratedPartPaths_Scopes_And_Immutability(t *testing.T) {
 	spoolDir := t.TempDir()
 	srcWorkDir := t.TempDir()
+	_, privByte, _ := ed25519.GenerateKey(rand.Reader)
+	pubPeerByte, _, _ := ed25519.GenerateKey(rand.Reader)
 
 	// 1. Missing payload source MUST fail closed with ErrMissingPayload
 	if _, err := umaispool.Publish(umaispool.PublishRequest{
-		DataDir:       spoolDir,
-		AllowUnsigned: true,
+		DataDir: spoolDir,
 	}); !errors.Is(err, umaispool.ErrMissingPayload) {
 		t.Fatalf("Expected ErrMissingPayload when Payload is omitted in PublishRequest, got %v", err)
 	}
 	if _, err := umaispool.Publish(umaispool.PublishRequest{
-		DataDir:       spoolDir,
-		Payload:       umaispool.ReaderPayload(nil),
-		AllowUnsigned: true,
+		DataDir: spoolDir,
+		Payload: umaispool.ReaderPayload(nil),
 	}); !errors.Is(err, umaispool.ErrMissingPayload) {
 		t.Fatalf("Expected ErrMissingPayload for ReaderPayload(nil), got %v", err)
 	}
@@ -269,6 +277,14 @@ func TestByteMessage_PayloadSources_GeneratedPartPaths_Scopes_And_Immutability(t
 	store, err := umaispool.NewStorage(spoolDir, 10*1024*1024)
 	if err != nil {
 		t.Fatalf("NewStorage: %v", err)
+	}
+	if err := store.SetSigningConfig(umaispool.SigningConfig{
+		LocalIdentity: "svc-a",
+		PeerIdentity:  "svc-b",
+		PrivateKey:    privByte,
+		PeerPublicKey: pubPeerByte,
+	}); err != nil {
+		t.Fatalf("SetSigningConfig: %v", err)
 	}
 	if _, err := store.CreateOutbox(umaispool.OutboxRequest{}); !errors.Is(err, umaispool.ErrMissingPayload) {
 		t.Fatalf("Expected ErrMissingPayload when Payload is omitted in OutboxRequest, got %v", err)
@@ -485,7 +501,7 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 			closers[i] = rc
 		}
 
-		committed, err := sinkB.AcceptDescriptorMessage(offered.DescriptorBytes, readers, offered.Signature, true)
+		committed, err := sinkB.AcceptDescriptorMessage(offered.DescriptorBytes, readers, offered.Signature)
 		for _, c := range closers {
 			_ = c.Close()
 		}
@@ -499,7 +515,7 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 				Key:           committed.ScopedKey(),
 				DescriptorRef: refBytes,
 				AckReceipt:    committed.AckReceipt,
-			}}, true); err != nil {
+			}}); err != nil {
 				t.Fatalf("AcknowledgeOutbox(%s): %v", offered.ID, err)
 			}
 		}
@@ -549,7 +565,7 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 		Key:           mBinary.ScopedKey(),
 		DescriptorRef: bogusRef,
 		AckReceipt:    bogusReceipt,
-	}}, true); !errors.Is(err, umaispool.ErrConflictingDuplicate) {
+	}}); !errors.Is(err, umaispool.ErrConflictingDuplicate) {
 		t.Fatalf("Expected ErrConflictingDuplicate when ACK DescriptorRef mismatches outbox snapshot, got %v", err)
 	}
 
@@ -579,7 +595,7 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 		})
 	}
 
-	if err := sourceA.AcknowledgeOutbox(repeatAcks, true); err != nil {
+	if err := sourceA.AcknowledgeOutbox(repeatAcks); err != nil {
 		t.Fatalf("Pass 2 AcknowledgeOutbox failed: %v", err)
 	}
 

@@ -22,19 +22,33 @@ type EndpointConfig struct {
 	LocalIdentity         string
 	PeerIdentity          string // Expected peer endpoint identity (mandatory when non-empty)
 	AllowedScopes         []string
+	SessionPrincipal      Principal // Optional local HTTP/application session context passed to AdmissionPolicy
 	Limits                TransferLimits
 	Source                MessageSource
 	Sink                  MessageSink
-	Coordinator           *AttemptCoordinator // Optional shared coordinator across connections for multi-path handover
+	Coordinator           *AttemptCoordinator // Optional shared coordinator across connections for resume
 	AdmissionPolicy       AdmissionPolicyFunc
-	RequireSignedMessages bool
-	PeerSigningPublicKey  ed25519.PublicKey
+	PeerSigningPublicKey  ed25519.PublicKey   // Primary Ed25519 public key for peer object signature verification
+	PeerSigningPublicKeys []ed25519.PublicKey // Optional additional peer Ed25519 public keys for zero-downtime key rotation
 	VerifyObjectSignature func(desc Descriptor, canonicalDescBytes []byte, sigHex string) error
 	OfferPageMaxCount     int
 	OfferPageMaxBytes     int
 	OnRefusal             func(RefusalEvent)
 	OnAccepted            func(ScopedKey, [32]byte)
 	OnRetired             func(ScopedKey, [32]byte)
+}
+
+func (c EndpointConfig) allPeerSigningPublicKeys() []ed25519.PublicKey {
+	keys := make([]ed25519.PublicKey, 0, 1+len(c.PeerSigningPublicKeys))
+	if len(c.PeerSigningPublicKey) == ed25519.PublicKeySize {
+		keys = append(keys, c.PeerSigningPublicKey)
+	}
+	for _, k := range c.PeerSigningPublicKeys {
+		if len(k) == ed25519.PublicKeySize {
+			keys = append(keys, k)
+		}
+	}
+	return keys
 }
 
 // SessionStats summarizes frames and outcomes observed by one Endpoint during a session.
@@ -73,7 +87,7 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 		}
 	}
 	if len(cfg.AllowedScopes) == 0 {
-		cfg.AllowedScopes = []string{DefaultExchangeScope}
+		return nil, fmt.Errorf("%w: AllowedScopes must contain at least one explicit scope (or %q for blind-courier mode)", ErrInvalidScope, BlindCourierScope)
 	}
 	if len(cfg.AllowedScopes) > MaxScopesPerHello {
 		return nil, fmt.Errorf("%w: too many scopes", ErrInvalidScope)
@@ -101,8 +115,7 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 	shared := coord != nil
 	if coord == nil && cfg.Sink != nil {
 		coord = NewAttemptCoordinator(CoordinatorConfig{
-			Sink:              cfg.Sink,
-			RequireSignatures: cfg.RequireSignedMessages,
+			Sink: cfg.Sink,
 		})
 	}
 	return &Endpoint{cfg: cfg, coord: coord, sharedCoord: shared}, nil
@@ -369,8 +382,8 @@ func (s *endpointSession) cleanupAttemptsOnExit() {
 		return
 	}
 	if s.ep.sharedCoord {
-		// Preserve completed chunks in shared coordinator up to AttemptTTL and release only this session's leases!
-		s.ep.coord.ReleaseSessionLeases(s.coordSessID)
+		// Preserve completed chunks in shared coordinator up to AttemptTTL and release ownership for resume!
+		s.ep.coord.ReleaseSession(s.coordSessID)
 		return
 	}
 	for _, ma := range leftovers {
@@ -442,16 +455,49 @@ func (s *endpointSession) exchangeHello() error {
 		return fmt.Errorf("%w: got %q, want %q", ErrPeerIdentityMismatch, peerHello.EndpointID, s.ep.cfg.PeerIdentity)
 	}
 
+	localScopeSet := make(map[string]struct{}, len(s.ep.cfg.AllowedScopes))
+	for _, sc := range s.ep.cfg.AllowedScopes {
+		localScopeSet[sc] = struct{}{}
+	}
 	peerScopeSet := make(map[string]struct{}, len(peerHello.Scopes))
 	for _, sc := range peerHello.Scopes {
 		peerScopeSet[sc] = struct{}{}
 	}
+	_, localWild := localScopeSet[BlindCourierScope]
+	_, peerWild := peerScopeSet[BlindCourierScope]
+
 	var agreed []string
 	agreedSet := make(map[string]struct{})
-	for _, sc := range s.ep.cfg.AllowedScopes {
-		if _, ok := peerScopeSet[sc]; ok {
-			agreed = append(agreed, sc)
-			agreedSet[sc] = struct{}{}
+	switch {
+	case localWild && peerWild:
+		agreed = []string{BlindCourierScope}
+		agreedSet[BlindCourierScope] = struct{}{}
+	case localWild:
+		for _, sc := range peerHello.Scopes {
+			if sc == BlindCourierScope {
+				continue
+			}
+			if _, dup := agreedSet[sc]; !dup {
+				agreed = append(agreed, sc)
+				agreedSet[sc] = struct{}{}
+			}
+		}
+	case peerWild:
+		for _, sc := range s.ep.cfg.AllowedScopes {
+			if sc == BlindCourierScope {
+				continue
+			}
+			if _, dup := agreedSet[sc]; !dup {
+				agreed = append(agreed, sc)
+				agreedSet[sc] = struct{}{}
+			}
+		}
+	default:
+		for _, sc := range s.ep.cfg.AllowedScopes {
+			if _, ok := peerScopeSet[sc]; ok {
+				agreed = append(agreed, sc)
+				agreedSet[sc] = struct{}{}
+			}
 		}
 	}
 	if len(agreed) == 0 {
@@ -546,9 +592,11 @@ func (s *endpointSession) emitAllOfferPages(ctx context.Context) error {
 			if s.liveMode {
 				s.stateMu.Lock()
 				_, alreadyInFlight := s.pendingOutcomes[item.Key.CanonicalString()]
-				prevRetry, wasRefused := s.settledRefusals[item.DescriptorRef]
+				_, wasRefused := s.settledRefusals[item.DescriptorRef]
 				s.stateMu.Unlock()
-				if alreadyInFlight || (wasRefused && prevRetry == RetryNever) {
+				// Do not spam a refused descriptor again within the SAME live session (whether RetryNever
+				// or temporary RetryAfterBackoff); a fresh or different session may offer RetryAfterBackoff again.
+				if alreadyInFlight || wasRefused {
 					continue
 				}
 			}
@@ -854,6 +902,9 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 		}
 		s.stateMu.Lock()
 		_, scopeOK := s.scopeSet[desc.ExchangeScope]
+		if !scopeOK {
+			_, scopeOK = s.scopeSet[BlindCourierScope]
+		}
 		s.stateMu.Unlock()
 		if !scopeOK {
 			return fmt.Errorf("%w: offered descriptor scope %q outside agreed scopes", ErrWireProtocol, desc.ExchangeScope)
@@ -947,20 +998,24 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 			continue
 		}
 
-		// Pre-body application admission policy check.
+		// Pre-body application admission policy check (supports temporary RetryAfterBackoff deferral!).
 		var appCeiling uint64
 		if s.ep.cfg.AdmissionPolicy != nil {
-			dec := s.ep.cfg.AdmissionPolicy(po.desc, po.ref)
+			dec := s.ep.cfg.AdmissionPolicy(s.ep.cfg.SessionPrincipal, po.desc, po.ref)
 			if !dec.Admit {
 				code := dec.Outcome
 				if code == OutcomeOK {
 					code = OutcomePolicyRefused
 				}
+				retry := dec.Retry
+				if retry == 0 {
+					retry = DefaultRetryClass(code)
+				}
 				if err := s.sendRefuse(ctx, RefuseFrame{
 					Key:           po.key,
 					DescriptorRef: po.ref,
 					Outcome:       code,
-					Retry:         DefaultRetryClass(code),
+					Retry:         retry,
 				}); err != nil {
 					return err
 				}
@@ -985,29 +1040,28 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 			continue
 		}
 
-		if s.ep.cfg.RequireSignedMessages {
-			if !s.hasObjectSignatureVerifier() {
-				if err := s.sendRefuse(ctx, RefuseFrame{
-					Key:           po.key,
-					DescriptorRef: po.ref,
-					Outcome:       OutcomePolicyRefused,
-					Retry:         RetryNever,
-				}); err != nil {
-					return err
-				}
-				continue
+		// Mandatory object signature policy: fail closed if no verifier is configured or any part lacks SHA-256.
+		if !s.hasObjectSignatureVerifier() {
+			if err := s.sendRefuse(ctx, RefuseFrame{
+				Key:           po.key,
+				DescriptorRef: po.ref,
+				Outcome:       OutcomePolicyRefused,
+				Retry:         RetryNever,
+			}); err != nil {
+				return err
 			}
-			if !po.desc.HasAllPartDigests() {
-				if err := s.sendRefuse(ctx, RefuseFrame{
-					Key:           po.key,
-					DescriptorRef: po.ref,
-					Outcome:       OutcomeInvalidData,
-					Retry:         RetryNever,
-				}); err != nil {
-					return err
-				}
-				continue
+			continue
+		}
+		if !po.desc.HasAllPartDigests() {
+			if err := s.sendRefuse(ctx, RefuseFrame{
+				Key:           po.key,
+				DescriptorRef: po.ref,
+				Outcome:       OutcomeInvalidData,
+				Retry:         RetryNever,
+			}); err != nil {
+				return err
 			}
+			continue
 		}
 
 		effWindow := minUint64(s.ep.cfg.Limits.MaxInFlightChunks, peerLim.MaxInFlightChunks)
@@ -1015,7 +1069,7 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 			effWindow = 1
 		}
 
-		ma, grant, alreadyCommitted, beginErr := s.ep.coord.AcquireOrJoinOffer(
+		ma, grant, alreadyCommitted, beginErr := s.ep.coord.AcquireOrResumeOffer(
 			s.coordSessID,
 			po.raw,
 			po.desc,
@@ -1171,16 +1225,16 @@ func (s *endpointSession) handlePut(ctx context.Context, f PutFrame) error {
 		return fmt.Errorf("%w: received unsolicited PUT for unadmitted attemptID", ErrWireProtocol)
 	}
 	ma, ok := s.ep.coord.LookupByAttemptID(f.AttemptID)
-	if !ok || ma != tracked || !s.ep.coord.IsSessionAdmitted(ma, s.coordSessID) {
-		return fmt.Errorf("%w: received unsolicited PUT for unknown or unadmitted attemptID", ErrWireProtocol)
+	if !ok || ma != tracked || !s.ep.coord.IsSessionOwner(ma, s.coordSessID) {
+		return fmt.Errorf("%w: received unsolicited PUT for unknown or unowned attemptID", ErrWireProtocol)
 	}
 
-	readyEmpty, alreadyCommitted, waitForFinalizer, err := s.ep.coord.RecordPut(ma, s.coordSessID, f, s.verifyAttemptObjectSignature, s.ep.cfg.RequireSignedMessages)
+	readyEmpty, alreadyCommitted, err := s.ep.coord.RecordPut(ma, s.coordSessID, f, s.verifyAttemptObjectSignature)
 	if err != nil {
 		if errors.Is(err, ErrWireProtocol) {
 			return err
 		}
-		grants := s.ep.coord.SnapshotSessionGrants(ma, s.coordSessID)
+		grants := s.ep.coord.SnapshotOwnerGrants(ma, s.coordSessID)
 		s.stateMu.Lock()
 		delete(s.incomingAttempts, f.AttemptID)
 		if len(grants) > 0 {
@@ -1220,9 +1274,6 @@ func (s *endpointSession) handlePut(ctx context.Context, f PutFrame) error {
 	if readyEmpty {
 		return s.finalizeManagedCommit(ctx, ma)
 	}
-	if waitForFinalizer {
-		s.watchSharedAttemptCompletion(ctx, ma)
-	}
 	return nil
 }
 
@@ -1230,18 +1281,18 @@ func (s *endpointSession) hasObjectSignatureVerifier() bool {
 	if s.ep.cfg.VerifyObjectSignature != nil {
 		return true
 	}
-	if len(s.ep.cfg.PeerSigningPublicKey) == ed25519.PublicKeySize {
+	if len(s.ep.cfg.allPeerSigningPublicKeys()) > 0 {
 		return true
 	}
 	switch sink := s.ep.cfg.Sink.(type) {
 	case *Storage:
 		sink.mu.RLock()
-		ok := sink.signingConfigured && len(sink.peerPubKey) == ed25519.PublicKeySize
+		ok := sink.signingConfigured && len(sink.peerPubKeys) > 0
 		sink.mu.RUnlock()
 		return ok
 	case *MemorySink:
 		sink.mu.Lock()
-		ok := len(sink.cfg.PeerPublicKey) == ed25519.PublicKeySize
+		ok := len(sink.cfg.allPeerPublicKeys()) > 0
 		sink.mu.Unlock()
 		return ok
 	default:
@@ -1268,8 +1319,8 @@ func (s *endpointSession) verifyAttemptObjectSignature(att SinkAttempt, sigHex s
 		return nil
 	}
 
-	if len(s.ep.cfg.PeerSigningPublicKey) == ed25519.PublicKeySize {
-		if err := VerifyDescriptor(s.ep.cfg.PeerSigningPublicKey, peerID, s.ep.cfg.LocalIdentity, att.DescriptorBytes(), sigHex); err != nil {
+	if peerKeys := s.ep.cfg.allPeerSigningPublicKeys(); len(peerKeys) > 0 {
+		if err := VerifyDescriptorAny(peerKeys, peerID, s.ep.cfg.LocalIdentity, att.DescriptorBytes(), sigHex); err != nil {
 			return err
 		}
 		if sa, ok := att.(*storageAttempt); ok {
@@ -1282,15 +1333,12 @@ func (s *endpointSession) verifyAttemptObjectSignature(att SinkAttempt, sigHex s
 	case *Storage:
 		sink.mu.RLock()
 		signing := sink.signingConfigured
-		peerPub := sink.peerPubKey
+		peerPubs := append([]ed25519.PublicKey(nil), sink.peerPubKeys...)
 		cfgPeerID := sink.peerIdentity
 		cfgLocalID := sink.localIdentity
 		sink.mu.RUnlock()
-		if !signing || len(peerPub) != ed25519.PublicKeySize {
-			if s.ep.cfg.RequireSignedMessages || sigHex != "" {
-				return ErrSigningNotConfigured
-			}
-			return nil
+		if !signing || len(peerPubs) == 0 {
+			return ErrSigningNotConfigured
 		}
 		if cfgPeerID != peerID || cfgLocalID != s.ep.cfg.LocalIdentity {
 			return ErrInvalidSignature
@@ -1298,23 +1346,17 @@ func (s *endpointSession) verifyAttemptObjectSignature(att SinkAttempt, sigHex s
 		if sa, ok := att.(*storageAttempt); ok {
 			sa.sigTrimmed = sigHex
 		}
-		return VerifyDescriptor(peerPub, peerID, s.ep.cfg.LocalIdentity, att.DescriptorBytes(), sigHex)
+		return VerifyDescriptorAny(peerPubs, peerID, s.ep.cfg.LocalIdentity, att.DescriptorBytes(), sigHex)
 	case *MemorySink:
 		sink.mu.Lock()
-		peerPub := sink.cfg.PeerPublicKey
+		peerPubs := sink.cfg.allPeerPublicKeys()
 		sink.mu.Unlock()
-		if len(peerPub) != ed25519.PublicKeySize {
-			if s.ep.cfg.RequireSignedMessages || sigHex != "" {
-				return ErrSigningNotConfigured
-			}
-			return nil
-		}
-		return VerifyDescriptor(peerPub, peerID, s.ep.cfg.LocalIdentity, att.DescriptorBytes(), sigHex)
-	default:
-		if s.ep.cfg.RequireSignedMessages || sigHex != "" {
+		if len(peerPubs) == 0 {
 			return ErrSigningNotConfigured
 		}
-		return nil
+		return VerifyDescriptorAny(peerPubs, peerID, s.ep.cfg.LocalIdentity, att.DescriptorBytes(), sigHex)
+	default:
+		return ErrSigningNotConfigured
 	}
 }
 
@@ -1365,8 +1407,8 @@ func (s *endpointSession) handleChunk(ctx context.Context, ch ChunkHeader) error
 		return fmt.Errorf("%w: received CHUNK for unadmitted attemptID", ErrWireProtocol)
 	}
 	ma, ok := s.ep.coord.LookupByAttemptID(ch.AttemptID)
-	if !ok || ma != tracked || !s.ep.coord.IsSessionAdmitted(ma, s.coordSessID) {
-		return fmt.Errorf("%w: received CHUNK for unknown or unadmitted attemptID", ErrWireProtocol)
+	if !ok || ma != tracked || !s.ep.coord.IsSessionOwner(ma, s.coordSessID) {
+		return fmt.Errorf("%w: received CHUNK for unknown or unowned attemptID", ErrWireProtocol)
 	}
 	if ch.DescriptorRef != ma.descRef {
 		return fmt.Errorf("%w: CHUNK descriptorRef mismatch", ErrWireProtocol)
@@ -1397,7 +1439,7 @@ func (s *endpointSession) handleChunk(ctx context.Context, ch ChunkHeader) error
 		if errors.Is(writeErr, ErrWireProtocol) {
 			return writeErr
 		}
-		grants := s.ep.coord.SnapshotSessionGrants(ma, s.coordSessID)
+		grants := s.ep.coord.SnapshotOwnerGrants(ma, s.coordSessID)
 		delete(grants, ch.ChunkIndex)
 		s.stateMu.Lock()
 		delete(s.incomingAttempts, ch.AttemptID)
@@ -1442,9 +1484,6 @@ func (s *endpointSession) handleChunk(ctx context.Context, ch ChunkHeader) error
 	if nextGrant != nil {
 		return s.sendRangeGrant(ctx, *nextGrant)
 	}
-
-	// All remaining chunks are leased to a co-participating session; wait for its completion if needed.
-	s.watchSharedAttemptCompletion(ctx, ma)
 	return nil
 }
 
@@ -1526,6 +1565,9 @@ func (s *endpointSession) handleAck(f AckFrame) error {
 	s.stateMu.Lock()
 	peerID := s.peerHello.EndpointID
 	_, scopeAuthorized := s.scopeSet[f.Key.ExchangeScope]
+	if !scopeAuthorized {
+		_, scopeAuthorized = s.scopeSet[BlindCourierScope]
+	}
 	expRef, hasPendingOffer := s.pendingOutcomes[canon]
 	s.stateMu.Unlock()
 

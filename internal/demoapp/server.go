@@ -177,21 +177,32 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 		refusals: make(map[string]OutboxRefusalInfo),
 	}
 
+	scopeResolver := cfg.ScopeResolver
+	if scopeResolver == nil {
+		scopeResolver = func(principal umaispool.Principal, peerID string) ([]string, error) {
+			if principal.RelayOnly {
+				// Carriage-only demo subjects carry encrypted traffic without plaintext UI access.
+				return umaispool.BlindCourierScopeResolver(principal, peerID)
+			}
+			return umaispool.SharedSubjectScopeResolver(principal, peerID)
+		}
+	}
+
 	spoolHandler, err := umaispool.NewHandler(umaispool.HandlerConfig{
-		Storage:     storage,
-		RoutePrefix: "/api",
-		ListenAddr:  cfg.ListenAddr,
+		Storage:          storage,
+		AppScopeResolver: scopeResolver,
+		RoutePrefix:      "/api",
+		ListenAddr:       cfg.ListenAddr,
 		Relay: &umaispool.RelayConfig{
-			MTLS:                  mtlsCfg,
-			FixedTLSRole:          fixedRole,
-			Limits:                limits,
-			RequireSignedMessages: true,
-			ScopeResolver:         cfg.ScopeResolver,
-			Pools:                 cfg.RelayPools,
-			OutboxScanInterval:    cfg.OutboxScanInterval,
-			PollTimeout:           cfg.RelayPollTimeout,
-			MaxRelayFrameBytes:    cfg.MaxRelayFrameBytes,
-			OnRefusal:             s.recordRefusal,
+			MTLS:               mtlsCfg,
+			FixedTLSRole:       fixedRole,
+			Limits:             limits,
+			ScopeResolver:      scopeResolver,
+			AdmissionPolicy:    cfg.AdmissionPolicy,
+			OutboxScanInterval: cfg.OutboxScanInterval,
+			PollTimeout:        cfg.RelayPollTimeout,
+			MaxRelayFrameBytes: cfg.MaxRelayFrameBytes,
+			OnRefusal:          s.recordRefusal,
 			OnAccepted: func(key umaispool.ScopedKey, _ [32]byte) {
 				log.Printf("[%s] Accepted incoming message %s from %s", cfg.AppName, key.MessageID, key.SenderID)
 			},
@@ -470,7 +481,7 @@ func (s *Server) authorizedScopesForSession(sessionID string, sess *Session) map
 	}
 	resolver := s.cfg.ScopeResolver
 	if resolver == nil {
-		resolver = umaispool.DefaultUserScopeResolver
+		resolver = umaispool.SharedSubjectScopeResolver
 	}
 	scopes, err := resolver(principal, s.storage.PeerIdentity())
 	if err != nil || len(scopes) == 0 {
@@ -927,7 +938,7 @@ func (s *Server) handleDeleteOutbox(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal storage error"})
 		return
 	}
-	if err := s.storage.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: matched.ScopedKey(), DescriptorRef: ref}}, false); err != nil {
+	if err := s.storage.CancelOutboxScoped(matched.ScopedKey(), ref); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to remove outbox message"})
 		return
 	}

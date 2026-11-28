@@ -152,10 +152,16 @@ func SignDescriptor(priv ed25519.PrivateKey, canonicalDescBytes []byte) (string,
 	return hex.EncodeToString(sig), nil
 }
 
-// VerifyDescriptor verifies a standalone Ed25519 object signature against expected sender/receiver identities
-// and canonical descriptor bytes, requiring non-null 32-byte SHA-256 digests on every part.
-func VerifyDescriptor(pub ed25519.PublicKey, expectedSenderID, expectedReceiverID string, canonicalDescBytes []byte, sigHex string) error {
-	if len(pub) != ed25519.PublicKeySize {
+// VerifyDescriptorAny verifies a standalone Ed25519 object signature against any configured peer public key
+// (supporting zero-downtime key rotation with [newPublicKey, retiringPublicKey]).
+func VerifyDescriptorAny(pubs []ed25519.PublicKey, expectedSenderID, expectedReceiverID string, canonicalDescBytes []byte, sigHex string) error {
+	validKeys := make([]ed25519.PublicKey, 0, len(pubs))
+	for _, pub := range pubs {
+		if len(pub) == ed25519.PublicKeySize {
+			validKeys = append(validKeys, pub)
+		}
+	}
+	if len(validKeys) == 0 {
 		return ErrSigningNotConfigured
 	}
 	if err := ValidateEndpointIdentity(expectedSenderID); err != nil {
@@ -185,14 +191,22 @@ func VerifyDescriptor(pub ed25519.PublicKey, expectedSenderID, expectedReceiverI
 	msg := make([]byte, 0, len(descriptorSigDomainPrefix)+len(ref))
 	msg = append(msg, descriptorSigDomainPrefix...)
 	msg = append(msg, ref[:]...)
-	if !ed25519.Verify(pub, msg, sigBytes) {
-		return ErrInvalidSignature
+	for _, pub := range validKeys {
+		if ed25519.Verify(pub, msg, sigBytes) {
+			return nil
+		}
 	}
-	return nil
+	return ErrInvalidSignature
 }
 
-// SignDescriptorReceipt signs an optional standalone Ed25519 acceptance receipt ("UMAI-ACK-V2\x00" || descriptorRef)
-// binding durable receiver acceptance directly to the immutable descriptor reference (even when no object signature was used).
+// VerifyDescriptor verifies a standalone Ed25519 object signature against expected sender/receiver identities
+// and canonical descriptor bytes, requiring non-null 32-byte SHA-256 digests on every part.
+func VerifyDescriptor(pub ed25519.PublicKey, expectedSenderID, expectedReceiverID string, canonicalDescBytes []byte, sigHex string) error {
+	return VerifyDescriptorAny([]ed25519.PublicKey{pub}, expectedSenderID, expectedReceiverID, canonicalDescBytes, sigHex)
+}
+
+// SignDescriptorReceipt signs a standalone Ed25519 acceptance receipt ("UMAI-ACK-V2\x00" || descriptorRef)
+// binding durable receiver acceptance directly to the immutable descriptor reference.
 func SignDescriptorReceipt(priv ed25519.PrivateKey, descriptorRef [32]byte) (string, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return "", ErrSigningNotConfigured
@@ -204,10 +218,16 @@ func SignDescriptorReceipt(priv ed25519.PrivateKey, descriptorRef [32]byte) (str
 	return hex.EncodeToString(sig), nil
 }
 
-// VerifyDescriptorReceipt verifies a standalone Ed25519 acceptance receipt against the receiver's public key
-// and the expected 32-byte DescriptorRef.
-func VerifyDescriptorReceipt(receiverPub ed25519.PublicKey, expectedDescriptorRef [32]byte, receiptHex string) error {
-	if len(receiverPub) != ed25519.PublicKeySize {
+// VerifyDescriptorReceiptAny verifies a standalone Ed25519 acceptance receipt against any configured receiver public key
+// (supporting zero-downtime key rotation).
+func VerifyDescriptorReceiptAny(receiverPubs []ed25519.PublicKey, expectedDescriptorRef [32]byte, receiptHex string) error {
+	validKeys := make([]ed25519.PublicKey, 0, len(receiverPubs))
+	for _, pub := range receiverPubs {
+		if len(pub) == ed25519.PublicKeySize {
+			validKeys = append(validKeys, pub)
+		}
+	}
+	if len(validKeys) == 0 {
 		return ErrSigningNotConfigured
 	}
 	if strings.TrimSpace(receiptHex) == "" {
@@ -220,8 +240,16 @@ func VerifyDescriptorReceipt(receiverPub ed25519.PublicKey, expectedDescriptorRe
 	msg := make([]byte, 0, len(receiptSigDomainPrefix)+len(expectedDescriptorRef))
 	msg = append(msg, receiptSigDomainPrefix...)
 	msg = append(msg, expectedDescriptorRef[:]...)
-	if !ed25519.Verify(receiverPub, msg, recBytes) {
-		return ErrInvalidReceipt
+	for _, pub := range validKeys {
+		if ed25519.Verify(pub, msg, recBytes) {
+			return nil
+		}
 	}
-	return nil
+	return ErrInvalidReceipt
+}
+
+// VerifyDescriptorReceipt verifies a standalone Ed25519 acceptance receipt against the receiver's public key
+// and the expected 32-byte DescriptorRef.
+func VerifyDescriptorReceipt(receiverPub ed25519.PublicKey, expectedDescriptorRef [32]byte, receiptHex string) error {
+	return VerifyDescriptorReceiptAny([]ed25519.PublicKey{receiverPub}, expectedDescriptorRef, receiptHex)
 }

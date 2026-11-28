@@ -79,7 +79,6 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		receiverID      string
 		signingKeyFile  string
 		signingKeyEnv   string
-		allowUnsigned   bool
 	)
 
 	defaultScope := os.Getenv("UMAI_EXCHANGE_SCOPE")
@@ -103,7 +102,6 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&receiverID, "receiver", os.Getenv("UMAI_PEER_IDENTITY"), "Intended peer receiver identity (or UMAI_PEER_IDENTITY)")
 	fs.StringVar(&signingKeyFile, "signing-key-file", "", "Path to file containing hex-encoded Ed25519 private key")
 	fs.StringVar(&signingKeyEnv, "signing-key-env", "UMAI_SIGNING_PRIVATE_KEY", "Environment variable containing hex-encoded Ed25519 private key")
-	fs.BoolVar(&allowUnsigned, "unsigned", false, "Publish without a standalone Ed25519 object signature")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -196,30 +194,27 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		payloadSrc = payloadSrc.WithDisplayName(payloadName)
 	}
 
-	var signing *umaispool.SigningConfig
-	if !allowUnsigned {
-		var privHex string
-		if signingKeyFile != "" {
-			b, err := os.ReadFile(signingKeyFile)
-			if err != nil {
-				fmt.Fprintf(stderr, "umai-spool publish: reading signing key file: %v\n", err)
-				return 1
-			}
-			privHex = strings.TrimSpace(string(b))
-		} else if signingKeyEnv != "" {
-			privHex = strings.TrimSpace(os.Getenv(signingKeyEnv))
-		}
-		_, privKey, err := umaispool.ParsePrivateKey(privHex)
+	var privHex string
+	if signingKeyFile != "" {
+		b, err := os.ReadFile(signingKeyFile)
 		if err != nil {
-			fmt.Fprintf(stderr, "umai-spool publish: signing key error (set %s, pass -signing-key-file, or pass -unsigned): %v\n", signingKeyEnv, err)
-			return 2
+			fmt.Fprintf(stderr, "umai-spool publish: reading signing key file: %v\n", err)
+			return 1
 		}
-		signing = &umaispool.SigningConfig{
-			LocalIdentity: senderID,
-			PeerIdentity:  receiverID,
-			ExchangeScope: exchangeScope,
-			PrivateKey:    privKey,
-		}
+		privHex = strings.TrimSpace(string(b))
+	} else if signingKeyEnv != "" {
+		privHex = strings.TrimSpace(os.Getenv(signingKeyEnv))
+	}
+	_, privKey, err := umaispool.ParsePrivateKey(privHex)
+	if err != nil {
+		fmt.Fprintf(stderr, "umai-spool publish: signing key error (set %s or pass -signing-key-file): %v\n", signingKeyEnv, err)
+		return 2
+	}
+	signing := &umaispool.SigningConfig{
+		LocalIdentity: senderID,
+		PeerIdentity:  receiverID,
+		ExchangeScope: exchangeScope,
+		PrivateKey:    privKey,
 	}
 
 	typeMap := make(map[string]string, len(attachTypes))
@@ -294,7 +289,6 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		MaxPayloadSize:    maxPayloadBytes,
 		MaxAttachmentSize: maxAttachBytes,
 		Signing:           signing,
-		AllowUnsigned:     allowUnsigned,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "umai-spool publish: %v\n", err)

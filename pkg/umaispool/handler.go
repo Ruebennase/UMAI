@@ -47,23 +47,23 @@ type Authorizer func(r *http.Request, op Operation) (Principal, error)
 type HandlerConfig struct {
 	Storage              *Storage
 	Authorizer           Authorizer
+	AppScopeResolver     ScopeResolverFunc // Optional explicit scope resolver for plaintext outbox/inbox routes when Relay is nil
 	RoutePrefix          string
 	ListenAddr           string
 	AllowedServerOrigins []string
-	AllowUnsigned        bool
 	Relay                *RelayConfig
 }
 
 // Handler exposes own-origin read-only spool inspection and live mTLS 1.3 relay HTTP endpoints.
 type Handler struct {
-	storage       *Storage
-	authorizer    Authorizer
-	routePrefix   string
-	listenAddr    string
-	allowedOrigin []string
-	allowUnsigned bool
-	relay         *RelayManager
-	mux           *http.ServeMux
+	storage          *Storage
+	authorizer       Authorizer
+	appScopeResolver ScopeResolverFunc
+	routePrefix      string
+	listenAddr       string
+	allowedOrigin    []string
+	relay            *RelayManager
+	mux              *http.ServeMux
 }
 
 // NewHandler validates configuration and returns a ready-to-mount HTTP spool/relay Handler.
@@ -74,7 +74,7 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 	if cfg.Authorizer == nil {
 		return nil, ErrMissingAuthorizer
 	}
-	if cfg.Storage != nil && !cfg.AllowUnsigned && cfg.Relay == nil && !cfg.Storage.HasSigningConfig() {
+	if cfg.Storage != nil && !cfg.Storage.HasSigningConfig() {
 		return nil, ErrSigningNotConfigured
 	}
 
@@ -98,14 +98,14 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 	}
 
 	h := &Handler{
-		storage:       cfg.Storage,
-		authorizer:    cfg.Authorizer,
-		routePrefix:   prefix,
-		listenAddr:    strings.TrimSpace(cfg.ListenAddr),
-		allowedOrigin: allowed,
-		allowUnsigned: cfg.AllowUnsigned,
-		relay:         rm,
-		mux:           http.NewServeMux(),
+		storage:          cfg.Storage,
+		authorizer:       cfg.Authorizer,
+		appScopeResolver: cfg.AppScopeResolver,
+		routePrefix:      prefix,
+		listenAddr:       strings.TrimSpace(cfg.ListenAddr),
+		allowedOrigin:    allowed,
+		relay:            rm,
+		mux:              http.NewServeMux(),
 	}
 	h.RegisterRoutes(h.mux)
 	return h, nil
@@ -296,18 +296,44 @@ func (h *Handler) isSameServerOrigin(origin string, r *http.Request) bool {
 // Outbox & Inbox Scope Filtering Helpers
 // -----------------------------------------------------------------------------
 
+// appScopeFilter resolves the authorized exchangeScope set for plaintext outbox/inbox inspection routes.
+// Fails closed with ErrForbidden if no explicit scopes or resolver are configured (never fails open).
 func (h *Handler) appScopeFilter(principal Principal) (map[string]struct{}, error) {
+	if principal.RelayOnly {
+		return nil, ErrForbidden
+	}
 	if len(principal.AllowedScopes) > 0 {
 		set := make(map[string]struct{}, len(principal.AllowedScopes))
 		for _, sc := range principal.AllowedScopes {
+			if err := ValidateExchangeScope(sc); err != nil {
+				return nil, ErrForbidden
+			}
+			set[sc] = struct{}{}
+		}
+		return set, nil
+	}
+	if h.appScopeResolver != nil {
+		peerID := ""
+		if h.storage != nil {
+			peerID = h.storage.PeerIdentity()
+		}
+		scopes, err := h.appScopeResolver(principal, peerID)
+		if err != nil || len(scopes) == 0 {
+			return nil, ErrForbidden
+		}
+		set := make(map[string]struct{}, len(scopes))
+		for _, sc := range scopes {
+			if err := ValidateExchangeScope(sc); err != nil {
+				return nil, ErrForbidden
+			}
 			set[sc] = struct{}{}
 		}
 		return set, nil
 	}
 	if h.relay != nil {
 		scopes, err := h.relay.resolveScopesForPrincipal(principal)
-		if err != nil {
-			return nil, err
+		if err != nil || len(scopes) == 0 {
+			return nil, ErrForbidden
 		}
 		set := make(map[string]struct{}, len(scopes))
 		for _, sc := range scopes {
@@ -315,16 +341,21 @@ func (h *Handler) appScopeFilter(principal Principal) (map[string]struct{}, erro
 		}
 		return set, nil
 	}
-	return nil, nil
+	return nil, ErrForbidden
+}
+
+func scopeSetAllows(scopeSet map[string]struct{}, scope string) bool {
+	if _, ok := scopeSet[scope]; ok {
+		return true
+	}
+	_, wild := scopeSet[BlindCourierScope]
+	return wild
 }
 
 func (h *Handler) findScopedOutboxMsg(id string, principal Principal) (*Message, error) {
 	scopeSet, err := h.appScopeFilter(principal)
 	if err != nil {
 		return nil, ErrForbidden
-	}
-	if scopeSet == nil {
-		return h.storage.GetOutboxMessage(id)
 	}
 	cleanID, err := SanitizeID(id)
 	if err != nil {
@@ -337,7 +368,7 @@ func (h *Handler) findScopedOutboxMsg(id string, principal Principal) (*Message,
 	foundUnauthorized := false
 	for _, m := range all {
 		if m.ID == cleanID {
-			if _, ok := scopeSet[m.ExchangeScope]; ok {
+			if scopeSetAllows(scopeSet, m.ExchangeScope) {
 				return m, nil
 			}
 			foundUnauthorized = true
@@ -354,9 +385,6 @@ func (h *Handler) findScopedInboxMsg(id string, principal Principal) (*Message, 
 	if err != nil {
 		return nil, ErrForbidden
 	}
-	if scopeSet == nil {
-		return h.storage.GetInboxMessage(id)
-	}
 	cleanID, err := SanitizeID(id)
 	if err != nil {
 		return nil, err
@@ -368,7 +396,7 @@ func (h *Handler) findScopedInboxMsg(id string, principal Principal) (*Message, 
 	foundUnauthorized := false
 	for _, m := range all {
 		if m.ID == cleanID {
-			if _, ok := scopeSet[m.ExchangeScope]; ok {
+			if scopeSetAllows(scopeSet, m.ExchangeScope) {
 				return m, nil
 			}
 			foundUnauthorized = true
@@ -395,19 +423,13 @@ func (h *Handler) handleListOutbox(w http.ResponseWriter, _ *http.Request, princ
 		writeSpoolError(w, err)
 		return
 	}
-	if scopeSet != nil {
-		filtered := make([]*Message, 0, len(msgs))
-		for _, m := range msgs {
-			if _, ok := scopeSet[m.ExchangeScope]; ok {
-				filtered = append(filtered, m)
-			}
+	filtered := make([]*Message, 0, len(msgs))
+	for _, m := range msgs {
+		if scopeSetAllows(scopeSet, m.ExchangeScope) {
+			filtered = append(filtered, m)
 		}
-		msgs = filtered
 	}
-	if msgs == nil {
-		msgs = []*Message{}
-	}
-	writeJSON(w, http.StatusOK, msgs)
+	writeJSON(w, http.StatusOK, filtered)
 }
 
 func (h *Handler) handleGetOutboxMessage(w http.ResponseWriter, r *http.Request, principal Principal) {
@@ -513,19 +535,13 @@ func (h *Handler) handleListInbox(w http.ResponseWriter, _ *http.Request, princi
 		writeSpoolError(w, err)
 		return
 	}
-	if scopeSet != nil {
-		filtered := make([]*Message, 0, len(msgs))
-		for _, m := range msgs {
-			if _, ok := scopeSet[m.ExchangeScope]; ok {
-				filtered = append(filtered, m)
-			}
+	filtered := make([]*Message, 0, len(msgs))
+	for _, m := range msgs {
+		if scopeSetAllows(scopeSet, m.ExchangeScope) {
+			filtered = append(filtered, m)
 		}
-		msgs = filtered
 	}
-	if msgs == nil {
-		msgs = []*Message{}
-	}
-	writeJSON(w, http.StatusOK, msgs)
+	writeJSON(w, http.StatusOK, filtered)
 }
 
 func (h *Handler) handleGetInboxMessage(w http.ResponseWriter, r *http.Request, principal Principal) {

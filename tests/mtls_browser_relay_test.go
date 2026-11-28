@@ -82,8 +82,24 @@ func TestMTLS13_FixtureP256_Roles_PeerIdentity_Revocation_And_ZeroDataOnFail(t *
 	}
 
 	// 1a. Successful mTLS 1.3 handshake (Host B = tls.Client, Embedded A = tls.Server) + Embedded sends first UMAI message!
+	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
+	pubB, privB, _ := ed25519.GenerateKey(rand.Reader)
 	storeA, _ := umaispool.NewStorage(t.TempDir(), 16<<20)
+	_ = storeA.SetSigningConfig(umaispool.SigningConfig{
+		LocalIdentity: "app-a",
+		PeerIdentity:  "app-b",
+		ExchangeScope: "user:alice",
+		PrivateKey:    privA,
+		PeerPublicKey: pubB,
+	})
 	storeB, _ := umaispool.NewStorage(t.TempDir(), 16<<20)
+	_ = storeB.SetSigningConfig(umaispool.SigningConfig{
+		LocalIdentity: "app-b",
+		PeerIdentity:  "app-a",
+		ExchangeScope: "user:alice",
+		PrivateKey:    privB,
+		PeerPublicKey: pubA,
+	})
 
 	// Embedded A publishes the first message (proving TLS role is independent of who sends first UMAI message!)
 	msgFromEmb, err := storeA.CreateOutbox(umaispool.OutboxRequest{
@@ -447,20 +463,24 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 
 	var acceptedOnBCh = make(chan umaispool.ScopedKey, 16)
 
+	scopeResolver := func(p umaispool.Principal, _ string) ([]string, error) {
+		if p.Subject == "carrier-pool" {
+			return []string{"user:bill"}, nil
+		}
+		return umaispool.SharedSubjectScopeResolver(p, "")
+	}
+
 	handlerA, err := umaispool.NewHandler(umaispool.HandlerConfig{
 		Storage:     storeA,
 		RoutePrefix: "/api",
 		Authorizer:  authFn,
 		Relay: &umaispool.RelayConfig{
-			MTLS:                  mtlsA,
-			FixedTLSRole:          umaispool.TLSRoleEmbedded,
-			Limits:                singleChunkLim,
-			RequireSignedMessages: true,
-			PollTimeout:           80 * time.Millisecond,
-			OutboxScanInterval:    200 * time.Millisecond, // Shared periodic scan
-			Pools: map[string]umaispool.PoolGrant{
-				"carrier-pool": {PeerIdentity: "app-b", AllowedScopes: []string{"user:bill"}},
-			},
+			MTLS:               mtlsA,
+			FixedTLSRole:       umaispool.TLSRoleEmbedded,
+			Limits:             singleChunkLim,
+			ScopeResolver:      scopeResolver,
+			PollTimeout:        80 * time.Millisecond,
+			OutboxScanInterval: 200 * time.Millisecond, // Shared periodic scan
 		},
 	})
 	if err != nil {
@@ -473,15 +493,12 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 		RoutePrefix: "/api",
 		Authorizer:  authFn,
 		Relay: &umaispool.RelayConfig{
-			MTLS:                  mtlsB,
-			FixedTLSRole:          umaispool.TLSRoleHost,
-			Limits:                singleChunkLim,
-			RequireSignedMessages: true,
-			PollTimeout:           80 * time.Millisecond,
-			OutboxScanInterval:    200 * time.Millisecond,
-			Pools: map[string]umaispool.PoolGrant{
-				"carrier-pool": {PeerIdentity: "app-a", AllowedScopes: []string{"user:bill"}},
-			},
+			MTLS:               mtlsB,
+			FixedTLSRole:       umaispool.TLSRoleHost,
+			Limits:             singleChunkLim,
+			ScopeResolver:      scopeResolver,
+			PollTimeout:        80 * time.Millisecond,
+			OutboxScanInterval: 200 * time.Millisecond,
 			OnAccepted: func(k umaispool.ScopedKey, _ [32]byte) {
 				select {
 				case acceptedOnBCh <- k:
@@ -766,7 +783,7 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 	if err != nil {
 		t.Fatalf("CreateOutbox billMsg3: %v", err)
 	}
-	if _, err := storeB.AcceptDescriptorMessage(billMsg3.DescriptorBytes, []io.Reader{bytes.NewReader([]byte("already-committed-before-crash"))}, billMsg3.Signature, true); err != nil {
+	if _, err := storeB.AcceptDescriptorMessage(billMsg3.DescriptorBytes, []io.Reader{bytes.NewReader([]byte("already-committed-before-crash"))}, billMsg3.Signature); err != nil {
 		t.Fatalf("pre-commit billMsg3 on B: %v", err)
 	}
 	// Delete inbox content on B before Session 2 connects (proving acceptance history survives inbox deletion over mTLS too!).

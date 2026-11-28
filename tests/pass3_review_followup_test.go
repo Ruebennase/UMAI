@@ -22,15 +22,15 @@ import (
 )
 
 // -----------------------------------------------------------------------------
-// Follow-up Point 1: Expired chunk lease MUST NOT be silently revived without a fresh GET
+// Follow-up Point 1: Stalled owner evicted after OwnerIdleTimeout cannot silently write late chunks
 // -----------------------------------------------------------------------------
 
 func TestReviewFollowup_1_ExpiredChunkLeaseCannotBeRevivedWithoutFreshGET(t *testing.T) {
 	sink := newCustomRecSink(false, 0)
 	coord := umaispool.NewAttemptCoordinator(umaispool.CoordinatorConfig{
-		Sink:          sink,
-		LeaseDuration: 40 * time.Millisecond,
-		AttemptTTL:    5 * time.Second,
+		Sink:             sink,
+		OwnerIdleTimeout: 40 * time.Millisecond,
+		AttemptTTL:       5 * time.Second,
 	})
 
 	body := bytes.Repeat([]byte("EXPIRED-LEASE-CHECK!"), 2048) // 40 KiB
@@ -49,20 +49,21 @@ func TestReviewFollowup_1_ExpiredChunkLeaseCannotBeRevivedWithoutFreshGET(t *tes
 
 	sess1 := coord.AllocateSessionID()
 	chunkSize := uint64(32 * 1024) // 2 chunks
-	ma, grant1, _, err := coord.AcquireOrJoinOffer(sess1, rawDesc, desc, descRef, chunkSize, chunkSize, 1)
+	ma, grant1, _, err := coord.AcquireOrResumeOffer(sess1, rawDesc, desc, descRef, chunkSize, chunkSize, 1)
 	if err != nil || grant1 == nil || grant1.StartChunkIdx != 0 {
-		t.Fatalf("AcquireOrJoinOffer: grant=%+v err=%v", grant1, err)
+		t.Fatalf("AcquireOrResumeOffer: grant=%+v err=%v", grant1, err)
 	}
-	if _, _, _, err := coord.RecordPut(ma, sess1, umaispool.PutFrame{
-		DescriptorRef: descRef,
-		AttemptID:     grant1.AttemptID,
-		TotalChunks:   grant1.TotalChunks,
-	}, nil, false); err != nil {
+	if _, _, err := coord.RecordPut(ma, sess1, umaispool.PutFrame{
+		DescriptorRef:   descRef,
+		AttemptID:       grant1.AttemptID,
+		TotalChunks:     grant1.TotalChunks,
+		ObjectSignature: make([]byte, ed25519.SignatureSize),
+	}, func(umaispool.SinkAttempt, string) error { return nil }); err != nil {
 		t.Fatalf("RecordPut: %v", err)
 	}
 
-	// Let sess1's lease expire BEFORE chunk 0 begins streaming, and run SweepExpired() so the lease
-	// is removed while chunk 0 remains incomplete and NOT assigned to any other session!
+	// Let sess1 stall past OwnerIdleTimeout BEFORE chunk 0 begins streaming, and run SweepExpired()
+	// so idle ownership is revoked while chunk 0 remains incomplete!
 	time.Sleep(60 * time.Millisecond)
 	coord.SweepExpired()
 
@@ -73,52 +74,53 @@ func TestReviewFollowup_1_ExpiredChunkLeaseCannotBeRevivedWithoutFreshGET(t *tes
 		ChunkIndex:    0,
 		ChunkByteLen:  len0,
 	}, bytes.NewReader(body[:len0]), 1); !errors.Is(err, umaispool.ErrWireProtocol) {
-		t.Fatalf("expected ErrWireProtocol when chunk arrives after lease expiry without fresh GET, got %v", err)
+		t.Fatalf("expected ErrWireProtocol when chunk arrives after idle eviction without fresh GET, got %v", err)
 	}
 	if sink.writeChunkCalls.Load() != 0 {
-		t.Fatalf("expired chunk MUST NOT reach SinkAttempt.WriteChunk (calls=%d)", sink.writeChunkCalls.Load())
+		t.Fatalf("evicted owner chunk MUST NOT reach SinkAttempt.WriteChunk (calls=%d)", sink.writeChunkCalls.Load())
 	}
 
-	// Even WITHOUT calling SweepExpired() first, a chunk arriving strictly past expiresAt must also fail closed!
-	_, grantFresh, _, err := coord.AcquireOrJoinOffer(sess1, rawDesc, desc, descRef, chunkSize, chunkSize, 1)
+	// Even WITHOUT calling SweepExpired() first, a chunk arriving past OwnerIdleTimeout must fail closed!
+	_, grantFresh, _, err := coord.AcquireOrResumeOffer(sess1, rawDesc, desc, descRef, chunkSize, chunkSize, 1)
 	if err != nil || grantFresh == nil || grantFresh.StartChunkIdx != 0 {
-		t.Fatalf("fresh GET after expiry failed: grant=%+v err=%v", grantFresh, err)
+		t.Fatalf("fresh GET after eviction failed: grant=%+v err=%v", grantFresh, err)
 	}
-	time.Sleep(60 * time.Millisecond) // Expire again without calling SweepExpired()!
+	time.Sleep(60 * time.Millisecond) // Stall past OwnerIdleTimeout without SweepExpired()!
 	if _, _, _, err := coord.WriteAndAdvanceChunk(ma, sess1, umaispool.ChunkHeader{
 		DescriptorRef: descRef,
 		AttemptID:     grantFresh.AttemptID,
 		ChunkIndex:    0,
 		ChunkByteLen:  len0,
 	}, bytes.NewReader(body[:len0]), 1); !errors.Is(err, umaispool.ErrWireProtocol) {
-		t.Fatalf("expected ErrWireProtocol when chunk arrives past expiresAt before sweep, got %v", err)
+		t.Fatalf("expected ErrWireProtocol when chunk arrives past OwnerIdleTimeout before sweep, got %v", err)
 	}
 	if sink.writeChunkCalls.Load() != 0 {
-		t.Fatalf("unreclaimed expired chunk MUST NOT reach SinkAttempt.WriteChunk (calls=%d)", sink.writeChunkCalls.Load())
+		t.Fatalf("stalled owner chunk MUST NOT reach SinkAttempt.WriteChunk (calls=%d)", sink.writeChunkCalls.Load())
 	}
 
-	// Obtain a fresh GET and immediately deliver both chunks within LeaseDuration -> succeeds and commits!
-	_, grantOK, _, err := coord.AcquireOrJoinOffer(sess1, rawDesc, desc, descRef, chunkSize, chunkSize, 2)
+	// A second session (sess2) evicts the stalled owner and completes both chunks cleanly!
+	sess2 := coord.AllocateSessionID()
+	_, grantOK, _, err := coord.AcquireOrResumeOffer(sess2, rawDesc, desc, descRef, chunkSize, chunkSize, 2)
 	if err != nil || grantOK == nil || grantOK.StartChunkIdx != 0 || grantOK.ChunkCount != 2 {
-		t.Fatalf("fresh GET for completion failed: grant=%+v err=%v", grantOK, err)
+		t.Fatalf("sess2 resume after stalled owner failed: grant=%+v err=%v", grantOK, err)
 	}
-	if _, _, _, err := coord.WriteAndAdvanceChunk(ma, sess1, umaispool.ChunkHeader{
+	if _, _, _, err := coord.WriteAndAdvanceChunk(ma, sess2, umaispool.ChunkHeader{
 		DescriptorRef: descRef,
 		AttemptID:     grantOK.AttemptID,
 		ChunkIndex:    0,
 		ChunkByteLen:  len0,
 	}, bytes.NewReader(body[:len0]), 2); err != nil {
-		t.Fatalf("write chunk 0 with fresh lease: %v", err)
+		t.Fatalf("write chunk 0 with fresh owner: %v", err)
 	}
 	_, len1, _ := umaispool.ExpectedChunkRange(desc.TotalContentBytes, chunkSize, 1)
-	_, shouldCommit, _, err := coord.WriteAndAdvanceChunk(ma, sess1, umaispool.ChunkHeader{
+	_, shouldCommit, _, err := coord.WriteAndAdvanceChunk(ma, sess2, umaispool.ChunkHeader{
 		DescriptorRef: descRef,
 		AttemptID:     grantOK.AttemptID,
 		ChunkIndex:    1,
 		ChunkByteLen:  len1,
 	}, bytes.NewReader(body[chunkSize:chunkSize+len1]), 2)
 	if err != nil || !shouldCommit {
-		t.Fatalf("write chunk 1 with fresh lease: shouldCommit=%v err=%v", shouldCommit, err)
+		t.Fatalf("write chunk 1 with fresh owner: shouldCommit=%v err=%v", shouldCommit, err)
 	}
 	if _, err := coord.FinalizeCommit(ma); err != nil {
 		t.Fatalf("FinalizeCommit: %v", err)
@@ -134,18 +136,18 @@ type countingBeginSink struct {
 	beginCalls atomic.Int32
 }
 
-func (s *countingBeginSink) BeginAttempt(attemptID [16]byte, rawDesc []byte, chunkSize uint64, sigHex string, requireSig bool) (umaispool.SinkAttempt, error) {
+func (s *countingBeginSink) BeginAttempt(attemptID [16]byte, rawDesc []byte, chunkSize uint64, sigHex string) (umaispool.SinkAttempt, error) {
 	s.beginCalls.Add(1)
-	return s.customRecSink.BeginAttempt(attemptID, rawDesc, chunkSize, sigHex, requireSig)
+	return s.customRecSink.BeginAttempt(attemptID, rawDesc, chunkSize, sigHex)
 }
 
 func TestReviewFollowup_2_ReOfferDuringInFlightFinalizerAndAbort_SingleAttemptAndCommit(t *testing.T) {
 	baseSink := newCustomRecSink(false, 80*time.Millisecond) // Hold Commit() open for 80ms
 	sink := &countingBeginSink{customRecSink: baseSink}
 	coord := umaispool.NewAttemptCoordinator(umaispool.CoordinatorConfig{
-		Sink:          sink,
-		LeaseDuration: 5 * time.Second,
-		AttemptTTL:    30 * time.Second,
+		Sink:             sink,
+		OwnerIdleTimeout: 5 * time.Second,
+		AttemptTTL:       30 * time.Second,
 	})
 
 	desc := umaispool.Descriptor{
@@ -161,15 +163,16 @@ func TestReviewFollowup_2_ReOfferDuringInFlightFinalizerAndAbort_SingleAttemptAn
 	descRef, _ := umaispool.ComputeDescriptorRef(rawDesc)
 
 	sess1 := coord.AllocateSessionID()
-	ma1, grant1, _, err := coord.AcquireOrJoinOffer(sess1, rawDesc, desc, descRef, 4<<20, 4<<20, 1)
+	ma1, grant1, _, err := coord.AcquireOrResumeOffer(sess1, rawDesc, desc, descRef, 4<<20, 4<<20, 1)
 	if err != nil || grant1 == nil {
-		t.Fatalf("AcquireOrJoinOffer sess1: grant=%+v err=%v", grant1, err)
+		t.Fatalf("AcquireOrResumeOffer sess1: grant=%+v err=%v", grant1, err)
 	}
-	shouldFin, _, _, err := coord.RecordPut(ma1, sess1, umaispool.PutFrame{
-		DescriptorRef: descRef,
-		AttemptID:     grant1.AttemptID,
-		TotalChunks:   0,
-	}, nil, false)
+	shouldFin, _, err := coord.RecordPut(ma1, sess1, umaispool.PutFrame{
+		DescriptorRef:   descRef,
+		AttemptID:       grant1.AttemptID,
+		TotalChunks:     0,
+		ObjectSignature: make([]byte, ed25519.SignatureSize),
+	}, func(umaispool.SinkAttempt, string) error { return nil })
 	if err != nil || !shouldFin {
 		t.Fatalf("RecordPut sess1: shouldFin=%v err=%v", shouldFin, err)
 	}
@@ -200,7 +203,7 @@ func TestReviewFollowup_2_ReOfferDuringInFlightFinalizerAndAbort_SingleAttemptAn
 	// Now a brand-new session re-offers the SAME message (even with a smaller peerMaxChunkBytes!)
 	// while ma1 is still finalizing! It MUST attach to ma1 (NOT open a second SinkAttempt!).
 	sess2 := coord.AllocateSessionID()
-	ma2, grant2, already2, err2 := coord.AcquireOrJoinOffer(sess2, rawDesc, desc, descRef, 1<<20, 1<<20, 1)
+	ma2, grant2, already2, err2 := coord.AcquireOrResumeOffer(sess2, rawDesc, desc, descRef, 1<<20, 1<<20, 1)
 	if err2 != nil {
 		t.Fatalf("re-offer AcquireOrJoinOffer during finalization: %v", err2)
 	}
@@ -303,7 +306,7 @@ func TestReviewFollowup_3_RecoveryVerifiesExistingInboxCopyBeforeRemovingCommitt
 	rawDesc, _ := umaispool.EncodeDescriptor(desc)
 	sigHex, _ := umaispool.SignDescriptor(privA, rawDesc)
 
-	if _, err := store1.AcceptDescriptorMessage(rawDesc, []io.Reader{bytes.NewReader(payload), bytes.NewReader(att)}, sigHex, true); err != nil {
+	if _, err := store1.AcceptDescriptorMessage(rawDesc, []io.Reader{bytes.NewReader(payload), bytes.NewReader(att)}, sigHex); err != nil {
 		t.Fatalf("AcceptDescriptorMessage: %v", err)
 	}
 	dirKey, _ := umaispool.ScopedStorageDirKey(desc.ScopedKey())

@@ -86,6 +86,7 @@ func DefaultRetryClass(code OutcomeCode) RetryClass {
 
 var (
 	ErrQuotaUnavailable  = errors.New("receiver staging quota or attempt capacity temporarily unavailable")
+	ErrAttemptBusy       = errors.New("message transfer attempt is currently owned by another active session")
 	ErrAcceptanceUnknown = errors.New("acceptance durability outcome is currently unresolved")
 )
 
@@ -99,7 +100,7 @@ func ClassifyOutcome(err error) OutcomeCode {
 		return OutcomeConflict
 	case errors.Is(err, ErrAcceptanceUnknown):
 		return OutcomeAcceptanceUnknown
-	case errors.Is(err, ErrQuotaUnavailable):
+	case errors.Is(err, ErrQuotaUnavailable), errors.Is(err, ErrAttemptBusy):
 		return OutcomeQuotaUnavailable
 	case errors.Is(err, ErrFileTooLarge), errors.Is(err, ErrDescriptorTooLarge), errors.Is(err, ErrTooManyAttachments):
 		return OutcomeLimitExceeded
@@ -337,18 +338,22 @@ type SinkAttempt interface {
 type MessageSink interface {
 	SinkCapabilities() SinkCapabilities
 	LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupResult, error)
-	BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, sigHex string, requireSignature bool) (SinkAttempt, error)
+	BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, sigHex string) (SinkAttempt, error)
 }
 
 // AdmissionPolicyDecision expresses an application-level pre-transfer admission decision.
+// When Admit is false, setting Retry to RetryAfterBackoff instructs the peer's current session
+// to stop re-offering this descriptor while allowing a later or different session to retry it.
 type AdmissionPolicyDecision struct {
 	Admit           bool
 	Outcome         OutcomeCode
-	MaxMessageBytes uint64 // Optional tighter ceiling (> 0)
+	Retry           RetryClass // Optional; defaults to DefaultRetryClass(Outcome) when 0
+	MaxMessageBytes uint64     // Optional tighter ceiling (> 0)
 }
 
-// AdmissionPolicyFunc allows an endpoint's owner to inspect an offered Descriptor before admitting body bytes.
-type AdmissionPolicyFunc func(desc Descriptor, descRef [32]byte) AdmissionPolicyDecision
+// AdmissionPolicyFunc allows an endpoint's owner to inspect the local session Principal and offered
+// Descriptor before admitting body bytes (e.g. time-of-day caps, per-user filters, or temporary deferrals).
+type AdmissionPolicyFunc func(principal Principal, desc Descriptor, descRef [32]byte) AdmissionPolicyDecision
 
 // RefusalEvent reports a peer's or local admission refusal to callers / UI hooks.
 type RefusalEvent struct {
@@ -385,13 +390,27 @@ type DeliveredMessage struct {
 
 // MemorySinkConfig configures a custom ordered in-memory MessageSink (demonstrating non-spool adoption).
 type MemorySinkConfig struct {
-	LocalIdentity     string
-	PeerIdentity      string
-	ReceiptPrivateKey ed25519.PrivateKey
-	PeerPublicKey     ed25519.PublicKey
-	MaxActiveAttempts int
-	MaxStagingBytes   uint64
-	CommitFaultFn     func(key ScopedKey) error // Optional fault-injection hook returning e.g. ErrAcceptanceUnknown
+	LocalIdentity            string
+	PeerIdentity             string
+	ReceiptPrivateKey        ed25519.PrivateKey
+	PeerPublicKey            ed25519.PublicKey
+	AdditionalPeerPublicKeys []ed25519.PublicKey // Optional extra peer public keys during Ed25519 rotation
+	MaxActiveAttempts        int
+	MaxStagingBytes          uint64
+	CommitFaultFn            func(key ScopedKey) error // Optional fault-injection hook returning e.g. ErrAcceptanceUnknown
+}
+
+func (c MemorySinkConfig) allPeerPublicKeys() []ed25519.PublicKey {
+	keys := make([]ed25519.PublicKey, 0, 1+len(c.AdditionalPeerPublicKeys))
+	if len(c.PeerPublicKey) == ed25519.PublicKeySize {
+		keys = append(keys, c.PeerPublicKey)
+	}
+	for _, k := range c.AdditionalPeerPublicKeys {
+		if len(k) == ed25519.PublicKeySize {
+			keys = append(keys, k)
+		}
+	}
+	return keys
 }
 
 // MemorySink implements MessageSink with ordered contiguous range delivery, private staging,
@@ -518,7 +537,7 @@ func (m *MemorySink) LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupRes
 	return res, nil
 }
 
-func (m *MemorySink) BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, sigHex string, requireSignature bool) (SinkAttempt, error) {
+func (m *MemorySink) BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, sigHex string) (SinkAttempt, error) {
 	desc, err := DecodeDescriptor(canonicalDescBytes)
 	if err != nil {
 		return nil, err
@@ -526,17 +545,21 @@ func (m *MemorySink) BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte,
 	if chunkSize == 0 {
 		return nil, ErrInvalidDescriptor
 	}
+	if !desc.HasAllPartDigests() {
+		return nil, ErrMissingPartDigests
+	}
 	if m.cfg.LocalIdentity != "" && desc.ReceiverID != m.cfg.LocalIdentity {
 		return nil, ErrInvalidSignature
 	}
 	if m.cfg.PeerIdentity != "" && desc.SenderID != m.cfg.PeerIdentity {
 		return nil, ErrInvalidSignature
 	}
-	if requireSignature && len(m.cfg.PeerPublicKey) != ed25519.PublicKeySize {
-		return nil, ErrSigningNotConfigured
-	}
-	if (requireSignature || sigHex != "") && len(m.cfg.PeerPublicKey) == ed25519.PublicKeySize {
-		if err := VerifyDescriptor(m.cfg.PeerPublicKey, desc.SenderID, desc.ReceiverID, canonicalDescBytes, sigHex); err != nil {
+	peerKeys := m.cfg.allPeerPublicKeys()
+	if sigHex != "" {
+		if len(peerKeys) == 0 {
+			return nil, ErrSigningNotConfigured
+		}
+		if err := VerifyDescriptorAny(peerKeys, desc.SenderID, desc.ReceiverID, canonicalDescBytes, sigHex); err != nil {
 			return nil, err
 		}
 	}

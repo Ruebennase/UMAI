@@ -2,6 +2,7 @@ package umaispool
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -41,8 +42,12 @@ func (s *Storage) ListEligible(allowedScopes []string, cursor string, maxCount i
 	if len(allowedScopes) == 0 {
 		return nil, "", nil
 	}
+	allowAllScopes := false
 	scopeSet := make(map[string]struct{}, len(allowedScopes))
 	for _, sc := range allowedScopes {
+		if sc == BlindCourierScope {
+			allowAllScopes = true
+		}
 		scopeSet[sc] = struct{}{}
 	}
 	if maxCount <= 0 {
@@ -74,8 +79,10 @@ func (s *Storage) ListEligible(allowedScopes []string, cursor string, maxCount i
 		if dirName != scopedStorageDirKeyUnchecked(key) {
 			continue
 		}
-		if _, ok := scopeSet[key.ExchangeScope]; !ok {
-			continue
+		if !allowAllScopes {
+			if _, ok := scopeSet[key.ExchangeScope]; !ok {
+				continue
+			}
 		}
 		if s.signingConfigured && (key.SenderID != s.localIdentity || key.ReceiverID != s.peerIdentity) {
 			continue
@@ -226,23 +233,10 @@ func (s *Storage) StreamRange(key ScopedKey, expectedRef [32]byte, offset uint64
 	return nil
 }
 
-// Retire verifies ack against the outbox snapshot's (ScopedKey, DescriptorRef) and optional standalone receipt,
-// retiring the outbox snapshot atomically when verified.
+// Retire verifies ack against the outbox snapshot's (ScopedKey, DescriptorRef) and mandatory
+// Ed25519 acceptance receipt (UMAI-ACK-V2), retiring the outbox snapshot atomically when verified.
 func (s *Storage) Retire(ack AckConfirmation) error {
-	if err := ack.Key.Validate(); err != nil {
-		return err
-	}
-	s.mu.RLock()
-	requireReceipt := false
-	if s.signingConfigured {
-		if _, outMsg, err := s.resolveOutboxScopedLocked(ack.Key); err == nil && outMsg != nil {
-			if strings.TrimSpace(outMsg.Signature) != "" || strings.TrimSpace(ack.AckReceipt) != "" {
-				requireReceipt = true
-			}
-		}
-	}
-	s.mu.RUnlock()
-	return s.AcknowledgeOutbox([]AckConfirmation{ack}, requireReceipt)
+	return s.AcknowledgeOutbox([]AckConfirmation{ack})
 }
 
 // SinkCapabilities reports that the filesystem spool supports random-access staging across part files.
@@ -250,15 +244,18 @@ func (s *Storage) SinkCapabilities() SinkCapabilities {
 	return SinkCapabilities{RequiresOrderedRanges: false}
 }
 
-// BeginAttempt validates canonicalDescBytes, checks per-part limits and optional standalone signatures,
-// reserves staging quota, and initializes private attempt files under .staging/.
-func (s *Storage) BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, sigHex string, requireSignature bool) (SinkAttempt, error) {
+// BeginAttempt validates canonicalDescBytes, checks per-part limits, mandatory part digests and
+// signing configuration, reserves staging quota, and initializes private attempt files under .staging/.
+func (s *Storage) BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, sigHex string) (SinkAttempt, error) {
 	desc, err := DecodeDescriptor(canonicalDescBytes)
 	if err != nil {
 		return nil, err
 	}
 	if chunkSize == 0 {
 		return nil, ErrInvalidDescriptor
+	}
+	if !desc.HasAllPartDigests() {
+		return nil, ErrMissingPartDigests
 	}
 	if s.maxUploadSize > 0 {
 		for _, p := range desc.Parts {
@@ -272,18 +269,18 @@ func (s *Storage) BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, ch
 	signing := s.signingConfigured
 	localID := s.localIdentity
 	peerID := s.peerIdentity
-	peerPub := s.peerPubKey
+	peerPubs := append([]ed25519.PublicKey(nil), s.peerPubKeys...)
 	s.mu.RUnlock()
 
-	if requireSignature && !signing {
+	if !signing || len(peerPubs) == 0 {
 		return nil, ErrSigningNotConfigured
 	}
-	if signing && (desc.SenderID != peerID || desc.ReceiverID != localID) {
+	if desc.SenderID != peerID || desc.ReceiverID != localID {
 		return nil, ErrInvalidSignature
 	}
 	sigTrimmed := strings.TrimSpace(sigHex)
-	if (requireSignature || sigTrimmed != "") && signing {
-		if err := VerifyDescriptor(peerPub, peerID, localID, canonicalDescBytes, sigTrimmed); err != nil {
+	if sigTrimmed != "" {
+		if err := VerifyDescriptorAny(peerPubs, peerID, localID, canonicalDescBytes, sigTrimmed); err != nil {
 			return nil, err
 		}
 	}
@@ -348,39 +345,37 @@ func (s *Storage) BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, ch
 	totalChunks := RequiredChunkCount(desc.TotalContentBytes, chunkSize)
 
 	return &storageAttempt{
-		storage:          s,
-		attemptID:        attemptID,
-		desc:             desc,
-		descBytes:        descCopy,
-		descRef:          descRef,
-		chunkSize:        chunkSize,
-		totalChunks:      totalChunks,
-		sigTrimmed:       sigTrimmed,
-		requireSignature: requireSignature,
-		tmpDir:           tmpDir,
-		partsDir:         partsDir,
-		partOffsets:      partOffsets,
-		received:         make([]bool, totalChunks),
+		storage:     s,
+		attemptID:   attemptID,
+		desc:        desc,
+		descBytes:   descCopy,
+		descRef:     descRef,
+		chunkSize:   chunkSize,
+		totalChunks: totalChunks,
+		sigTrimmed:  sigTrimmed,
+		tmpDir:      tmpDir,
+		partsDir:    partsDir,
+		partOffsets: partOffsets,
+		received:    make([]bool, totalChunks),
 	}, nil
 }
 
 type storageAttempt struct {
-	mu               sync.Mutex
-	storage          *Storage
-	attemptID        [16]byte
-	desc             Descriptor
-	descBytes        []byte
-	descRef          [32]byte
-	chunkSize        uint64
-	totalChunks      uint64
-	sigTrimmed       string
-	requireSignature bool
-	tmpDir           string
-	partsDir         string
-	partOffsets      []uint64
-	received         []bool
-	closed           bool
-	quotaReleased    bool
+	mu            sync.Mutex
+	storage       *Storage
+	attemptID     [16]byte
+	desc          Descriptor
+	descBytes     []byte
+	descRef       [32]byte
+	chunkSize     uint64
+	totalChunks   uint64
+	sigTrimmed    string
+	tmpDir        string
+	partsDir      string
+	partOffsets   []uint64
+	received      []bool
+	closed        bool
+	quotaReleased bool
 }
 
 func (a *storageAttempt) AttemptID() [16]byte     { return a.attemptID }
@@ -674,14 +669,14 @@ func (a *storageAttempt) Commit() (CommitResult, error) {
 	}
 
 	refHex := hex.EncodeToString(a.descRef[:])
-	ackReceipt := ""
-	if signing {
-		var err error
-		ackReceipt, err = SignDescriptorReceipt(ownPriv, a.descRef)
-		if err != nil {
-			_ = os.RemoveAll(a.tmpDir)
-			return CommitResult{}, err
-		}
+	if !signing || len(ownPriv) != ed25519.PrivateKeySize {
+		_ = os.RemoveAll(a.tmpDir)
+		return CommitResult{}, ErrSigningNotConfigured
+	}
+	ackReceipt, err := SignDescriptorReceipt(ownPriv, a.descRef)
+	if err != nil {
+		_ = os.RemoveAll(a.tmpDir)
+		return CommitResult{}, err
 	}
 
 	acceptedAt := time.Now().UTC()
@@ -713,7 +708,7 @@ func (a *storageAttempt) Commit() (CommitResult, error) {
 	key := a.desc.ScopedKey()
 	dirKey := scopedStorageDirKeyUnchecked(key)
 	stagedMsg := buildMessageModel(a.desc, a.descBytes, a.descRef, meta)
-	committed, err := a.storage.commitStagedInboxMessage(key, dirKey, a.tmpDir, stagedMsg, refHex, a.sigTrimmed, a.requireSignature)
+	committed, err := a.storage.commitStagedInboxMessage(key, dirKey, a.tmpDir, stagedMsg, refHex, a.sigTrimmed)
 	if err != nil {
 		return CommitResult{}, err
 	}

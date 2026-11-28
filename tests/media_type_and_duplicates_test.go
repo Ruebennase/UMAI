@@ -100,6 +100,9 @@ func TestMediaTypeValidation_Signing_And_SandboxedDownload(t *testing.T) {
 		Storage:              storeRecv,
 		RoutePrefix:          "/api",
 		AllowedServerOrigins: []string{"https://receiver.example.org"},
+		AppScopeResolver: func(_ umaispool.Principal, _ string) ([]string, error) {
+			return []string{umaispool.DefaultExchangeScope}, nil
+		},
 		Authorizer: func(_ *http.Request, _ umaispool.Operation) (umaispool.Principal, error) {
 			return umaispool.Principal{Subject: "tester"}, nil
 		},

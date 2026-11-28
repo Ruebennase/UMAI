@@ -262,11 +262,11 @@ func TestExternalProducerCLI_Publish_LiveHTTPMTLSRelay_And_PostDeleteRepeatACK(t
 			RoutePrefix: "/umai",
 			ListenAddr:  "127.0.0.1:0",
 			Relay: &umaispool.RelayConfig{
-				MTLS:                  mtls,
-				FixedTLSRole:          role,
-				RequireSignedMessages: true,
-				OutboxScanInterval:    50 * time.Millisecond,
-				PollTimeout:           40 * time.Millisecond,
+				MTLS:               mtls,
+				FixedTLSRole:       role,
+				ScopeResolver:      umaispool.SharedSubjectScopeResolver,
+				OutboxScanInterval: 50 * time.Millisecond,
+				PollTimeout:        40 * time.Millisecond,
 			},
 			Authorizer: func(r *http.Request, _ umaispool.Operation) (umaispool.Principal, error) {
 				u := r.Header.Get("X-Test-User")
@@ -413,7 +413,7 @@ func TestAcceptedLedgerGrowth_And_CommitLatency_ReferenceWorkload(t *testing.T) 
 		}
 
 		t0 := time.Now()
-		if _, err := storeScale.AcceptDescriptorMessage(descBytes, []io.Reader{bytes.NewReader(payload)}, sigHex, true); err != nil {
+		if _, err := storeScale.AcceptDescriptorMessage(descBytes, []io.Reader{bytes.NewReader(payload)}, sigHex); err != nil {
 			t.Fatalf("AcceptDescriptorMessage(%d): %v", i, err)
 		}
 		durations = append(durations, time.Since(t0))
@@ -466,7 +466,7 @@ func TestAcceptedLedgerGrowth_And_CommitLatency_ReferenceWorkload(t *testing.T) 
 		descBytes, _ := umaispool.EncodeDescriptor(desc)
 		sigHex, _ := umaispool.SignDescriptor(privA, descBytes)
 		t0 := time.Now()
-		if _, err := storeFsync.AcceptDescriptorMessage(descBytes, []io.Reader{bytes.NewReader(payload)}, sigHex, true); err != nil {
+		if _, err := storeFsync.AcceptDescriptorMessage(descBytes, []io.Reader{bytes.NewReader(payload)}, sigHex); err != nil {
 			t.Fatalf("AcceptDescriptorMessage fsync(%d): %v", i, err)
 		}
 		fsyncDurations = append(fsyncDurations, time.Since(t0))

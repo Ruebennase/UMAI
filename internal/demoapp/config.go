@@ -42,9 +42,9 @@ type Config struct {
 	MTLSOverride       *umaispool.MTLSConfig
 	FixedTLSRole       umaispool.TLSRole
 	TransferLimits     umaispool.TransferLimits
-	RelayPools         map[string]umaispool.PoolGrant
 	RelayOnlySubjects  map[string]bool
 	ScopeResolver      umaispool.ScopeResolverFunc
+	AdmissionPolicy    umaispool.AdmissionPolicyFunc
 	OutboxScanInterval time.Duration
 	RelayPollTimeout   time.Duration
 	MaxRelayFrameBytes int

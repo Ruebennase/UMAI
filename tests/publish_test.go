@@ -37,18 +37,17 @@ func TestPublish_StatelessProducerOwnership_And_EndToEndTransfer(t *testing.T) {
 
 	// 0. Fail-closed check when Payload source is omitted
 	if _, err := umaispool.Publish(umaispool.PublishRequest{
-		DataDir:       dirA,
-		AllowUnsigned: true,
+		DataDir: dirA,
 	}); !errors.Is(err, umaispool.ErrMissingPayload) {
 		t.Fatalf("Expected ErrMissingPayload when Payload is omitted, got %v", err)
 	}
 
-	// 1. Fail-closed check when Signing is nil and AllowUnsigned is false
+	// 1. Fail-closed check when Signing is nil (mandatory signing)
 	if _, err := umaispool.Publish(umaispool.PublishRequest{
 		DataDir: dirA,
 		Payload: mustJSONPayload(t, map[string]string{"k": "v"}),
 	}); !errors.Is(err, umaispool.ErrSigningNotConfigured) {
-		t.Fatalf("Expected ErrSigningNotConfigured when Signing is nil and AllowUnsigned is false, got %v", err)
+		t.Fatalf("Expected ErrSigningNotConfigured when Signing is nil, got %v", err)
 	}
 
 	// 2. Stateless Publish into fresh dirA BEFORE any Storage server has ever started
@@ -98,7 +97,11 @@ func TestPublish_StatelessProducerOwnership_And_EndToEndTransfer(t *testing.T) {
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "big.bin", Reader: bytes.NewReader(bytes.Repeat([]byte("X"), 32))},
 		},
-		AllowUnsigned: true,
+		Signing: &umaispool.SigningConfig{
+			LocalIdentity: "billing-app",
+			PeerIdentity:  "accounting-app",
+			PrivateKey:    privA,
+		},
 	}); !errors.Is(err, umaispool.ErrFileTooLarge) {
 		t.Fatalf("Expected ErrFileTooLarge, got %v", err)
 	}
@@ -271,7 +274,7 @@ func TestPublish_ConcurrentSameID_NeverOverwritesWinner(t *testing.T) {
 	if _, err := storeB.AcceptDescriptorMessage(outMsg.DescriptorBytes, []io.Reader{
 		bytes.NewReader(prinDisk),
 		bytes.NewReader(diskBytes),
-	}, outMsg.Signature, true); err != nil {
+	}, outMsg.Signature); err != nil {
 		t.Fatalf("Receiver failed to verify winning message descriptor & parts: %v", err)
 	}
 }
@@ -504,7 +507,7 @@ func TestCLI_UmaiSpoolPublish(t *testing.T) {
 	if _, err := storeB.AcceptDescriptorMessage(outMsg.DescriptorBytes, []io.Reader{
 		bytes.NewReader(prinBytes),
 		bytes.NewReader(attOnDisk),
-	}, outMsg.Signature, true); err != nil {
+	}, outMsg.Signature); err != nil {
 		t.Fatalf("Receiver failed to verify CLI-published message: %v", err)
 	}
 }

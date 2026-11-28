@@ -36,6 +36,10 @@ const (
 
 	// DefaultMaxActiveRelayPaths bounds simultaneous live mTLS relay connections per Handler.
 	DefaultMaxActiveRelayPaths = 64
+	// BlindCourierScope ("*") authorizes a relay session to carry all scopes for the authenticated peer
+	// (blind-courier mode: the browser carries encrypted mTLS bytes only, while endpoints enforce
+	// admission policies and local recipient routing).
+	BlindCourierScope = "*"
 )
 
 var (
@@ -43,20 +47,14 @@ var (
 	ErrRelaySequence       = errors.New("relay write sequence mismatch")
 	ErrRelayBufferFull     = errors.New("relay input buffer exceeded capacity")
 	ErrRelayPathCapReached = errors.New("maximum active relay paths reached")
+	ErrMissingScopeResolver = errors.New("relay requires an explicit ScopeResolver (e.g. BlindCourierScopeResolver or SharedSubjectScopeResolver)")
 )
 
-// PoolGrant explicitly authorizes a named pool/relay principal to carry encrypted mTLS traffic
-// for PeerIdentity across AllowedScopes without granting plaintext read/admin permissions.
-type PoolGrant struct {
-	PeerIdentity  string
-	AllowedScopes []string
-}
-
-// ScopeResolverFunc maps an authenticated local Principal to the bilateral exchangeScope(s)
-// permitted for peerIdentity on a user-scoped live path. Returning an empty slice or error fails closed.
+// ScopeResolverFunc maps an authenticated local Principal to the exchangeScope(s) permitted for peerIdentity
+// on a live path. Returning an empty slice or error fails closed.
 type ScopeResolverFunc func(principal Principal, peerIdentity string) ([]string, error)
 
-// UserScopePrefix formats the canonical default user-scoped exchange namespace ("user:<subject>").
+// UserScopeForSubject formats a canonical user-scoped exchange label ("user:<subject>").
 func UserScopeForSubject(subject string) (string, error) {
 	trimmed := strings.TrimSpace(subject)
 	if trimmed == "" {
@@ -69,9 +67,19 @@ func UserScopeForSubject(subject string) (string, error) {
 	return sc, nil
 }
 
-// DefaultUserScopeResolver enforces the default user-scoped policy: each authenticated local user
-// is authorized strictly for their own bilateral scope ("user:<subject>"), failing closed if absent.
-func DefaultUserScopeResolver(principal Principal, _ string) ([]string, error) {
+// BlindCourierScopeResolver authorizes any authenticated caller to carry encrypted peer-to-peer
+// mTLS traffic across all scopes ("*") without coupling cross-organization usernames.
+// Endpoints may still filter or defer individual messages via AdmissionPolicyFunc.
+func BlindCourierScopeResolver(principal Principal, _ string) ([]string, error) {
+	if strings.TrimSpace(principal.Subject) == "" {
+		return nil, ErrForbidden
+	}
+	return []string{BlindCourierScope}, nil
+}
+
+// SharedSubjectScopeResolver maps each authenticated principal to "user:<subject>" (or principal.AllowedScopes).
+// ONLY use this when both applications share a federated identity provider (identical subject IDs for the same person).
+func SharedSubjectScopeResolver(principal Principal, _ string) ([]string, error) {
 	if len(principal.AllowedScopes) > 0 {
 		out := make([]string, 0, len(principal.AllowedScopes))
 		for _, sc := range principal.AllowedScopes {
@@ -97,14 +105,13 @@ type RelayConfig struct {
 	Source                 MessageSource       // Defaults to Handler.Storage when nil
 	Sink                   MessageSink         // Defaults to Handler.Storage when nil
 	Coordinator            *AttemptCoordinator // Shared across paths; created automatically when nil and Sink != nil
-	ChunkLeaseDuration     time.Duration
+	OwnerIdleTimeout       time.Duration       // Idle timeout before evicting a stalled single-owner attempt
 	AttemptTTL             time.Duration
 	AdmissionPolicy        AdmissionPolicyFunc
-	RequireSignedMessages  bool
 	PeerSigningPublicKey   ed25519.PublicKey
+	PeerSigningPublicKeys  []ed25519.PublicKey
 	VerifyObjectSignature  func(desc Descriptor, canonicalDescBytes []byte, sigHex string) error
-	ScopeResolver          ScopeResolverFunc    // Defaults to DefaultUserScopeResolver
-	Pools                  map[string]PoolGrant // Explicit pool principal subject -> PoolGrant
+	ScopeResolver          ScopeResolverFunc // Mandatory (fails closed if nil); e.g. BlindCourierScopeResolver or custom policy
 	MaxRelayFrameBytes     int
 	MaxBufferedBytesPerDir int
 	PollTimeout            time.Duration
@@ -154,7 +161,7 @@ func newRelayManager(cfg RelayConfig, defaultStorage *Storage) (*RelayManager, e
 		cfg.Sink = defaultStorage
 	}
 	if cfg.ScopeResolver == nil {
-		cfg.ScopeResolver = DefaultUserScopeResolver
+		return nil, ErrMissingScopeResolver
 	}
 	cfg.Limits = cfg.Limits.Normalize()
 	if cfg.MaxRelayFrameBytes <= 0 {
@@ -182,10 +189,9 @@ func newRelayManager(cfg RelayConfig, defaultStorage *Storage) (*RelayManager, e
 	coord := cfg.Coordinator
 	if coord == nil && cfg.Sink != nil {
 		coord = NewAttemptCoordinator(CoordinatorConfig{
-			Sink:              cfg.Sink,
-			LeaseDuration:     cfg.ChunkLeaseDuration,
-			AttemptTTL:        cfg.AttemptTTL,
-			RequireSignatures: cfg.RequireSignedMessages,
+			Sink:             cfg.Sink,
+			OwnerIdleTimeout: cfg.OwnerIdleTimeout,
+			AttemptTTL:       cfg.AttemptTTL,
 		})
 	}
 
@@ -273,36 +279,21 @@ func (rm *RelayManager) recordPeak(cur int64) {
 	}
 }
 
-// resolveScopesForPrincipal evaluates Explicit Pool vs. User-Scoped Default authorization.
+// resolveScopesForPrincipal invokes the configured ScopeResolver (failing closed on empty/invalid scopes).
 func (rm *RelayManager) resolveScopesForPrincipal(p Principal) ([]string, error) {
 	peerID := rm.cfg.MTLS.ExpectedPeerIdentity
-	if len(rm.cfg.Pools) > 0 {
-		if grant, isPool := rm.cfg.Pools[p.Subject]; isPool {
-			if grant.PeerIdentity != "" && grant.PeerIdentity != peerID {
-				return nil, ErrForbidden
-			}
-			if len(grant.AllowedScopes) == 0 {
-				return nil, ErrForbidden
-			}
-			out := make([]string, 0, len(grant.AllowedScopes))
-			for _, sc := range grant.AllowedScopes {
-				if err := ValidateExchangeScope(sc); err != nil {
-					return nil, ErrForbidden
-				}
-				out = append(out, sc)
-			}
-			return out, nil
-		}
-	}
-	if p.RelayOnly && len(p.AllowedScopes) == 0 {
-		// An unpooled RelayOnly credential with no explicit scope grant fails closed.
-		return nil, ErrForbidden
-	}
 	scopes, err := rm.cfg.ScopeResolver(p, peerID)
 	if err != nil || len(scopes) == 0 {
 		return nil, ErrForbidden
 	}
-	return scopes, nil
+	out := make([]string, 0, len(scopes))
+	for _, sc := range scopes {
+		if err := ValidateExchangeScope(sc); err != nil {
+			return nil, ErrForbidden
+		}
+		out = append(out, sc)
+	}
+	return out, nil
 }
 
 // runSharedOutboxScanner executes ONE configurable periodic scan across all active paths,
@@ -382,8 +373,10 @@ func (rm *RelayManager) runSharedOutboxScanner() {
 		}
 		if nextCursor == "" {
 			if rm.sweepInProgress && rm.sweepScopesKey == scopesKey {
+				_, unionHasWild := scopeUnionMap[BlindCourierScope]
 				for canon, existing := range rm.liveItems {
-					if _, inUnion := scopeUnionMap[existing.Key.ExchangeScope]; inUnion {
+					_, inUnion := scopeUnionMap[existing.Key.ExchangeScope]
+					if unionHasWild || inUnion {
 						if _, stillPresent := rm.sweepAccum[canon]; !stillPresent {
 							delete(rm.liveItems, canon)
 						}
@@ -403,6 +396,10 @@ func (rm *RelayManager) runSharedOutboxScanner() {
 		}
 		for _, p := range snapshot {
 			for _, sc := range p.getAgreedScopes() {
+				if sc == BlindCourierScope {
+					p.triggerWake()
+					break
+				}
 				if _, match := readyScopes[sc]; match {
 					p.triggerWake()
 					break
@@ -431,6 +428,10 @@ func (rm *RelayManager) ensureScopesCovered(allowedScopes []string) error {
 	}
 	var missing []string
 	rm.discMu.RLock()
+	if rm.coveredScopes[BlindCourierScope] {
+		rm.discMu.RUnlock()
+		return nil
+	}
 	for _, sc := range allowedScopes {
 		if !rm.coveredScopes[sc] {
 			missing = append(missing, sc)
@@ -446,6 +447,10 @@ func (rm *RelayManager) ensureScopesCovered(allowedScopes []string) error {
 
 	missing = missing[:0]
 	rm.discMu.RLock()
+	if rm.coveredScopes[BlindCourierScope] {
+		rm.discMu.RUnlock()
+		return nil
+	}
 	for _, sc := range allowedScopes {
 		if !rm.coveredScopes[sc] {
 			missing = append(missing, sc)
@@ -496,16 +501,22 @@ func (s *sharedDiscoverySource) ListEligible(allowedScopes []string, cursor stri
 	if maxBytes <= 0 {
 		maxBytes = MaxOfferPageBytes
 	}
+	allowAll := false
 	scopeSet := make(map[string]struct{}, len(allowedScopes))
 	for _, sc := range allowedScopes {
+		if sc == BlindCourierScope {
+			allowAll = true
+		}
 		scopeSet[sc] = struct{}{}
 	}
 
 	s.rm.discMu.RLock()
 	candidates := make([]sortableOffered, 0, len(s.rm.liveItems))
 	for canon, it := range s.rm.liveItems {
-		if _, ok := scopeSet[it.Key.ExchangeScope]; !ok {
-			continue
+		if !allowAll {
+			if _, ok := scopeSet[it.Key.ExchangeScope]; !ok {
+				continue
+			}
 		}
 		if cursor != "" && canon <= cursor {
 			continue
@@ -674,17 +685,18 @@ func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*re
 		LocalIdentity:         rm.cfg.MTLS.LocalIdentity,
 		PeerIdentity:          rm.cfg.MTLS.ExpectedPeerIdentity,
 		AllowedScopes:         scopes,
+		SessionPrincipal:      principal,
 		Limits:                rm.cfg.Limits,
 		Source:                pathSource,
 		Sink:                  rm.cfg.Sink,
 		Coordinator:           rm.coord,
 		AdmissionPolicy:       rm.cfg.AdmissionPolicy,
-		RequireSignedMessages: rm.cfg.RequireSignedMessages,
 		PeerSigningPublicKey:  rm.cfg.PeerSigningPublicKey,
+		PeerSigningPublicKeys: rm.cfg.PeerSigningPublicKeys,
 		VerifyObjectSignature: rm.cfg.VerifyObjectSignature,
 		OnAccepted:            rm.cfg.OnAccepted,
-		OnRetired:              rm.cfg.OnRetired,
-		OnRefusal:              rm.cfg.OnRefusal,
+		OnRetired:             rm.cfg.OnRetired,
+		OnRefusal:             rm.cfg.OnRefusal,
 	})
 	if err != nil {
 		return nil, err

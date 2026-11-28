@@ -72,7 +72,7 @@ func (s *customRecSink) LookupAcceptance(keys []umaispool.ScopedKey) (map[umaisp
 	return out, nil
 }
 
-func (s *customRecSink) BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, _ string, _ bool) (umaispool.SinkAttempt, error) {
+func (s *customRecSink) BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, _ string) (umaispool.SinkAttempt, error) {
 	desc, err := umaispool.DecodeDescriptor(canonicalDescBytes)
 	if err != nil {
 		return nil, err
@@ -287,11 +287,11 @@ func TestPass1_1_1_CustomSinkSignaturePolicy_ValidMissingInvalidAndFailClosed(t 
 		Source:        srcA,
 	})
 	epBFailClosed, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-		LocalIdentity:         "app-b",
-		PeerIdentity:          "app-a",
-		AllowedScopes:         []string{"user:alice"},
-		Sink:                  sinkFailClosed,
-		RequireSignedMessages: true, // No PeerSigningPublicKey or VerifyObjectSignature!
+		LocalIdentity: "app-b",
+		PeerIdentity:  "app-a",
+		AllowedScopes: []string{"user:alice"},
+		Sink:          sinkFailClosed,
+		// No PeerSigningPublicKey or VerifyObjectSignature -> always fails closed!
 	})
 	stA, _, err := umaispool.SyncPair(context.Background(), epA, epBFailClosed)
 	if err != nil {
@@ -324,12 +324,11 @@ func TestPass1_1_1_CustomSinkSignaturePolicy_ValidMissingInvalidAndFailClosed(t 
 		Source:        srcMix,
 	})
 	epBVerified, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-		LocalIdentity:         "app-b",
-		PeerIdentity:          "app-a",
-		AllowedScopes:         []string{"user:alice"},
-		Sink:                  sinkVerified,
-		RequireSignedMessages: true,
-		PeerSigningPublicKey:  pubA,
+		LocalIdentity:        "app-b",
+		PeerIdentity:         "app-a",
+		AllowedScopes:        []string{"user:alice"},
+		Sink:                 sinkVerified,
+		PeerSigningPublicKey: pubA,
 	})
 	stAMix, stBVerified, err := umaispool.SyncPair(context.Background(), epAMix, epBVerified)
 	if err != nil {
@@ -377,12 +376,11 @@ func TestPass1_1_2_PartialScopeRevocation_ClosesOldPath_NewPathWorks(t *testing.
 			RoutePrefix: "/umai",
 			ListenAddr:  "127.0.0.1:0",
 			Relay: &umaispool.RelayConfig{
-				MTLS:                  mtls,
-				FixedTLSRole:          role,
-				RequireSignedMessages: true,
-				ScopeResolver:         getScopes,
-				OutboxScanInterval:    40 * time.Millisecond,
-				PollTimeout:           40 * time.Millisecond,
+				MTLS:               mtls,
+				FixedTLSRole:       role,
+				ScopeResolver:      getScopes,
+				OutboxScanInterval: 40 * time.Millisecond,
+				PollTimeout:        40 * time.Millisecond,
 			},
 			Authorizer: func(r *http.Request, _ umaispool.Operation) (umaispool.Principal, error) {
 				if r.Header.Get("X-User") == "carol" {
@@ -472,16 +470,16 @@ func TestPass1_1_2_PartialScopeRevocation_ClosesOldPath_NewPathWorks(t *testing.
 }
 
 // -----------------------------------------------------------------------------
-// Finding 1.3: Attempt Membership, Chunk Grant Ownership, Disconnected & Healthy Slow Writer
+// Finding 1.3: Single-Owner Attempt Ownership, Busy Refusal, Healthy Slow Writer & Resume
 // -----------------------------------------------------------------------------
 
 func TestPass1_1_3_AttemptAndGrantOwnership_DisconnectedAndHealthySlowWriter(t *testing.T) {
-	// 1. Unadmitted session sending PUT or CHUNK -> ErrWireProtocol before touching SinkAttempt
+	// 1. Unowned session sending PUT or CHUNK -> ErrWireProtocol before touching SinkAttempt
 	sink := newCustomRecSink(false, 0)
 	coord := umaispool.NewAttemptCoordinator(umaispool.CoordinatorConfig{
-		Sink:          sink,
-		LeaseDuration: 60 * time.Millisecond,
-		AttemptTTL:    5 * time.Second,
+		Sink:             sink,
+		OwnerIdleTimeout: 60 * time.Millisecond,
+		AttemptTTL:       5 * time.Second,
 	})
 
 	body := bytes.Repeat([]byte("SLOW-WRITER-CHUNK-DATA!"), 4096) // ~94 KiB
@@ -502,30 +500,35 @@ func TestPass1_1_3_AttemptAndGrantOwnership_DisconnectedAndHealthySlowWriter(t *
 	sessUnadmitted := coord.AllocateSessionID()
 
 	chunkSize := uint64(32 * 1024) // 3 chunks
-	ma, grant1, _, err := coord.AcquireOrJoinOffer(sess1, rawDesc, desc, descRef, chunkSize, chunkSize, 1)
+	ma, grant1, _, err := coord.AcquireOrResumeOffer(sess1, rawDesc, desc, descRef, chunkSize, chunkSize, 1)
 	if err != nil || grant1 == nil || grant1.StartChunkIdx != 0 || grant1.ChunkCount != 1 {
-		t.Fatalf("AcquireOrJoinOffer sess1: grant=%+v err=%v", grant1, err)
+		t.Fatalf("AcquireOrResumeOffer sess1: grant=%+v err=%v", grant1, err)
 	}
 
-	// Unadmitted session tries RecordPut -> MUST fail with ErrWireProtocol!
-	if _, _, _, err := coord.RecordPut(ma, sessUnadmitted, umaispool.PutFrame{
-		DescriptorRef: descRef,
-		AttemptID:     grant1.AttemptID,
-		TotalChunks:   grant1.TotalChunks,
-	}, nil, false); !errors.Is(err, umaispool.ErrWireProtocol) {
-		t.Fatalf("expected ErrWireProtocol for unadmitted RecordPut, got %v", err)
+	testSig := make([]byte, ed25519.SignatureSize)
+	acceptSig := func(umaispool.SinkAttempt, string) error { return nil }
+
+	// Unowned session tries RecordPut -> MUST fail with ErrWireProtocol!
+	if _, _, err := coord.RecordPut(ma, sessUnadmitted, umaispool.PutFrame{
+		DescriptorRef:   descRef,
+		AttemptID:       grant1.AttemptID,
+		TotalChunks:     grant1.TotalChunks,
+		ObjectSignature: testSig,
+	}, acceptSig); !errors.Is(err, umaispool.ErrWireProtocol) {
+		t.Fatalf("expected ErrWireProtocol for unowned RecordPut, got %v", err)
 	}
 
-	// Admitted sess1 sends valid PUT
-	if _, _, _, err := coord.RecordPut(ma, sess1, umaispool.PutFrame{
-		DescriptorRef: descRef,
-		AttemptID:     grant1.AttemptID,
-		TotalChunks:   grant1.TotalChunks,
-	}, nil, false); err != nil {
+	// Owner sess1 sends valid PUT
+	if _, _, err := coord.RecordPut(ma, sess1, umaispool.PutFrame{
+		DescriptorRef:   descRef,
+		AttemptID:       grant1.AttemptID,
+		TotalChunks:     grant1.TotalChunks,
+		ObjectSignature: testSig,
+	}, acceptSig); err != nil {
 		t.Fatalf("RecordPut sess1: %v", err)
 	}
 
-	// Admitted sess1 tries to send UNGRANTED chunk index 2 (only chunk 0 was granted!) -> MUST fail with ErrWireProtocol BEFORE calling WriteChunk!
+	// Owner sess1 tries to send UNGRANTED chunk index 2 (only chunk 0 was granted!) -> MUST fail with ErrWireProtocol BEFORE calling WriteChunk!
 	_, len2, _ := umaispool.ExpectedChunkRange(desc.TotalContentBytes, chunkSize, 2)
 	if _, _, _, err := coord.WriteAndAdvanceChunk(ma, sess1, umaispool.ChunkHeader{
 		DescriptorRef: descRef,
@@ -539,9 +542,9 @@ func TestPass1_1_3_AttemptAndGrantOwnership_DisconnectedAndHealthySlowWriter(t *
 		t.Fatalf("ungranted chunk MUST NOT invoke SinkAttempt.WriteChunk (calls=%d)", sink.writeChunkCalls.Load())
 	}
 
-	// 2. Healthy slow writer on chunk 0 crossing the 60ms LeaseDuration (~160ms total trickle) while sess2 tries to join mid-write!
+	// 2. Healthy slow writer on chunk 0 crossing the 60ms OwnerIdleTimeout (~160ms total trickle) while sess2 tries to take over!
 	_, len0, _ := umaispool.ExpectedChunkRange(desc.TotalContentBytes, chunkSize, 0)
-	slowReader := &trickleReader{data: body[:len0], stepBytes: 4096, stepDelay: 20 * time.Millisecond} // 8 * 20ms = 160ms > 60ms LeaseDuration!
+	slowReader := &trickleReader{data: body[:len0], stepBytes: 4096, stepDelay: 20 * time.Millisecond} // 8 * 20ms = 160ms > 60ms OwnerIdleTimeout!
 	sess2 := coord.AllocateSessionID()
 
 	var wg sync.WaitGroup
@@ -558,74 +561,65 @@ func TestPass1_1_3_AttemptAndGrantOwnership_DisconnectedAndHealthySlowWriter(t *
 		}, slowReader, 1)
 	}()
 
-	// After 90ms (> 60ms LeaseDuration), sess2 joins! Because sess1 is a healthy slow writer making progress,
-	// sess2 MUST get chunk 1 (NOT steal chunk 0 concurrently from sess1!).
+	// After 90ms (> 60ms OwnerIdleTimeout), sess2 offers the same message! Because sess1 is making active progress,
+	// single-owner coordinator MUST return ErrAttemptBusy rather than stealing chunk 0 concurrently!
 	time.Sleep(90 * time.Millisecond)
-	_, grant2, _, joinErr := coord.AcquireOrJoinOffer(sess2, rawDesc, desc, descRef, chunkSize, chunkSize, 1)
-	if joinErr != nil || grant2 == nil {
-		t.Fatalf("sess2 join during healthy slow write failed: grant=%+v err=%v", grant2, joinErr)
-	}
-	if grant2.StartChunkIdx == 0 {
-		t.Fatalf("healthy slow writer's active chunk 0 must NOT be stolen concurrently while making progress; got grant2=%+v", grant2)
+	_, _, _, busyErr := coord.AcquireOrResumeOffer(sess2, rawDesc, desc, descRef, chunkSize, chunkSize, 1)
+	if !errors.Is(busyErr, umaispool.ErrAttemptBusy) {
+		t.Fatalf("expected ErrAttemptBusy while healthy slow writer makes progress, got %v", busyErr)
 	}
 
-	// 3. Disconnected writer on chunk 1 (EOF mid-chunk) while sess2 actively owns chunk 1!
+	wg.Wait()
+	if slowErr != nil {
+		t.Fatalf("healthy slow writer failed across OwnerIdleTimeout: %v", slowErr)
+	}
+	if nextGrant1 == nil || nextGrant1.StartChunkIdx != 1 {
+		t.Fatalf("expected nextGrant1 for chunk 1, got %+v", nextGrant1)
+	}
+	if sink.maxConcurrentWr.Load() > 1 {
+		t.Fatalf("concurrent writers raced on the same chunk index: maxConcurrent=%d", sink.maxConcurrentWr.Load())
+	}
+
+	// 3. Disconnected writer on chunk 1 (EOF mid-chunk) -> ReleaseSession(sess1) -> sess3 resumes from chunk 1!
 	_, len1, _ := umaispool.ExpectedChunkRange(desc.TotalContentBytes, chunkSize, 1)
-	_, _, _, dropErr := coord.WriteAndAdvanceChunk(ma, sess2, umaispool.ChunkHeader{
+	_, _, _, dropErr := coord.WriteAndAdvanceChunk(ma, sess1, umaispool.ChunkHeader{
 		DescriptorRef: descRef,
-		AttemptID:     grant2.AttemptID,
+		AttemptID:     nextGrant1.AttemptID,
 		ChunkIndex:    1,
 		ChunkByteLen:  len1,
 	}, bytes.NewReader(body[chunkSize:chunkSize+1024]), 1) // Truncated mid-chunk!
 	if !errors.Is(dropErr, io.ErrUnexpectedEOF) {
 		t.Fatalf("expected ErrUnexpectedEOF on disconnected writer, got %v", dropErr)
 	}
-	coord.ReleaseSessionLeases(sess2)
+	coord.ReleaseSession(sess1)
 
-	wg.Wait()
-	if slowErr != nil {
-		t.Fatalf("healthy slow writer failed across lease deadline: %v", slowErr)
-	}
-	if sink.maxConcurrentWr.Load() > 1 {
-		t.Fatalf("concurrent writers raced on the same chunk index: maxConcurrent=%d", sink.maxConcurrentWr.Load())
-	}
-
-	// Finish remaining chunks: whichever chunk (1 or 2) sess1 received in nextGrant1, write it; then sess3 finishes the remaining one!
-	completed := map[uint64]bool{0: true}
-	if nextGrant1 != nil {
-		offN, lenN, _ := umaispool.ExpectedChunkRange(desc.TotalContentBytes, chunkSize, nextGrant1.StartChunkIdx)
-		_, _, _, err = coord.WriteAndAdvanceChunk(ma, sess1, umaispool.ChunkHeader{
-			DescriptorRef: descRef,
-			AttemptID:     nextGrant1.AttemptID,
-			ChunkIndex:    nextGrant1.StartChunkIdx,
-			ChunkByteLen:  lenN,
-		}, bytes.NewReader(body[offN:offN+lenN]), 1)
-		if err != nil {
-			t.Fatalf("sess1 next chunk %d write: %v", nextGrant1.StartChunkIdx, err)
-		}
-		completed[nextGrant1.StartChunkIdx] = true
-	}
-	coord.ReleaseSessionLeases(sess1)
 	sess3 := coord.AllocateSessionID()
-	_, grant3, _, err := coord.AcquireOrJoinOffer(sess3, rawDesc, desc, descRef, chunkSize, chunkSize, 2)
-	if err != nil || grant3 == nil || completed[grant3.StartChunkIdx] {
-		t.Fatalf("expected sess3 to reclaim remaining uncompleted chunk, got grant=%+v err=%v", grant3, err)
+	_, grant3, _, err := coord.AcquireOrResumeOffer(sess3, rawDesc, desc, descRef, chunkSize, chunkSize, 2)
+	if err != nil || grant3 == nil || grant3.StartChunkIdx != 1 || grant3.ChunkCount != 2 {
+		t.Fatalf("expected sess3 to resume at chunk 1 (count 2), got grant=%+v err=%v", grant3, err)
 	}
-	off3, len3, _ := umaispool.ExpectedChunkRange(desc.TotalContentBytes, chunkSize, grant3.StartChunkIdx)
+	if _, _, _, err := coord.WriteAndAdvanceChunk(ma, sess3, umaispool.ChunkHeader{
+		DescriptorRef: descRef,
+		AttemptID:     grant3.AttemptID,
+		ChunkIndex:    1,
+		ChunkByteLen:  len1,
+	}, bytes.NewReader(body[chunkSize:chunkSize+len1]), 2); err != nil {
+		t.Fatalf("sess3 chunk 1 write: %v", err)
+	}
 	_, shouldCommit, _, err := coord.WriteAndAdvanceChunk(ma, sess3, umaispool.ChunkHeader{
 		DescriptorRef: descRef,
 		AttemptID:     grant3.AttemptID,
-		ChunkIndex:    grant3.StartChunkIdx,
-		ChunkByteLen:  len3,
-	}, bytes.NewReader(body[off3:off3+len3]), 2)
+		ChunkIndex:    2,
+		ChunkByteLen:  len2,
+	}, bytes.NewReader(body[2*chunkSize:2*chunkSize+len2]), 2)
 	if err != nil || !shouldCommit {
-		t.Fatalf("expected sess3 chunk %d to complete attempt: shouldCommit=%v err=%v", grant3.StartChunkIdx, shouldCommit, err)
+		t.Fatalf("expected sess3 chunk 2 to complete attempt: shouldCommit=%v err=%v", shouldCommit, err)
 	}
 	if _, err := coord.FinalizeCommit(ma); err != nil {
 		t.Fatalf("FinalizeCommit: %v", err)
 	}
 	if !bytes.Equal(sink.deliveredBodies[desc.ScopedKey().CanonicalString()], body) {
-		t.Fatalf("final committed body mismatch after slow-writer + disconnect handover")
+		t.Fatalf("final committed body mismatch after slow-writer + disconnect resume")
 	}
 }
 
@@ -771,6 +765,13 @@ func TestPass1_1_4_AckAuthorityBeforeSourceRetire_And_LostAckRecovery(t *testing
 	}
 
 	// Preserve lost-ACK recovery: pre-accepted sink returns durable ACK upon matching re-offer on a fresh authorized path!
+	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
+	_, privB, _ := ed25519.GenerateKey(rand.Reader)
+	sigA, _ := umaispool.SignDescriptor(privA, rawDesc)
+	offeredSigned := offered
+	offeredSigned.Signature = sigA
+	receiptB, _ := umaispool.SignDescriptorReceipt(privB, descRef)
+
 	sinkB := newCustomRecSink(false, 0)
 	sinkB.accepted[desc.ScopedKey().CanonicalString()] = umaispool.AcceptedRecord{
 		SenderID:      "app-a",
@@ -779,9 +780,10 @@ func TestPass1_1_4_AckAuthorityBeforeSourceRetire_And_LostAckRecovery(t *testing
 		MessageID:     "ack-auth-001",
 		DescriptorRef: hex.EncodeToString(descRef[:]),
 		AcceptedAt:    time.Now().UTC(),
+		AckReceipt:    receiptB,
 	}
 	recSrcOK := &recordingCustomSource{
-		items:  []umaispool.OfferedMessage{offered},
+		items:  []umaispool.OfferedMessage{offeredSigned},
 		bodies: map[string][]byte{offered.Key.CanonicalString(): payload},
 	}
 	epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
@@ -791,10 +793,11 @@ func TestPass1_1_4_AckAuthorityBeforeSourceRetire_And_LostAckRecovery(t *testing
 		Source:        recSrcOK,
 	})
 	epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-		LocalIdentity: "app-b",
-		PeerIdentity:  "app-a",
-		AllowedScopes: []string{"user:alice"},
-		Sink:          sinkB,
+		LocalIdentity:        "app-b",
+		PeerIdentity:         "app-a",
+		AllowedScopes:        []string{"user:alice"},
+		Sink:                 sinkB,
+		PeerSigningPublicKey: pubA,
 	})
 	if _, _, err := umaispool.SyncPair(context.Background(), epA, epB); err != nil {
 		t.Fatalf("lost-ACK recovery SyncPair failed: %v", err)
@@ -805,15 +808,15 @@ func TestPass1_1_4_AckAuthorityBeforeSourceRetire_And_LostAckRecovery(t *testing
 }
 
 // -----------------------------------------------------------------------------
-// Finding 1.5: Single Finalizer on Concurrent Empty Message + Cancellation Overlap
+// Finding 1.5: Single Finalizer on Empty Message + Concurrent Observers & Cancellation Overlap
 // -----------------------------------------------------------------------------
 
 func TestPass1_1_5_SingleFinalizer_ConcurrentEmptyMessage_And_CancelOverlap(t *testing.T) {
 	sink := newCustomRecSink(false, 40*time.Millisecond) // Deliberate 40ms commit window to force concurrency overlap!
 	coord := umaispool.NewAttemptCoordinator(umaispool.CoordinatorConfig{
-		Sink:          sink,
-		LeaseDuration: 5 * time.Second,
-		AttemptTTL:    30 * time.Second,
+		Sink:             sink,
+		OwnerIdleTimeout: 5 * time.Second,
+		AttemptTTL:       30 * time.Second,
 	})
 
 	desc := umaispool.Descriptor{
@@ -828,82 +831,76 @@ func TestPass1_1_5_SingleFinalizer_ConcurrentEmptyMessage_And_CancelOverlap(t *t
 	rawDesc, _ := umaispool.EncodeDescriptor(desc)
 	descRef, _ := umaispool.ComputeDescriptorRef(rawDesc)
 
-	const numPeers = 6
-	sessIDs := make([]uint64, numPeers)
-
-	// All 6 peers acquire/join the SAME empty attempt before calling RecordPut + FinalizeCommit concurrently!
-	grants := make([]*umaispool.RangeGrant, numPeers)
-	for i := 0; i < numPeers; i++ {
-		sessIDs[i] = coord.AllocateSessionID()
-		_, g, _, err := coord.AcquireOrJoinOffer(sessIDs[i], rawDesc, desc, descRef, 4<<20, 4<<20, 1)
-		if err != nil || g == nil {
-			t.Fatalf("peer %d AcquireOrJoinOffer failed: g=%+v err=%v", i, g, err)
-		}
-		grants[i] = g
+	ownerSess := coord.AllocateSessionID()
+	managed, grant, _, err := coord.AcquireOrResumeOffer(ownerSess, rawDesc, desc, descRef, 4<<20, 4<<20, 1)
+	if err != nil || grant == nil {
+		t.Fatalf("owner AcquireOrResumeOffer failed: g=%+v err=%v", grant, err)
 	}
-	attemptID := grants[0].AttemptID
-	managed, ok := coord.LookupByAttemptID(attemptID)
-	if !ok {
-		t.Fatalf("LookupByAttemptID failed")
+	shouldFin, _, err := coord.RecordPut(managed, ownerSess, umaispool.PutFrame{
+		DescriptorRef:   descRef,
+		AttemptID:       grant.AttemptID,
+		TotalChunks:     0,
+		ObjectSignature: make([]byte, ed25519.SignatureSize),
+	}, func(umaispool.SinkAttempt, string) error { return nil })
+	if err != nil || !shouldFin {
+		t.Fatalf("owner RecordPut failed: shouldFin=%v err=%v", shouldFin, err)
 	}
 
-	startCh := make(chan struct{})
+	const numObservers = 5
+	results := make([]umaispool.CommitResult, numObservers+1)
+	errs := make([]error, numObservers+1)
+
 	var wg sync.WaitGroup
-	var finalizerWinners atomic.Int32
-	results := make([]umaispool.CommitResult, numPeers)
-	errs := make([]error, numPeers)
-
-	for i := 0; i < numPeers; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			<-startCh
-			shouldFin, already, waitFin, err := coord.RecordPut(managed, sessIDs[idx], umaispool.PutFrame{
-				DescriptorRef: descRef,
-				AttemptID:     attemptID,
-				TotalChunks:   0,
-			}, nil, false)
-			if err != nil {
-				errs[idx] = err
-				return
-			}
-			if already != nil {
-				results[idx] = *already
-				return
-			}
-			if shouldFin {
-				finalizerWinners.Add(1)
-			}
-			_ = waitFin
-			// Even if multiple goroutines invoke FinalizeCommit concurrently, only ONE may call SinkAttempt.Commit()!
-			res, fErr := coord.FinalizeCommit(managed)
-			results[idx] = res
-			errs[idx] = fErr
-		}(i)
-	}
-
-	// Overlapping cancellation / AbortAll mid-finalization must NOT panic or double-close doneCh!
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		<-startCh
-		time.Sleep(15 * time.Millisecond)
+		results[0], errs[0] = coord.FinalizeCommit(managed)
+	}()
+
+	// Wait until Commit() is actively in flight
+	for sink.commitCalls.Load() == 0 {
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Launch concurrent observers re-offering the same message + overlapping AbortAttempt/AbortAll!
+	for i := 0; i < numObservers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			obsSess := coord.AllocateSessionID()
+			maObs, gObs, already, aErr := coord.AcquireOrResumeOffer(obsSess, rawDesc, desc, descRef, 4<<20, 4<<20, 1)
+			if aErr != nil {
+				errs[idx+1] = aErr
+				return
+			}
+			if already != nil {
+				results[idx+1] = *already
+				return
+			}
+			if gObs != nil {
+				errs[idx+1] = errors.New("observer unexpectedly received new grant during finalization")
+				return
+			}
+			results[idx+1], errs[idx+1] = coord.FinalizeCommit(maObs)
+		}(i)
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		time.Sleep(10 * time.Millisecond)
 		coord.AbortAttempt(managed, umaispool.ErrRelayClosed)
 		coord.AbortAll()
 	}()
 
-	close(startCh)
 	wg.Wait()
 
 	if sink.commitCalls.Load() != 1 {
-		t.Fatalf("expected exactly 1 SinkAttempt.Commit() call across %d concurrent empty deliveries, got %d", numPeers, sink.commitCalls.Load())
+		t.Fatalf("expected exactly 1 SinkAttempt.Commit() call across owner + %d concurrent observers, got %d", numObservers, sink.commitCalls.Load())
 	}
-	if finalizerWinners.Load() != 1 {
-		t.Fatalf("expected exactly 1 finalizer winner from RecordPut, got %d", finalizerWinners.Load())
-	}
-	for i := 0; i < numPeers; i++ {
+	for i := 0; i <= numObservers; i++ {
 		if errs[i] != nil || results[i].AcceptedAt.IsZero() {
-			t.Fatalf("peer %d did not observe successful terminal CommitResult: res=%+v err=%v", i, results[i], errs[i])
+			t.Fatalf("participant %d did not observe successful terminal CommitResult: res=%+v err=%v", i, results[i], errs[i])
 		}
 	}
 }
@@ -949,7 +946,7 @@ func TestPass1_2_1_CrashRecovery_PreservesCommittingOnReadError_And_PublishesOnc
 
 	// Commit normally first, then simulate an interrupted inbox publication by moving inbox/m-* back into .committing/m-*
 	// while accepted.json already records acceptance!
-	if _, err := store1.AcceptDescriptorMessage(rawDesc, []io.Reader{bytes.NewReader(payload)}, sigHex, true); err != nil {
+	if _, err := store1.AcceptDescriptorMessage(rawDesc, []io.Reader{bytes.NewReader(payload)}, sigHex); err != nil {
 		t.Fatalf("AcceptDescriptorMessage: %v", err)
 	}
 	dirKey, _ := umaispool.ScopedStorageDirKey(desc.ScopedKey())
@@ -1007,29 +1004,38 @@ func TestPass1_2_1_CrashRecovery_PreservesCommittingOnReadError_And_PublishesOnc
 }
 
 // -----------------------------------------------------------------------------
-// Finding 2.2: Allow Signed Receipt (UMAI-ACK-V2) for an Unsigned Outbox Message
+// Finding 2.2 + A8.2: Mandatory Signed Receipts & Ed25519 Multi-Key Rotation
 // -----------------------------------------------------------------------------
 
-func TestPass1_2_2_SignedReceiptRetiresUnsignedOutboxMessage(t *testing.T) {
+func TestPass1_2_2_MandatorySignedReceipt_And_Ed25519KeyRotation(t *testing.T) {
 	dataDir := t.TempDir()
 	_, privA, _ := ed25519.GenerateKey(rand.Reader)
-	pubB, privB, _ := ed25519.GenerateKey(rand.Reader)
+	pubB1, privB1, _ := ed25519.GenerateKey(rand.Reader)
+	pubB2, privB2, _ := ed25519.GenerateKey(rand.Reader)
+	_, privRogue, _ := ed25519.GenerateKey(rand.Reader)
 
-	// Publish an UNSIGNED outbox message (no UMAI-SIG-V2 object signature!)
+	// Publish a signed outbox message (signing is always mandatory!)
 	msg, err := umaispool.Publish(umaispool.PublishRequest{
 		DataDir:       dataDir,
-		ID:            "unsigned-out-001",
+		ID:            "signed-rot-001",
 		SenderID:      "app-a",
 		ReceiverID:    "app-b",
 		ExchangeScope: "user:alice",
-		Payload:       umaispool.BytesPayload([]byte("unsigned-body-bytes")),
-		AllowUnsigned: true,
+		Payload:       umaispool.BytesPayload([]byte("signed-body-bytes")),
+		Signing: &umaispool.SigningConfig{
+			LocalIdentity:            "app-a",
+			PeerIdentity:             "app-b",
+			ExchangeScope:            "user:alice",
+			PrivateKey:               privA,
+			PeerPublicKey:            pubB1,
+			AdditionalPeerPublicKeys: []ed25519.PublicKey{pubB2},
+		},
 	})
 	if err != nil {
-		t.Fatalf("Publish unsigned: %v", err)
+		t.Fatalf("Publish signed: %v", err)
 	}
-	if msg.Signature != "" {
-		t.Fatalf("expected empty object signature for unsigned message, got %q", msg.Signature)
+	if msg.Signature == "" {
+		t.Fatalf("expected non-empty Ed25519 signature")
 	}
 
 	storeA, err := umaispool.NewStorage(dataDir, 16<<20)
@@ -1037,42 +1043,44 @@ func TestPass1_2_2_SignedReceiptRetiresUnsignedOutboxMessage(t *testing.T) {
 		t.Fatalf("NewStorage: %v", err)
 	}
 	_ = storeA.SetSigningConfig(umaispool.SigningConfig{
-		LocalIdentity: "app-a",
-		PeerIdentity:  "app-b",
-		ExchangeScope: "user:alice",
-		PrivateKey:    privA,
-		PeerPublicKey: pubB,
+		LocalIdentity:            "app-a",
+		PeerIdentity:             "app-b",
+		ExchangeScope:            "user:alice",
+		PrivateKey:               privA,
+		PeerPublicKey:            pubB1,
+		AdditionalPeerPublicKeys: []ed25519.PublicKey{pubB2},
 	})
 
 	ref, _ := msg.DescriptorRefBytes()
 	var otherRef [32]byte
 	otherRef[0] = 0x55
-	otherReceipt, _ := umaispool.SignDescriptorReceipt(privB, otherRef)
-	validReceipt, _ := umaispool.SignDescriptorReceipt(privB, ref)
+	otherReceipt, _ := umaispool.SignDescriptorReceipt(privB1, otherRef)
+	rogueReceipt, _ := umaispool.SignDescriptorReceipt(privRogue, ref)
+	rotatedReceipt, _ := umaispool.SignDescriptorReceipt(privB2, ref)
 
 	// 1. Missing receipt -> MUST fail and keep message in outbox
-	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.ScopedKey(), DescriptorRef: ref, AckReceipt: ""}}, true); err == nil {
+	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.ScopedKey(), DescriptorRef: ref, AckReceipt: ""}}); err == nil {
 		t.Fatalf("expected missing required receipt to fail")
 	}
-	// 2. Invalid receipt -> MUST fail and keep message in outbox
-	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.ScopedKey(), DescriptorRef: ref, AckReceipt: "deadbeef"}}, true); err == nil {
-		t.Fatalf("expected invalid receipt to fail")
+	// 2. Invalid/rogue receipt -> MUST fail and keep message in outbox
+	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.ScopedKey(), DescriptorRef: ref, AckReceipt: rogueReceipt}}); err == nil {
+		t.Fatalf("expected rogue receipt to fail")
 	}
 	// 3. Valid receipt for ANOTHER descriptor -> MUST fail and keep message in outbox
-	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.ScopedKey(), DescriptorRef: ref, AckReceipt: otherReceipt}}, true); err == nil {
+	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.ScopedKey(), DescriptorRef: ref, AckReceipt: otherReceipt}}); err == nil {
 		t.Fatalf("expected receipt for different descriptorRef to fail")
 	}
 	outStill, _ := storeA.ListOutbox()
 	if len(outStill) != 1 {
-		t.Fatalf("rejected ACKs must leave unsigned message in outbox, got %d", len(outStill))
+		t.Fatalf("rejected ACKs must leave message in outbox, got %d", len(outStill))
 	}
 
-	// 4. Valid UMAI-ACK-V2 receipt signed by receiver B over exact DescriptorRef -> MUST retire unsigned message!
-	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.ScopedKey(), DescriptorRef: ref, AckReceipt: validReceipt}}, true); err != nil {
-		t.Fatalf("valid signed receipt must retire unsigned outbox message per SPEC 9.2: %v", err)
+	// 4. Valid UMAI-ACK-V2 receipt signed by rotated secondary key (pubB2) -> MUST retire message!
+	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.ScopedKey(), DescriptorRef: ref, AckReceipt: rotatedReceipt}}); err != nil {
+		t.Fatalf("valid rotated-key receipt must retire outbox message: %v", err)
 	}
 	outAfter, _ := storeA.ListOutbox()
 	if len(outAfter) != 0 {
-		t.Fatalf("expected 0 outbox messages after valid signed receipt, got %d", len(outAfter))
+		t.Fatalf("expected 0 outbox messages after valid rotated-key receipt, got %d", len(outAfter))
 	}
 }

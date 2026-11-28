@@ -89,11 +89,11 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 		RoutePrefix: "/umai",
 		ListenAddr:  "127.0.0.1:0",
 		Relay: &umaispool.RelayConfig{
-			MTLS:                  mtlsEmbA,
-			FixedTLSRole:          umaispool.TLSRoleEmbedded,
-			RequireSignedMessages: true,
-			OutboxScanInterval:    40 * time.Millisecond,
-			PollTimeout:           40 * time.Millisecond,
+			MTLS:               mtlsEmbA,
+			FixedTLSRole:       umaispool.TLSRoleEmbedded,
+			ScopeResolver:      umaispool.SharedSubjectScopeResolver,
+			OutboxScanInterval: 40 * time.Millisecond,
+			PollTimeout:        40 * time.Millisecond,
 		},
 		Authorizer: authFromHeader,
 	})
@@ -108,12 +108,12 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 		RoutePrefix: "/umai",
 		ListenAddr:  "127.0.0.1:0",
 		Relay: &umaispool.RelayConfig{
-			MTLS:                  mtlsHostB,
-			FixedTLSRole:          umaispool.TLSRoleHost,
-			RequireSignedMessages: true,
-			OutboxScanInterval:    40 * time.Millisecond,
-			PollTimeout:           40 * time.Millisecond,
-			AdmissionPolicy: func(desc umaispool.Descriptor, _ [32]byte) umaispool.AdmissionPolicyDecision {
+			MTLS:               mtlsHostB,
+			FixedTLSRole:       umaispool.TLSRoleHost,
+			ScopeResolver:      umaispool.SharedSubjectScopeResolver,
+			OutboxScanInterval: 40 * time.Millisecond,
+			PollTimeout:        40 * time.Millisecond,
+			AdmissionPolicy: func(_ umaispool.Principal, desc umaispool.Descriptor, _ [32]byte) umaispool.AdmissionPolicyDecision {
 				if desc.ExchangeScope == "user:alice" {
 					return umaispool.AdmissionPolicyDecision{Admit: false, Outcome: umaispool.OutcomePolicyRefused}
 				}
@@ -280,12 +280,6 @@ func TestPass2_4_1_DemoRelayOnlyRestriction_And_UserScopedStatusAndDeletion(t *t
 	cfg.AllowDemoDefaults = true
 	cfg.DataDir = t.TempDir()
 	cfg.RelayOnlySubjects = map[string]bool{"relay-worker": true}
-	cfg.RelayPools = map[string]umaispool.PoolGrant{
-		"relay-worker": {
-			PeerIdentity:  "app-b",
-			AllowedScopes: []string{"user:alice", "user:bob"},
-		},
-	}
 
 	srv, err := demoapp.NewServer(cfg, "")
 	if err != nil {
@@ -351,7 +345,7 @@ func TestPass2_4_1_DemoRelayOnlyRestriction_And_UserScopedStatusAndDeletion(t *t
 		}
 		raw, _ := umaispool.EncodeDescriptor(desc)
 		sig, _ := umaispool.SignDescriptor(privB, raw)
-		if _, err := srv.Storage().AcceptDescriptorMessage(raw, []io.Reader{bytes.NewReader(b)}, sig, true); err != nil {
+		if _, err := srv.Storage().AcceptDescriptorMessage(raw, []io.Reader{bytes.NewReader(b)}, sig); err != nil {
 			t.Fatalf("AcceptDescriptorMessage(%s): %v", scope, err)
 		}
 		return desc.ScopedKey()

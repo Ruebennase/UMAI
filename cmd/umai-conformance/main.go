@@ -986,22 +986,20 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 	limitsB.MaxMessageBytes = 4096
 
 	epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-		LocalIdentity:         "app-a",
-		PeerIdentity:          "app-b",
-		AllowedScopes:         []string{"user:conformance"},
-		Limits:                limitsA,
-		Source:                storeA,
-		Sink:                  storeA,
-		RequireSignedMessages: true,
+		LocalIdentity: "app-a",
+		PeerIdentity:  "app-b",
+		AllowedScopes: []string{"user:conformance"},
+		Limits:        limitsA,
+		Source:        storeA,
+		Sink:          storeA,
 	})
 	epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-		LocalIdentity:         "app-b",
-		PeerIdentity:          "app-a",
-		AllowedScopes:         []string{"user:conformance"},
-		Limits:                limitsB,
-		Source:                storeB,
-		Sink:                  storeB,
-		RequireSignedMessages: true,
+		LocalIdentity: "app-b",
+		PeerIdentity:  "app-a",
+		AllowedScopes: []string{"user:conformance"},
+		Limits:        limitsB,
+		Source:        storeB,
+		Sink:          storeB,
 	})
 
 	stB, stA, err := runMTLS(epB, epA)
@@ -1058,13 +1056,12 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 		}
 
 		epA2, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-			LocalIdentity:         "app-a",
-			PeerIdentity:          "app-b",
-			AllowedScopes:         []string{"user:conformance"},
-			Limits:                limitsA,
-			Source:                storeA2,
-			Sink:                  storeA2,
-			RequireSignedMessages: true,
+			LocalIdentity: "app-a",
+			PeerIdentity:  "app-b",
+			AllowedScopes: []string{"user:conformance"},
+			Limits:        limitsA,
+			Source:        storeA2,
+			Sink:          storeA2,
 		})
 		_, stA2, err := runMTLS(epB, epA2)
 		if err != nil {
@@ -1100,13 +1097,12 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 			Payload:       umaispool.BytesPayload([]byte("tampered-different-bytes")),
 		})
 		epA3, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
-			LocalIdentity:         "app-a",
-			PeerIdentity:          "app-b",
-			AllowedScopes:         []string{"user:conformance"},
-			Limits:                limitsA,
-			Source:                storeA3,
-			Sink:                  storeA3,
-			RequireSignedMessages: true,
+			LocalIdentity: "app-a",
+			PeerIdentity:  "app-b",
+			AllowedScopes: []string{"user:conformance"},
+			Limits:        limitsA,
+			Source:        storeA3,
+			Sink:          storeA3,
 		})
 		_, stA3, err := runMTLS(epB, epA3)
 		if err != nil {

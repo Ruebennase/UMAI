@@ -67,11 +67,11 @@ func TestSpoolHandler_FailClosedInitializationAndCrypto(t *testing.T) {
 	if _, err := umaispool.NewHandler(umaispool.HandlerConfig{Authorizer: noopAuth}); !errors.Is(err, umaispool.ErrMissingStorage) {
 		t.Fatalf("Expected ErrMissingStorage when Storage and Relay are nil, got %v", err)
 	}
-	if _, err := umaispool.NewHandler(umaispool.HandlerConfig{Storage: store, AllowUnsigned: true}); !errors.Is(err, umaispool.ErrMissingAuthorizer) {
+	if _, err := umaispool.NewHandler(umaispool.HandlerConfig{Storage: store}); !errors.Is(err, umaispool.ErrMissingAuthorizer) {
 		t.Fatalf("Expected ErrMissingAuthorizer when Authorizer is nil, got %v", err)
 	}
 	if _, err := umaispool.NewHandler(umaispool.HandlerConfig{Storage: store, Authorizer: noopAuth}); !errors.Is(err, umaispool.ErrSigningNotConfigured) {
-		t.Fatalf("Expected ErrSigningNotConfigured when AllowUnsigned is false and SigningConfig is unset, got %v", err)
+		t.Fatalf("Expected ErrSigningNotConfigured when SigningConfig is unset, got %v", err)
 	}
 }
 
@@ -100,8 +100,9 @@ func TestSpoolHandler_AuthorizerGating_And_ReadRoutes(t *testing.T) {
 	var authMode string
 	var seenOps []umaispool.Operation
 	h, err := umaispool.NewHandler(umaispool.HandlerConfig{
-		Storage:     store,
-		RoutePrefix: "/",
+		Storage:          store,
+		AppScopeResolver: umaispool.BlindCourierScopeResolver,
+		RoutePrefix:      "/",
 		Authorizer: func(r *http.Request, op umaispool.Operation) (umaispool.Principal, error) {
 			seenOps = append(seenOps, op)
 			switch authMode {
@@ -207,6 +208,7 @@ func TestSpoolHandler_CustomIdentities_RoutePrefix_CSRF_And_OctetStreamDownloads
 	handlerCRM, err := umaispool.NewHandler(umaispool.HandlerConfig{
 		Storage:              storeCRM,
 		Authorizer:           allowAll,
+		AppScopeResolver:     umaispool.BlindCourierScopeResolver,
 		RoutePrefix:          "/umai-spool",
 		AllowedServerOrigins: []string{"https://crm.example.com"},
 	})

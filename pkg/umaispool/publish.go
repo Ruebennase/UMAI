@@ -22,24 +22,22 @@ var (
 type PublishRequest struct {
 	DataDir           string
 	ID                string // Optional; auto-generated UUIDv4 via GenerateMessageID() when empty
-	SenderID          string // Optional when Signing is provided or AllowUnsigned uses default
-	ReceiverID        string // Optional when Signing is provided or AllowUnsigned uses default
-	ExchangeScope     string // Optional; defaults to "default" when empty
+	SenderID          string // Optional; defaults to Signing.LocalIdentity
+	ReceiverID        string // Optional; defaults to Signing.PeerIdentity
+	ExchangeScope     string // Required (or supplied via Signing.ExchangeScope)
 	Payload           PayloadSource
 	Attachments       []AttachmentReader
 	MaxPayloadSize    int64          // Defaults to 100 MiB when <= 0
 	MaxAttachmentSize int64          // Defaults to 100 MiB when <= 0
-	OmitPartDigests   bool           // Allowed only when AllowUnsigned is true and Signing is nil
-	Signing           *SigningConfig // Required unless AllowUnsigned is explicitly true
-	AllowUnsigned     bool
+	Signing           *SigningConfig // Mandatory Ed25519 signing configuration
 }
 
-// Publish atomically stages and publishes an immutable UMAI 0.2 byte message into <req.DataDir>/outbox/.
+// Publish atomically stages and publishes a signed, immutable UMAI 0.2 byte message into <req.DataDir>/outbox/.
 //
 // Guarantees:
 //   - Verifies or initializes <DataDir>/format.json (spool_format = 2), stopping before writing on legacy or unrecognized directories.
 //   - Requires an explicit principal PayloadSource (EmptyPayload(), BytesPayload(), ReaderPayload(), or JSONPayload()).
-//   - Fails closed with ErrSigningNotConfigured unless req.Signing is valid or req.AllowUnsigned is true.
+//   - Always computes SHA-256 digests on every part and signs the descriptor with Ed25519 (UMAI-SIG-V2); fails closed if req.Signing is missing or invalid.
 //   - Stages descriptor.cbor, meta.json, and parts/part-XXXX.bin inside <req.DataDir>/prepare/ (untouched by server startup recovery).
 //   - Never overwrites or modifies an already-published ScopedKey (returns ErrAlreadyPublished).
 func Publish(req PublishRequest) (*Message, error) {
@@ -52,55 +50,38 @@ func Publish(req PublishRequest) (*Message, error) {
 	if len(req.Attachments) > MaxAttachmentsPerMessage {
 		return nil, ErrTooManyAttachments
 	}
-
-	senderID := req.SenderID
-	receiverID := req.ReceiverID
-	scope := req.ExchangeScope
-	var privKey ed25519.PrivateKey
-
-	if req.Signing != nil {
-		if senderID == "" {
-			senderID = req.Signing.LocalIdentity
-		}
-		if receiverID == "" {
-			receiverID = req.Signing.PeerIdentity
-		}
-		if scope == "" && req.Signing.ExchangeScope != "" {
-			scope = req.Signing.ExchangeScope
-		}
-		if err := ValidateEndpointIdentity(senderID); err != nil {
-			return nil, err
-		}
-		if err := ValidateEndpointIdentity(receiverID); err != nil {
-			return nil, err
-		}
-		if senderID == receiverID {
-			return nil, ErrInvalidIdentity
-		}
-		if len(req.Signing.PrivateKey) != ed25519.PrivateKeySize {
-			return nil, ErrSigningNotConfigured
-		}
-		if len(req.Signing.PeerPublicKey) != 0 && len(req.Signing.PeerPublicKey) != ed25519.PublicKeySize {
-			return nil, ErrSigningNotConfigured
-		}
-		if req.OmitPartDigests {
-			return nil, ErrMissingPartDigests
-		}
-		privKey = req.Signing.PrivateKey
-	} else if !req.AllowUnsigned {
+	if req.Signing == nil || len(req.Signing.PrivateKey) != ed25519.PrivateKeySize {
 		return nil, ErrSigningNotConfigured
-	} else {
-		if senderID == "" {
-			senderID = unsignedDefaultSender
-		}
-		if receiverID == "" {
-			receiverID = unsignedDefaultReceive
-		}
+	}
+	if len(req.Signing.PeerPublicKey) != 0 && len(req.Signing.PeerPublicKey) != ed25519.PublicKeySize {
+		return nil, ErrSigningNotConfigured
 	}
 
+	senderID := req.SenderID
+	if senderID == "" {
+		senderID = req.Signing.LocalIdentity
+	}
+	receiverID := req.ReceiverID
+	if receiverID == "" {
+		receiverID = req.Signing.PeerIdentity
+	}
+	scope := req.ExchangeScope
+	if scope == "" {
+		scope = req.Signing.ExchangeScope
+	}
+	if err := ValidateEndpointIdentity(senderID); err != nil {
+		return nil, err
+	}
+	if err := ValidateEndpointIdentity(receiverID); err != nil {
+		return nil, err
+	}
+	if senderID == receiverID {
+		return nil, ErrInvalidIdentity
+	}
 	if scope == "" {
 		scope = DefaultExchangeScope
 	}
+	privKey := req.Signing.PrivateKey
 
 	var msgID string
 	if strings.TrimSpace(req.ID) == "" {
@@ -169,7 +150,7 @@ func Publish(req PublishRequest) (*Message, error) {
 		attachments:     req.Attachments,
 		maxPayloadBytes: maxPayload,
 		maxAttachBytes:  maxAttach,
-		computeDigests:  !req.OmitPartDigests,
+		computeDigests:  true,
 		signPrivKey:     privKey,
 		createdAt:       &createdAt,
 		syncDir:         SyncDir,
