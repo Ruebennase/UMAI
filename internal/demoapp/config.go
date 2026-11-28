@@ -230,7 +230,63 @@ func ResolveDemoMTLSConfig(cfg Config) (umaispool.MTLSConfig, error) {
 	return buildLoopbackDemoMTLS(localID, peerID)
 }
 
+const (
+	loopbackDemoCACertPEM = "-----BEGIN CERTIFICATE-----\n" +
+		"MIIBajCCARCgAwIBAgICA+gwCgYIKoZIzj0EAwIwKjEoMCYGA1UEAwwfVU1BSSBJ\n" +
+		"bnRlcm9wIFRlc3QgUm9vdCBDQSBQLTI1NjAeFw0yNTAxMDEwMDAwMDBaFw0zNjAx\n" +
+		"MDEwMDAwMDBaMCoxKDAmBgNVBAMMH1VNQUkgSW50ZXJvcCBUZXN0IFJvb3QgQ0Eg\n" +
+		"UC0yNTYwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQXRq7RZNrMgGy9Mdm1bCcX\n" +
+		"JYJ18/pijOWNxJTgjN2g4OcSd4rsM/J+fgFFYcSzyJobB4ME4annyDrhtF4EP/8f\n" +
+		"oyYwJDASBgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBhjAKBggqhkjO\n" +
+		"PQQDAgNIADBFAiEAlOrCkp3wep65oZ+eXyOxCdn9forlpSihz98cJGdmuYgCIAsX\n" +
+		"LXWFhOGQY7ERGamBWGThuVqF9yqvw05X1D+n6Ejz\n" +
+		"-----END CERTIFICATE-----\n"
+
+	loopbackDemoAppACertPEM = "-----BEGIN CERTIFICATE-----\n" +
+		"MIIBjjCCATOgAwIBAgICB9EwCgYIKoZIzj0EAwIwKjEoMCYGA1UEAwwfVU1BSSBJ\n" +
+		"bnRlcm9wIFRlc3QgUm9vdCBDQSBQLTI1NjAeFw0yNTAxMDEwMDAwMDBaFw0zNjAx\n" +
+		"MDEwMDAwMDBaMBAxDjAMBgNVBAMMBWFwcC1hMFkwEwYHKoZIzj0CAQYIKoZIzj0D\n" +
+		"AQcDQgAE/M9Gm1g32HN2ayka9HKksNOUGHtQUe6MaAT3Jii72Kaq/spxIok1M5Ml\n" +
+		"yNSiNvY8kVwc9twl12SLFtO6Btv7NaNjMGEwDAYDVR0TAQH/BAIwADAOBgNVHQ8B\n" +
+		"Af8EBAMCB4AwHQYDVR0lBBYwFAYIKwYBBQUHAwEGCCsGAQUFBwMCMCIGA1UdEQQb\n" +
+		"MBmGF3Vybjp1bWFpOmVuZHBvaW50OmFwcC1hMAoGCCqGSM49BAMCA0kAMEYCIQCa\n" +
+		"ZdJZYKj53EPFSixNKgQlPGN6J/Q0fjR1lRapmhLhNAIhAMoqnc+9ddW/mTGL8kv1\n" +
+		"OrlKx8FO/XYh+Bxw3Eu2PX0V\n" +
+		"-----END CERTIFICATE-----\n"
+
+	loopbackDemoAppAKeyPEM = "-----BEGIN PRIVATE KEY-----\n" +
+		"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg/l5DesuMGFsqcI8/\n" +
+		"fhExI4vaExrfNRJ2yeckTQgMSBihRANCAAT8z0abWDfYc3ZrKRr0cqSw05QYe1BR\n" +
+		"7oxoBPcmKLvYpqr+ynEiiTUzkyXI1KI29jyRXBz23CXXZIsW07oG2/s1\n" +
+		"-----END PRIVATE KEY-----\n"
+
+	loopbackDemoAppBCertPEM = "-----BEGIN CERTIFICATE-----\n" +
+		"MIIBjTCCATOgAwIBAgICB9IwCgYIKoZIzj0EAwIwKjEoMCYGA1UEAwwfVU1BSSBJ\n" +
+		"bnRlcm9wIFRlc3QgUm9vdCBDQSBQLTI1NjAeFw0yNTAxMDEwMDAwMDBaFw0zNjAx\n" +
+		"MDEwMDAwMDBaMBAxDjAMBgNVBAMMBWFwcC1iMFkwEwYHKoZIzj0CAQYIKoZIzj0D\n" +
+		"AQcDQgAEdEIFAX54clZ/iqJ0Jp2Cbe71AFDJnKmsY71jtC0WXr89RgQ2X8kCPBWp\n" +
+		"SnDgJNrOQQLUM/eJFI7ffwuimYKQkqNjMGEwDAYDVR0TAQH/BAIwADAOBgNVHQ8B\n" +
+		"Af8EBAMCB4AwHQYDVR0lBBYwFAYIKwYBBQUHAwEGCCsGAQUFBwMCMCIGA1UdEQQb\n" +
+		"MBmGF3Vybjp1bWFpOmVuZHBvaW50OmFwcC1iMAoGCCqGSM49BAMCA0gAMEUCIBVc\n" +
+		"wTGTxP6JvDL2nhF/TPdDQRcf/dzIx2BvtEwuscJMAiEAlgDWAnyDIkyHUdRX5+3v\n" +
+		"+qaQvPhgl5GokZx+HBlU/sA=\n" +
+		"-----END CERTIFICATE-----\n"
+
+	loopbackDemoAppBKeyPEM = "-----BEGIN PRIVATE KEY-----\n" +
+		"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+x2YyjlaTskhurVN\n" +
+		"O/beofMH0Qi8b0W5qpZFUGfZc3KhRANCAAR0QgUBfnhyVn+KonQmnYJt7vUAUMmc\n" +
+		"qaxjvWO0LRZevz1GBDZfyQI8FalKcOAk2s5BAtQz94kUjt9/C6KZgpCS\n" +
+		"-----END PRIVATE KEY-----\n"
+)
+
 func buildLoopbackDemoMTLS(localID, peerID string) (umaispool.MTLSConfig, error) {
+	if (localID == "app-a" || localID == "app-b") && (peerID == "app-a" || peerID == "app-b") && localID != peerID {
+		if localID == "app-a" {
+			return umaispool.ParseMTLSConfigFromPEM(localID, peerID, []byte(loopbackDemoAppACertPEM), []byte(loopbackDemoAppAKeyPEM), []byte(loopbackDemoCACertPEM))
+		}
+		return umaispool.ParseMTLSConfigFromPEM(localID, peerID, []byte(loopbackDemoAppBCertPEM), []byte(loopbackDemoAppBKeyPEM), []byte(loopbackDemoCACertPEM))
+	}
+
 	demoMTLSMu.Lock()
 	defer demoMTLSMu.Unlock()
 

@@ -52,6 +52,9 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 
 	usingDemoKeys := strings.TrimSpace(cfg.SigningPrivateKey) == "" || strings.TrimSpace(cfg.PeerPublicKey) == ""
 	usingDemoPassword := cfg.AuthPassword == "" || cfg.AuthPassword == "umai123"
+	usingDemoMTLS := cfg.MTLSOverride == nil &&
+		strings.TrimSpace(cfg.TLSCertFile) == "" &&
+		strings.TrimSpace(os.Getenv("UMAI_TLS_CERT_FILE")) == ""
 
 	if !cfg.AllowDemoDefaults {
 		if usingDemoKeys {
@@ -67,6 +70,9 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 		if usingDemoPassword {
 			return nil, fmt.Errorf("refusing to use default demo password for non-loopback deployment (addr=%q, peer=%q): set -pass / UMAI_AUTH_PASS", cfg.ListenAddr, cfg.PeerOrigin)
 		}
+	}
+	if !isLocalOnly && usingDemoMTLS {
+		return nil, fmt.Errorf("refusing to use loopback demo mTLS 1.3 certificates for non-loopback deployment (addr=%q, peer=%q): set UMAI_TLS_CERT_FILE, UMAI_TLS_KEY_FILE, and UMAI_TLS_PEER_CA_FILE", cfg.ListenAddr, cfg.PeerOrigin)
 	}
 
 	if staticDir != "" && cfg.DataDir != "" {

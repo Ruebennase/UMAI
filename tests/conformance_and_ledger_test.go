@@ -18,8 +18,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/umai-protocol/umai/internal/demoapp"
 	"github.com/umai-protocol/umai/pkg/umaispool"
 )
+
+func demoappDefaultMTLSForRole(t *testing.T, role string) umaispool.MTLSConfig {
+	t.Helper()
+	cfg := demoapp.DefaultConfig(role)
+	cfg.AllowDemoDefaults = true
+	mtls, err := demoapp.ResolveDemoMTLSConfig(cfg)
+	if err != nil {
+		t.Fatalf("ResolveDemoMTLSConfig(%s): %v", role, err)
+	}
+	return mtls
+}
 
 // -----------------------------------------------------------------------------
 // 1. Conformance Runner CLI Verification (Static Corpus + Live mTLS 1.3)
@@ -469,3 +481,35 @@ func TestAcceptedLedgerGrowth_And_CommitLatency_ReferenceWorkload(t *testing.T) 
 		t.Fatalf("unexpectedly large accepted.json entry size: %.1f B/record", bytesPerRecord)
 	}
 }
+
+func TestDemoApp_CrossProcessLoopbackMTLS_OutOfTheBox(t *testing.T) {
+	// Verify that two separate OS processes running DefaultConfig("app-a") and DefaultConfig("app-b")
+	// with -demo on loopback resolve mutually trusted deterministic ECDSA P-256 mTLS 1.3 configs
+	// without requiring manual certificate flags.
+	cfgA := demoappDefaultMTLSForRole(t, "app-a")
+	cfgB := demoappDefaultMTLSForRole(t, "app-b")
+
+	rawB, rawA := duplexStreamPair()
+	var errB, errA error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cB, err := umaispool.EstablishMTLSStream(t.Context(), rawB, umaispool.TLSRoleHost, cfgB)
+		errB = err
+		if cB != nil {
+			_ = rawB.Close()
+			_ = cB.Close()
+		}
+	}()
+	cA, err := umaispool.EstablishMTLSStream(t.Context(), rawA, umaispool.TLSRoleEmbedded, cfgA)
+	errA = err
+	_ = rawA.Close()
+	if cA != nil {
+		_ = cA.Close()
+	}
+	<-done
+	if errB != nil || errA != nil {
+		t.Fatalf("loopback -demo mTLS 1.3 handshake failed: host=%v embedded=%v", errB, errA)
+	}
+}
+
