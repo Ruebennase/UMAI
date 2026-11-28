@@ -11,39 +11,18 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
-const (
-	// MaxAttachmentMetaBytes bounds the explicit JSON attachment_meta field in multipart POST /inbox requests.
-	MaxAttachmentMetaBytes = 64 * 1024
-
-	// DefaultMultipartMemory (4 MiB) bounds the multipart parser's in-memory file buffering
-	// (spilling larger uploaded file parts to temporary files cleaned up via MultipartForm.RemoveAll).
-	DefaultMultipartMemory = 4 << 20
-
-	// MultipartEnvelopeOverhead (10 MiB) bounds multipart framing, form fields, and payload overhead
-	// on top of Storage.MaxUploadSize() when wrapping incoming POST bodies in http.MaxBytesReader.
-	MultipartEnvelopeOverhead = 10 << 20
-)
-
-// AttachmentMetaEntry declares explicit per-attachment metadata in multipart POST /inbox uploads.
-type AttachmentMetaEntry struct {
-	Name      string `json:"name"`
-	MediaType string `json:"media_type,omitempty"`
-}
-
-// Operation identifies the spool action being authorized by an Authorizer.
+// Operation identifies the spool or relay action being authorized by an Authorizer.
 type Operation string
 
 const (
-	OpOutboxList       Operation = "outbox:list"
-	OpOutboxRead       Operation = "outbox:read"
-	OpOutboxAck        Operation = "outbox:ack"
-	OpAcceptanceLookup Operation = "inbox:acceptance"
-	OpInboxAccept      Operation = "inbox:accept"
-	OpInboxRead        Operation = "inbox:read"
-	OpRelay            Operation = "relay:stream"
+	OpOutboxList Operation = "outbox:list"
+	OpOutboxRead Operation = "outbox:read"
+	OpInboxRead  Operation = "inbox:read"
+	OpRelay      Operation = "relay:stream"
 )
 
 var (
@@ -58,13 +37,13 @@ type Principal struct {
 	Subject       string
 	SessionKey    string
 	AllowedScopes []string // Optional explicit exchangeScope(s) permitted for this caller
-	RelayOnly     bool     // When true, caller may ONLY invoke OpRelay carriage routes (plaintext/admin routes return 403)
+	RelayOnly     bool     // When true, caller may ONLY invoke OpRelay carriage routes (plaintext routes return 403)
 }
 
 // Authorizer authenticates and authorizes incoming HTTP requests for a given spool Operation.
 type Authorizer func(r *http.Request, op Operation) (Principal, error)
 
-// HandlerConfig configures a reusable HTTP spool Handler (and optional live mTLS 1.3 relay).
+// HandlerConfig configures a reusable HTTP spool Handler and live mTLS 1.3 relay.
 type HandlerConfig struct {
 	Storage              *Storage
 	Authorizer           Authorizer
@@ -75,7 +54,7 @@ type HandlerConfig struct {
 	Relay                *RelayConfig
 }
 
-// Handler exposes the UMAI spool and live mTLS relay HTTP endpoints.
+// Handler exposes own-origin read-only spool inspection and live mTLS 1.3 relay HTTP endpoints.
 type Handler struct {
 	storage       *Storage
 	authorizer    Authorizer
@@ -181,7 +160,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
 }
 
-// RegisterRoutes mounts all UMAI spool and live mTLS relay endpoints onto mux under h.RoutePrefix().
+// RegisterRoutes mounts the live mTLS 1.3 relay routes and own-origin read-only outbox/inbox routes onto mux.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	p := h.routePrefix
 
@@ -196,22 +175,17 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 		return
 	}
 
-	// Outbox endpoints
+	// Own-origin read-only outbox inspection endpoints
 	mux.HandleFunc("GET "+p+"/outbox", h.guard(OpOutboxList, h.handleListOutbox))
 	mux.HandleFunc("GET "+p+"/outbox/{id}", h.guard(OpOutboxRead, h.handleGetOutboxMessage))
 	mux.HandleFunc("GET "+p+"/outbox/{id}/principal", h.guard(OpOutboxRead, h.handleGetOutboxPrincipal))
 	mux.HandleFunc("GET "+p+"/outbox/{id}/attachments/{filename}", h.guard(OpOutboxRead, h.handleGetOutboxAttachment))
-	mux.HandleFunc("POST "+p+"/outbox/ack", h.guard(OpOutboxAck, h.handleAckOutbox))
 
-	// Inbox & acceptance endpoints
+	// Own-origin read-only inbox inspection endpoints
 	mux.HandleFunc("GET "+p+"/inbox", h.guard(OpInboxRead, h.handleListInbox))
 	mux.HandleFunc("GET "+p+"/inbox/{id}", h.guard(OpInboxRead, h.handleGetInboxMessage))
 	mux.HandleFunc("GET "+p+"/inbox/{id}/principal", h.guard(OpInboxRead, h.handleGetInboxPrincipal))
 	mux.HandleFunc("GET "+p+"/inbox/{id}/attachments/{filename}", h.guard(OpInboxRead, h.handleGetInboxAttachment))
-	mux.HandleFunc("POST "+p+"/inbox/acceptance", h.guard(OpAcceptanceLookup, h.handleGetAcceptance))
-	mux.HandleFunc("GET "+p+"/accepted", h.guard(OpInboxRead, h.handleListAccepted))
-	mux.HandleFunc("GET "+p+"/accepted/receipts", h.guard(OpInboxRead, h.handleListAcceptedReceipts))
-	mux.HandleFunc("POST "+p+"/inbox", h.guard(OpInboxAccept, h.handleAcceptMessage))
 }
 
 func applyBaseSecurityHeaders(w http.ResponseWriter) {
@@ -263,8 +237,11 @@ func (h *Handler) guard(op Operation, fn func(w http.ResponseWriter, r *http.Req
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
+
+		// Relay-only / pool credentials carry encrypted mTLS bytes only (OpRelay);
+		// reject any attempt to read plaintext outbox/inbox content.
 		if principal.RelayOnly && op != OpRelay {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden: relay-only credential cannot access application or plaintext endpoints"})
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden: relay-only principal cannot access application content"})
 			return
 		}
 
@@ -274,13 +251,12 @@ func (h *Handler) guard(op Operation, fn func(w http.ResponseWriter, r *http.Req
 
 func (h *Handler) isSameServerOrigin(origin string, r *http.Request) bool {
 	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
 
 	for _, allowed := range h.allowedOrigin {
-		au, aErr := url.Parse(allowed)
-		if aErr == nil && au.Host != "" && strings.EqualFold(u.Scheme, au.Scheme) && strings.EqualFold(u.Host, au.Host) {
+		if strings.EqualFold(origin, allowed) {
 			return true
 		}
 	}
@@ -320,8 +296,6 @@ func (h *Handler) isSameServerOrigin(origin string, r *http.Request) bool {
 // Outbox & Inbox Scope Filtering Helpers
 // -----------------------------------------------------------------------------
 
-// appScopeFilter returns nil when unrestricted (standalone legacy spool without per-principal scopes),
-// or the explicit set of exchangeScope strings permitted for this application caller.
 func (h *Handler) appScopeFilter(principal Principal) (map[string]struct{}, error) {
 	if len(principal.AllowedScopes) > 0 {
 		set := make(map[string]struct{}, len(principal.AllowedScopes))
@@ -407,7 +381,7 @@ func (h *Handler) findScopedInboxMsg(id string, principal Principal) (*Message, 
 }
 
 // -----------------------------------------------------------------------------
-// Outbox Route Handlers
+// Own-Origin Read-Only Outbox & Inbox Route Handlers
 // -----------------------------------------------------------------------------
 
 func (h *Handler) handleListOutbox(w http.ResponseWriter, _ *http.Request, principal Principal) {
@@ -416,7 +390,7 @@ func (h *Handler) handleListOutbox(w http.ResponseWriter, _ *http.Request, princ
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}
-	msgs, err := h.storage.ListOutboxForSession(principal.SessionKey)
+	msgs, err := h.storage.ListOutbox()
 	if err != nil {
 		writeSpoolError(w, err)
 		return
@@ -480,6 +454,7 @@ func (h *Handler) handleGetOutboxPrincipal(w http.ResponseWriter, r *http.Reques
 	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Content-Disposition", "attachment; filename=\"principal.bin\"")
 	_, _ = w.Write(data)
 }
@@ -526,49 +501,6 @@ func (h *Handler) handleGetOutboxAttachment(w http.ResponseWriter, r *http.Reque
 	}
 	http.NotFound(w, r)
 }
-
-type ackRequest struct {
-	IDs      []string          `json:"ids"`
-	Receipts map[string]string `json:"receipts,omitempty"`
-}
-
-func (h *Handler) handleAckOutbox(w http.ResponseWriter, r *http.Request, _ Principal) {
-	if !isJSONContentType(r) {
-		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type must be application/json"})
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4*1024*1024)
-	var req ackRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		if isMaxBytesError(err) {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body exceeds maximum allowed size"})
-			return
-		}
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body"})
-		return
-	}
-	if len(req.IDs) > MaxBatchIDs {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrTooManyIDs.Error()})
-		return
-	}
-
-	var err error
-	if h.storage.HasSigningConfig() || !h.allowUnsigned {
-		err = h.storage.AcknowledgeMessagesVerified(req.IDs, req.Receipts)
-	} else {
-		err = h.storage.AcknowledgeMessages(req.IDs)
-	}
-	if err != nil {
-		writeSpoolError(w, err)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]bool{"acknowledged": true})
-}
-
-// -----------------------------------------------------------------------------
-// Inbox & Acceptance Route Handlers
-// -----------------------------------------------------------------------------
 
 func (h *Handler) handleListInbox(w http.ResponseWriter, _ *http.Request, principal Principal) {
 	scopeSet, sErr := h.appScopeFilter(principal)
@@ -640,6 +572,7 @@ func (h *Handler) handleGetInboxPrincipal(w http.ResponseWriter, r *http.Request
 	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Content-Disposition", "attachment; filename=\"principal.bin\"")
 	_, _ = w.Write(data)
 }
@@ -687,223 +620,6 @@ func (h *Handler) handleGetInboxAttachment(w http.ResponseWriter, r *http.Reques
 	http.NotFound(w, r)
 }
 
-func (h *Handler) handleGetAcceptance(w http.ResponseWriter, r *http.Request, _ Principal) {
-	if !isJSONContentType(r) {
-		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type must be application/json"})
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
-
-	var req struct {
-		IDs []string `json:"ids"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.IDs == nil {
-		if isMaxBytesError(err) {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body exceeds maximum allowed size"})
-			return
-		}
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json body; expected {\"ids\": [...]}"})
-		return
-	}
-
-	results, err := h.storage.GetAcceptance(req.IDs)
-	if err != nil {
-		writeSpoolError(w, err)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"results": results,
-	})
-}
-
-func (h *Handler) handleListAccepted(w http.ResponseWriter, _ *http.Request, _ Principal) {
-	accepted := h.storage.ListAccepted()
-	if accepted == nil {
-		accepted = []string{}
-	}
-	writeJSON(w, http.StatusOK, accepted)
-}
-
-func (h *Handler) handleListAcceptedReceipts(w http.ResponseWriter, _ *http.Request, _ Principal) {
-	receipts := h.storage.ListAcceptedReceipts()
-	writeJSON(w, http.StatusOK, receipts)
-}
-
-func (h *Handler) handleAcceptMessage(w http.ResponseWriter, r *http.Request, _ Principal) {
-	maxUpload := h.storage.MaxUploadSize()
-	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+MultipartEnvelopeOverhead)
-	if err := r.ParseMultipartForm(DefaultMultipartMemory); err != nil {
-		if r.MultipartForm != nil {
-			_ = r.MultipartForm.RemoveAll()
-		}
-		if isMaxBytesError(err) {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": ErrFileTooLarge.Error()})
-			return
-		}
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed parsing multipart form"})
-		return
-	}
-	if r.MultipartForm != nil {
-		defer func() { _ = r.MultipartForm.RemoveAll() }()
-	}
-
-	msgID := r.FormValue("id")
-	if msgID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing message id"})
-		return
-	}
-
-	signatureHex := r.FormValue("signature")
-	payloadMediaType := r.FormValue("payload_media_type")
-
-	var openFiles []io.Closer
-	defer func() {
-		for _, f := range openFiles {
-			_ = f.Close()
-		}
-	}()
-
-	var payloadSrc PayloadSource
-	if pFiles := r.MultipartForm.File["principal"]; len(pFiles) > 0 {
-		if len(pFiles) > 1 || len(r.MultipartForm.Value["payload"]) > 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ambiguous principal payload fields"})
-			return
-		}
-		pf, err := pFiles[0].Open()
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal storage error"})
-			return
-		}
-		openFiles = append(openFiles, pf)
-		payloadSrc = ReaderPayload(pf)
-	} else if vals, hasVal := r.MultipartForm.Value["payload"]; hasVal {
-		if len(vals) != 1 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "multiple payload fields"})
-			return
-		}
-		payloadSrc = BytesPayload([]byte(vals[0]))
-	} else if r.FormValue("empty_payload") == "1" || r.FormValue("empty_payload") == "true" {
-		payloadSrc = EmptyPayload()
-	} else {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrMissingPayload.Error()})
-		return
-	}
-	if payloadMediaType != "" {
-		payloadSrc = payloadSrc.WithMediaType(payloadMediaType)
-	}
-
-	fileHeaders := r.MultipartForm.File["attachments"]
-	if len(fileHeaders) > MaxAttachmentsPerMessage {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrTooManyAttachments.Error()})
-		return
-	}
-
-	metaByName, err := parseAndValidateAttachmentMeta(r.MultipartForm.Value["attachment_meta"], len(fileHeaders))
-	if err != nil {
-		writeSpoolError(w, err)
-		return
-	}
-
-	attReaders := make([]AttachmentReader, 0, len(fileHeaders))
-	seenUploads := make(map[string]bool, len(fileHeaders))
-	for _, fh := range fileHeaders {
-		if err := ValidatePartDisplayName(fh.Filename); err != nil {
-			writeSpoolError(w, err)
-			return
-		}
-		if seenUploads[fh.Filename] {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrDuplicateAttachment.Error()})
-			return
-		}
-		seenUploads[fh.Filename] = true
-
-		declaredMedia, ok := metaByName[fh.Filename]
-		if !ok {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrInvalidAttachmentMeta.Error()})
-			return
-		}
-
-		f, err := fh.Open()
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal storage error"})
-			return
-		}
-		openFiles = append(openFiles, f)
-		attReaders = append(attReaders, AttachmentReader{
-			Name:      fh.Filename,
-			MediaType: declaredMedia,
-			Reader:    f,
-		})
-	}
-
-	var msg *Message
-	if h.storage.HasSigningConfig() || !h.allowUnsigned {
-		msg, err = h.storage.AcceptSignedMessage(msgID, payloadSrc, attReaders, signatureHex)
-	} else {
-		msg, err = h.storage.AcceptMessage(msgID, payloadSrc, attReaders)
-	}
-	if err != nil {
-		writeSpoolError(w, err)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"accepted":    true,
-		"accepted_at": msg.AcceptedAt,
-		"ack_receipt": msg.AckReceipt,
-		"message":     msg,
-	})
-}
-
-func parseAndValidateAttachmentMeta(rawValues []string, expectedCount int) (map[string]string, error) {
-	if len(rawValues) > 1 {
-		return nil, ErrInvalidAttachmentMeta
-	}
-	if len(rawValues) == 0 || strings.TrimSpace(rawValues[0]) == "" {
-		if expectedCount == 0 {
-			return map[string]string{}, nil
-		}
-		return nil, ErrInvalidAttachmentMeta
-	}
-
-	raw := rawValues[0]
-	if len(raw) > MaxAttachmentMetaBytes {
-		return nil, ErrInvalidAttachmentMeta
-	}
-
-	var entries []AttachmentMetaEntry
-	dec := json.NewDecoder(strings.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&entries); err != nil || entries == nil {
-		return nil, ErrInvalidAttachmentMeta
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, ErrInvalidAttachmentMeta
-	}
-
-	if len(entries) > MaxAttachmentsPerMessage || len(entries) != expectedCount {
-		return nil, ErrInvalidAttachmentMeta
-	}
-
-	metaByName := make(map[string]string, len(entries))
-	for _, entry := range entries {
-		if err := ValidatePartDisplayName(entry.Name); err != nil {
-			return nil, ErrInvalidAttachmentMeta
-		}
-		if _, dup := metaByName[entry.Name]; dup {
-			return nil, fmt.Errorf("%w: %s", ErrDuplicateAttachment, entry.Name)
-		}
-		cleanMedia, err := ValidateMediaType(entry.MediaType)
-		if err != nil {
-			return nil, err
-		}
-		metaByName[entry.Name] = cleanMedia
-	}
-	return metaByName, nil
-}
-
 // -----------------------------------------------------------------------------
 // Static Client Script Helper
 // -----------------------------------------------------------------------------
@@ -948,13 +664,6 @@ func serveJSFile(w http.ResponseWriter, r *http.Request, jsDir string, filename 
 // Internal HTTP Helpers
 // -----------------------------------------------------------------------------
 
-func serveBinaryAttachment(w http.ResponseWriter, r *http.Request, path string, downloadName string) {
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", downloadName))
-	http.ServeFile(w, r, path)
-}
-
 func isMaxBytesError(err error) bool {
 	var maxBytesErr *http.MaxBytesError
 	return err != nil && errors.As(err, &maxBytesErr)
@@ -990,7 +699,6 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, ErrTooManyAttachments) ||
 		errors.Is(err, ErrTooManyIDs) ||
 		errors.Is(err, ErrInvalidMediaType) ||
-		errors.Is(err, ErrInvalidAttachmentMeta) ||
 		errors.Is(err, ErrInvalidSignature) ||
 		errors.Is(err, ErrInvalidReceipt) {
 		return http.StatusBadRequest
@@ -1015,11 +723,6 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(data)
-}
-
-func isJSONContentType(r *http.Request) bool {
-	ct := r.Header.Get("Content-Type")
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "application/json")
 }
 
 func isHTTPSRequest(r *http.Request) bool {

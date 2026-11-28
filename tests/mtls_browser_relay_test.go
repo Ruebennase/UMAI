@@ -637,7 +637,7 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 	// -------------------------------------------------------------------------
 	// Case C: Relay-Only / Pool Credential Restrictions + Pooled Delivery Success
 	// -------------------------------------------------------------------------
-	// 1. Verify tok-pool-1 CANNOT read plaintext, list outbox/inbox, post arbitrary /inbox, or /outbox/ack!
+	// 1. Verify tok-pool-1 CANNOT read plaintext or list outbox/inbox!
 	for _, forbiddenPoolCall := range []struct {
 		method string
 		url    string
@@ -646,9 +646,7 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 	}{
 		{"GET", srvA.URL + "/api/outbox", "", ""},
 		{"GET", srvA.URL + "/api/outbox/" + billMsg1.ID + "/principal", "", ""},
-		{"POST", srvA.URL + "/api/outbox/ack", `{"ids":["` + billMsg1.ID + `"]}`, "application/json"},
 		{"GET", srvB.URL + "/api/inbox", "", ""},
-		{"POST", srvB.URL + "/api/inbox", "x", "multipart/form-data; boundary=x"},
 	} {
 		req, _ := http.NewRequest(forbiddenPoolCall.method, forbiddenPoolCall.url, strings.NewReader(forbiddenPoolCall.body))
 		req.Header.Set("Authorization", "Bearer tok-pool-1")

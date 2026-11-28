@@ -488,7 +488,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/outbox/refusals", s.requireAuth(s.handleListOutboxRefusals))
 	s.mux.HandleFunc("DELETE /api/outbox/{id}", s.requireAuth(s.handleDeleteOutbox))
 
-	// Reusable UMAI Spool Endpoints (/api/outbox, /api/outbox/{id}, /api/outbox/ack, /api/inbox, /api/inbox/acceptance, etc.)
+	// Reusable UMAI Spool & Live mTLS 1.3 Relay Endpoints (/api/relay/*, GET /api/outbox*, GET /api/inbox*)
 	s.spool.RegisterRoutes(s.mux)
 
 	// Reusable UMAI Browser Scripts (/js/umai.js and /js/umai-spool.js)
@@ -597,13 +597,18 @@ func (s *Server) handleListDocs(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, docs)
 }
 
+const (
+	defaultMultipartMemory    = 4 << 20
+	multipartEnvelopeOverhead = 10 << 20
+)
+
 func (s *Server) handleUploadDoc(w http.ResponseWriter, r *http.Request) {
 	maxUpload := s.cfg.MaxUploadSize
 	if maxUpload <= 0 {
 		maxUpload = umaispool.DefaultMaxUploadSize
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+umaispool.MultipartEnvelopeOverhead)
-	if err := r.ParseMultipartForm(umaispool.DefaultMultipartMemory); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+multipartEnvelopeOverhead)
+	if err := r.ParseMultipartForm(defaultMultipartMemory); err != nil {
 		if r.MultipartForm != nil {
 			_ = r.MultipartForm.RemoveAll()
 		}

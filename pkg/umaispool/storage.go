@@ -21,7 +21,6 @@ const (
 	MaxAttachmentsPerMessage = 50
 	MaxBatchIDs              = 1000
 	DefaultMaxUploadSize     = 100 * 1024 * 1024
-	OutboxLeaseDuration      = 15 * time.Second
 
 	formatFileName         = "format.json"
 	descriptorFileName     = "descriptor.cbor"
@@ -34,10 +33,9 @@ const (
 var (
 	ErrNotFound              = errors.New("not found")
 	ErrInvalidID             = errors.New("invalid identifier")
-	ErrAlreadyAccepted       = errors.New("message already accepted")
-	ErrConflictingDuplicate  = errors.New("conflicting message descriptor or content for already-accepted ID")
-	ErrInvalidAttachmentMeta = errors.New("invalid attachment_meta: must match uploaded attachments 1:1 without duplicates")
-	ErrTraversal             = errors.New("invalid file path / directory traversal detected")
+	ErrAlreadyAccepted      = errors.New("message already accepted")
+	ErrConflictingDuplicate = errors.New("conflicting message descriptor or content for already-accepted ID")
+	ErrTraversal            = errors.New("invalid file path / directory traversal detected")
 	ErrFileTooLarge          = errors.New("part or file exceeds maximum allowed size")
 	ErrDuplicateAttachment   = errors.New("duplicate attachment filename in message")
 	ErrTooManyAttachments    = errors.New("too many attachments in message")
@@ -206,7 +204,6 @@ type Storage struct {
 	defaultScope      string
 	acceptedRecords   map[string]AcceptedRecord // keyed by ScopedKey.CanonicalString()
 	pendingCommits    map[string]*Message       // keyed by ScopedKey.CanonicalString()
-	inFlightUntil     map[string]time.Time      // keyed by ScopedKey.CanonicalString()
 	syncDirFn         func(string) error
 	signingConfigured bool
 	localIdentity     string
@@ -393,7 +390,6 @@ func NewStorage(dataDir string, maxUploadSize int64) (*Storage, error) {
 		defaultScope:      DefaultExchangeScope,
 		acceptedRecords:   make(map[string]AcceptedRecord),
 		pendingCommits:    make(map[string]*Message),
-		inFlightUntil:     make(map[string]time.Time),
 		syncDirFn:         SyncDir,
 		maxActiveAttempts: 16,
 		maxStagingBytes:   defaultStagingBytes,
@@ -1249,31 +1245,8 @@ func (s *Storage) resolveInboxScopedLocked(key ScopedKey) (string, *Message, err
 	return "", nil, ErrNotFound
 }
 
-// ListOutbox returns all active messages in outbox, prioritizing unclaimed messages first.
+// ListOutbox returns all active published messages in outbox.
 func (s *Storage) ListOutbox() ([]*Message, error) {
-	return s.ListOutboxForSession("")
-}
-
-// ListOutboxByScope returns all active outbox messages matching exchangeScope.
-func (s *Storage) ListOutboxByScope(exchangeScope string) ([]*Message, error) {
-	if err := ValidateExchangeScope(exchangeScope); err != nil {
-		return nil, err
-	}
-	all, err := s.ListOutbox()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*Message, 0, len(all))
-	for _, m := range all {
-		if m.ExchangeScope == exchangeScope {
-			out = append(out, m)
-		}
-	}
-	return out, nil
-}
-
-// ListOutboxForSession returns active outbox messages, deterministically rotating unclaimed items per sessionKey.
-func (s *Storage) ListOutboxForSession(sessionKey string) ([]*Message, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1282,9 +1255,7 @@ func (s *Storage) ListOutboxForSession(sessionKey string) ([]*Message, error) {
 		return nil, err
 	}
 
-	now := time.Now().UTC()
-	var unclaimed []*Message
-	var inFlight []*Message
+	var messages []*Message
 	seen := make(map[string]bool)
 
 	for _, entry := range entries {
@@ -1305,28 +1276,27 @@ func (s *Storage) ListOutboxForSession(sessionKey string) ([]*Message, error) {
 			continue
 		}
 		seen[canon] = true
-		if leaseUntil, ok := s.inFlightUntil[canon]; ok && now.Before(leaseUntil) {
-			inFlight = append(inFlight, msg)
-		} else {
-			unclaimed = append(unclaimed, msg)
-		}
+		messages = append(messages, msg)
 	}
-
-	if sessionKey != "" && len(unclaimed) > 1 {
-		h := sha256.Sum256([]byte(sessionKey))
-		offset := int(h[0]) % len(unclaimed)
-		if offset > 0 {
-			rotated := make([]*Message, 0, len(unclaimed))
-			rotated = append(rotated, unclaimed[offset:]...)
-			rotated = append(rotated, unclaimed[:offset]...)
-			unclaimed = rotated
-		}
-	}
-
-	messages := make([]*Message, 0, len(unclaimed)+len(inFlight))
-	messages = append(messages, unclaimed...)
-	messages = append(messages, inFlight...)
 	return messages, nil
+}
+
+// ListOutboxByScope returns all active outbox messages matching exchangeScope.
+func (s *Storage) ListOutboxByScope(exchangeScope string) ([]*Message, error) {
+	if err := ValidateExchangeScope(exchangeScope); err != nil {
+		return nil, err
+	}
+	all, err := s.ListOutbox()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*Message, 0, len(all))
+	for _, m := range all {
+		if m.ExchangeScope == exchangeScope {
+			out = append(out, m)
+		}
+	}
+	return out, nil
 }
 
 // ListOutboxIDs returns message IDs currently in the outbox.
@@ -1342,16 +1312,15 @@ func (s *Storage) ListOutboxIDs() ([]string, error) {
 	return ids, nil
 }
 
-// GetOutboxMessageScoped retrieves a specific outbox message by ScopedKey and places a soft lease on it.
+// GetOutboxMessageScoped retrieves a specific outbox message by ScopedKey.
 func (s *Storage) GetOutboxMessageScoped(key ScopedKey) (*Message, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	_, msg, err := s.resolveOutboxScopedLocked(key)
 	if err != nil {
 		return nil, err
 	}
-	s.inFlightUntil[key.CanonicalString()] = time.Now().UTC().Add(OutboxLeaseDuration)
 	return msg, nil
 }
 
@@ -1362,12 +1331,11 @@ func (s *Storage) GetOutboxMessage(id string) (*Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	defKey := s.defaultOutboxKeyLocked(cleanID)
 	if _, msg, err := s.resolveOutboxScopedLocked(defKey); err == nil {
-		s.inFlightUntil[defKey.CanonicalString()] = time.Now().UTC().Add(OutboxLeaseDuration)
 		return msg, nil
 	}
 
@@ -1376,7 +1344,6 @@ func (s *Storage) GetOutboxMessage(id string) (*Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.inFlightUntil[msg.ScopedKey().CanonicalString()] = time.Now().UTC().Add(OutboxLeaseDuration)
 	return msg, nil
 }
 
@@ -1505,11 +1472,9 @@ func (s *Storage) AcknowledgeOutbox(acks []AckConfirmation, requireSignedReceipt
 		if err := ack.Key.Validate(); err != nil {
 			return err
 		}
-		canon := ack.Key.CanonicalString()
 		msgDir, outMsg, resolveErr := s.resolveOutboxScopedLocked(ack.Key)
 		if resolveErr != nil {
 			if errors.Is(resolveErr, ErrNotFound) {
-				delete(s.inFlightUntil, canon)
 				continue
 			}
 			return fmt.Errorf("reading outbox message %s for ACK verification: %w", ack.Key.MessageID, resolveErr)
@@ -1532,7 +1497,6 @@ func (s *Storage) AcknowledgeOutbox(acks []AckConfirmation, requireSignedReceipt
 			}
 		}
 
-		delete(s.inFlightUntil, canon)
 		if err := os.RemoveAll(msgDir); err != nil {
 			return err
 		}
@@ -1563,7 +1527,6 @@ func (s *Storage) AcknowledgeMessages(ids []string) error {
 		if errors.Is(resolveErr, ErrNotFound) {
 			msgDir, _, resolveErr = s.findUniqueDirByIDLocked(s.outboxDir, cleanID)
 		}
-		delete(s.inFlightUntil, key.CanonicalString())
 		if resolveErr == nil && msgDir != "" {
 			if err := os.RemoveAll(msgDir); err != nil {
 				return err

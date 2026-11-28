@@ -319,7 +319,7 @@ The reference browser-to-own-backend adapter uses ordinary same-origin HTTP(S) r
    - Re-authentication runs on every HTTP relay request; logout, session expiry, or revocation invalidates the path before granting further reads, writes, commits, or retirements. Another authorized session for the same user/scope may open a new mTLS connection to reconcile or complete pending work.
 2. **Explicit Pool Policy (`PoolGrant`):**
    - Operators MAY explicitly configure named relay-only/pool principals permitted to carry encrypted mTLS bytes for specified `(peerIdentity, exchangeScopes)` when both endpoints authorize those scopes.
-   - Pool / `RelayOnly` credentials receive **carriage permission (`OpRelay`) only**: any attempt by a `RelayOnly` credential to invoke plaintext/application routes (`GET /outbox`, `GET /inbox`, part downloads, `POST /outbox/ack`, `POST /inbox`) MUST be rejected with `403 Forbidden`.
+   - Pool / `RelayOnly` credentials receive **carriage permission (`OpRelay`) only**: any attempt by a `RelayOnly` credential to invoke plaintext/application routes (`GET /outbox*`, `GET /inbox*`, or part downloads) MUST be rejected with `403 Forbidden`.
 3. **Backend-Owned Outbox Discovery:**
    - Each spool runs **at most one** shared configurable periodic scan across all active relay paths (plus optional in-process wakeup on `CreateOutbox`), filtering offers per path by `agreedScopes`.
 
@@ -380,7 +380,7 @@ While mTLS 1.3 (`umai-mtls-1`) authenticates live peer endpoints in transit, pro
 4. **Verification Rule:** When `requireSignedMessages` is enabled (the reference production default), the receiver MUST verify `Ed25519.Verify(peer_public_key, sig_input, signature)` AND confirm `descriptor.senderID == expectedPeerIdentity` and `descriptor.receiverID == localIdentity` **before** committing the attempt.
 
 ### 9.2 Standalone Acceptance Receipt (`UMAI-ACK-V2`)
-1. **Direct Binding to `DescriptorRef`:** Unlike UMAI `0.1` (which bound receipts to a message signature string), UMAI `0.2` binds durable receiver acceptance directly to the 32-byte `DescriptorRef`. Consequently, `UMAI-ACK-V2` works uniformly whether or not an independent `UMAI-SIG-V2` object signature was attached.
+1. **Direct Binding to `DescriptorRef`:** UMAI `0.2` binds durable receiver acceptance directly to the 32-byte `DescriptorRef`. Consequently, `UMAI-ACK-V2` works uniformly whether or not an independent `UMAI-SIG-V2` object signature was attached.
 2. **Exact Signed Byte Sequence (`44` bytes):**
    ```text
    ack_input = "UMAI-ACK-V2" || 0x00 || DescriptorRef
@@ -458,17 +458,7 @@ Third-party implementers validate wire compliance using `testdata/fixtures/` and
 4. `testdata/fixtures/multichunk_and_64bit_v2.json`: Multi-chunk `5 GiB` descriptor, `GET` window at the `4 GiB` (`2^32`) boundary, and 64-bit `CHUNK` range mappings.
 5. `testdata/fixtures/signatures_ed25519_v2.json`: Independent RFC 8032 `UMAI-SIG-V2` and `UMAI-ACK-V2` signatures, receipts, and signed `PUT`/`ACK` frames.
 
-### 11.3 Versioned Specification Changelog
-- **`0.2` (Experimental Draft — November 2026):**
-  - Replaced JSON-tree principal payloads and browser wire `version: 1` with exact opaque byte semantics (`parts = [principal, *attachment]`, zero-byte principal allowed, `version: 2` fail-closed discriminator).
-  - Defined deterministic CBOR Descriptor v1 (`MaxDescriptorBytes = 64 KiB`, `MaxSafeContentBytes = 2^53 - 1`) and stable `DescriptorRef = SHA-256("UMAI descriptor 1\x00" || cbor)`.
-  - Replaced plaintext browser-inspected `OFFER`/`GET`/`PUT`/`ACK` JSON frames with an end-to-end mutually authenticated **TLS 1.3** stream (`ALPN "umai-mtls-1"`, 0-RTT disabled, `urn:umai:endpoint:<id>` SAN URI verification) carried over ordinary same-origin HTTPS requests and `MessagePort` per-direction `FRAME_CREDIT` flow control.
-  - Added `ScopedKey = (senderID, receiverID, exchangeScope, messageID)` isolation, user-scoped default relay authorization (`"user:<subject>"`), and explicit `RelayOnly` pool carriage grants.
-  - Added pre-body receiver admission (`AdmitTransfer`), typed `REFUSE` outcomes, compact progress bitsets, bounded chunk work leases, multi-path handover across `2^32` boundaries, standalone `UMAI-SIG-V2` / `UMAI-ACK-V2` Ed25519 signatures, and versioned `spool_format: 2` storage.
-- **`0.1` (Initial Proof of Concept — Historical):**
-  - Browser-driven JSON payload + `File` `MessagePort` state machine (`version: 1`), multipart HTTP spool routes, and whole-message Ed25519 canonical JSON/metadata signing.
-
-### 11.4 Errata, Security Reporting & Profile Review Policy
+### 11.3 Errata, Security Reporting & Profile Review Policy
 - **Errata & Ambiguities:** Specification errata and test-vector discrepancies SHOULD be filed in the repository issue tracker referencing the exact `SPEC.md` section and fixture name.
 - **Security Reporting:** Suspected protocol, TLS binding, or reference-implementation vulnerabilities MUST follow the coordinated disclosure procedure in `SECURITY.md` rather than public issues.
 - **Review Rule for New Profiles & Extensions:** Every proposed profile (e.g., alternative post-quantum TLS/signature suites or non-HTTP local stream bindings) MUST provide:

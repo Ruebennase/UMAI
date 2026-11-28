@@ -10,7 +10,6 @@
   }
   root.UMAI = root.UMAI || {};
   root.UMAI.createHttpRelayAdapter = exportsObj.createHttpRelayAdapter;
-  root.UMAI.createHttpSpoolAdapter = exportsObj.createHttpSpoolAdapter;
   root.UMAI.validateMediaType = exportsObj.validateMediaType;
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
@@ -280,7 +279,6 @@
 
   return {
     createHttpRelayAdapter: createHttpRelayAdapter,
-    createHttpSpoolAdapter: createHttpRelayAdapter,
     validateMediaType: validateMediaType
   };
 });

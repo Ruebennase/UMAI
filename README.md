@@ -111,7 +111,6 @@ node tests/umai_js_test.js
 ├── SPEC.md                                 # Normative UMAI 0.2 wire, framing, mTLS 1.3 & conformance spec
 ├── INTEGRATION_GUIDE.md                    # 3 adopter paths, custom sinks, spool_format: 2 & ops guide
 ├── SECURITY.md                             # Threat model, mTLS/Ed25519 key rotation & disclosure policy
-├── UMAI_0.1_Coding_Agent_Assignment.md     # Historical 0.1 PoC assignment (archived reference)
 ├── js/
 │   ├── umai.js                             # Reusable browser relay (Wire v2, MessagePort + FRAME_CREDIT)
 │   └── umai-spool.js                       # Same-origin HTTPS byte-relay adapter (/relay/{open,read,write,close})
