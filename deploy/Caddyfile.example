@@ -1,41 +1,52 @@
-# Caddyfile.example — UMAI 0.1 Production Deployment Configuration
+# Caddyfile.example — UMAI 0.2 Production Deployment Configuration
 #
-# Reverse-proxy setup for two independent domains hosting Application A and Application B
-# on a single VPS with automatic TLS certificate provisioning.
+# Reverse-proxy setup for two independent domains hosting Application A (embedded/companion)
+# and Application B (host) with automatic outer HTTPS certificate provisioning.
 #
-# Replace 'app-a.example.org' and 'app-b.example.net' with your actual registered domain names.
+# Replace 'app-a.example.org' and 'app-b.example.net' with your registered domain names.
 #
-# IMPORTANT: When PeerOrigin or PeerEmbedURL is a non-loopback origin, the demo servers
-# (internal/demoapp) refuse to start with built-in demo keys or the default demo password
-# even when listening on 127.0.0.1. Always supply explicit Ed25519 keys and credentials:
+# IMPORTANT: In UMAI 0.2, outer HTTPS terminates at Caddy while inner end-to-end mTLS 1.3
+# ("umai-mtls-1") terminates inside each application's Go UMAI handler (/api/relay/*).
+# Non-loopback deployments refuse built-in demo keys and default passwords. Provision
+# explicit ECDSA P-256 mTLS PEM files, Ed25519 signing keys, and authentication credentials:
 #
-#   UMAI_SIGNING_PRIVATE_KEY=<app-a-priv-hex> \
-#   UMAI_PEER_PUBLIC_KEY=<app-b-pub-hex> \
+#   UMAI_TLS_CERT_FILE=/etc/umai/app-a-cert.pem \
+#   UMAI_TLS_KEY_FILE=/etc/umai/app-a-key.pem \
+#   UMAI_TLS_PEER_CA_FILE=/etc/umai/peer-b-ca.pem \
+#   UMAI_SIGNING_PRIVATE_KEY=<app-a-ed25519-priv-hex> \
+#   UMAI_PEER_PUBLIC_KEY=<app-b-ed25519-pub-hex> \
 #   UMAI_AUTH_PASS=<strong-password-a> \
-#   ./bin/app-a -addr 127.0.0.1:8081 -peer https://app-b.example.net
+#   ./bin/app-a -addr 127.0.0.1:8081 -data /var/lib/umai/app-a -peer https://app-b.example.net
 #
-#   UMAI_SIGNING_PRIVATE_KEY=<app-b-priv-hex> \
-#   UMAI_PEER_PUBLIC_KEY=<app-a-pub-hex> \
+#   UMAI_TLS_CERT_FILE=/etc/umai/app-b-cert.pem \
+#   UMAI_TLS_KEY_FILE=/etc/umai/app-b-key.pem \
+#   UMAI_TLS_PEER_CA_FILE=/etc/umai/peer-a-ca.pem \
+#   UMAI_SIGNING_PRIVATE_KEY=<app-b-ed25519-priv-hex> \
+#   UMAI_PEER_PUBLIC_KEY=<app-a-ed25519-pub-hex> \
 #   UMAI_AUTH_PASS=<strong-password-b> \
-#   ./bin/app-b -addr 127.0.0.1:8082 \
+#   ./bin/app-b -addr 127.0.0.1:8082 -data /var/lib/umai/app-b \
 #     -peer https://app-a.example.org \
-#     -embed-url https://app-a.example.org/sync.html
+#     -embed-url https://app-a.example.org/?embedded=true
+#
+# Scale-out routing note: If an application runs multiple stateless web replicas, route
+# /api/relay/* to the dedicated UMAI handler instance (or owner-pinned replica) that holds
+# live inner TLS 1.3 connection state.
 
 # ==============================================================================
-# Application A (Embedded Peer)
+# Application A (Embedded / Companion Peer — Inner TLS 1.3 Server)
 # ==============================================================================
 app-a.example.org {
-    # Reverse proxy to local Go server for App A
     reverse_proxy 127.0.0.1:8081 {
         header_up Host {host}
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-For {remote_host}
         header_up X-Forwarded-Proto https
+        flush_interval -1
     }
 
-    # Security Headers:
-    # Content-Security-Policy frame-ancestors explicitly allows https://app-b.example.net
-    # to embed Application A within an iframe.
+    # Content-Security-Policy frame-ancestors allows https://app-b.example.net
+    # to embed Application A when third-party cookies or Storage Access are available;
+    # companion-window mode (window.open) works even when third-party cookies are blocked.
     header {
         Content-Security-Policy "frame-ancestors 'self' https://app-b.example.net; default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"
         X-Content-Type-Options "nosniff"
@@ -44,10 +55,8 @@ app-a.example.org {
         -X-Frame-Options
     }
 
-    # Enable compression
     encode gzip zstd
 
-    # Logging
     log {
         output file /var/log/caddy/app-a.access.log
         format console
@@ -55,19 +64,17 @@ app-a.example.org {
 }
 
 # ==============================================================================
-# Application B (Host Page)
+# Application B (Host Page — Inner TLS 1.3 Client)
 # ==============================================================================
 app-b.example.net {
-    # Reverse proxy to local Go server for App B
     reverse_proxy 127.0.0.1:8082 {
         header_up Host {host}
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-For {remote_host}
         header_up X-Forwarded-Proto https
+        flush_interval -1
     }
 
-    # Security Headers:
-    # Application B is the host and embeds App A via frame-src, but does not allow itself to be framed.
     header {
         Content-Security-Policy "frame-ancestors 'none'; frame-src 'self' https://app-a.example.org; default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"
         X-Content-Type-Options "nosniff"
@@ -76,10 +83,8 @@ app-b.example.net {
         X-Frame-Options "DENY"
     }
 
-    # Enable compression
     encode gzip zstd
 
-    # Logging
     log {
         output file /var/log/caddy/app-b.access.log
         format console

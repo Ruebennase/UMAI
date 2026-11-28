@@ -1,676 +1,214 @@
-# Developer Integration Guide: Integrating Applications with UMAI
+# UMAI 0.2 Integration & Operations Guide
 
-**How to connect legacy, enterprise, or modern web applications without server-to-server APIs**
-
----
-
-## 1. The Core Philosophy of UMAI
-
-Traditional enterprise integration typically requires direct server-to-server communication:
-- Complex firewall exceptions and VPN tunnels between corporate networks.
-- Mutual TLS certificates, API gateways, and service accounts.
-- Heavy middleware (message brokers, iPaaS, ETL pipelines).
-- Weeks or months of cross-department security reviews and coordination.
-
-For legacy systems, adding modern server-to-server REST or gRPC APIs is often high-risk, expensive, or impossible.
-
-### The UMAI Alternative: User-Mediated Integration
-
-In enterprise workflows, **the authorized human user is already authenticated to both applications in their browser**:
-
-```text
-┌─────────────────────────────────────────────────────────────┐
-│                       User's Browser                        │
-│                                                             │
-│  ┌─────────────────────────┐   ┌─────────────────────────┐  │
-│  │  Host Application (B)   │   │ Embedded Application (A)│  │
-│  │   (e.g. Accounting)     │   │     (e.g. Legacy ERP)   │  │
-│  │                         │   │                         │  │
-│  │    [ UMAI Adapter ]     │◄─►│    [ UMAI Adapter ]     │  │
-│  └────────────┬────────────┘   └────────────┬────────────┘  │
-└───────────────┼─────────────────────────────┼───────────────┘
-                │                             │
-       (Local HTTP Session)          (Local HTTP Session)
-                │                             │
-                ▼                             ▼
-     ┌─────────────────────┐       ┌─────────────────────┐
-     │  App B Server (DB)  │       │  App A Server (DB)  │
-     │   (e.g. Internal)   │       │   (e.g. Isolated)   │
-     └─────────────────────┘       └─────────────────────┘
-         ▲                                     ▲
-         │                                     │
-         └────── NO DIRECT SERVER CONNECTION ──┘
-```
-
-The browser acts as a secure, sandboxed mediator:
-1. Applications communicate purely via client-side Web APIs (`postMessage`, `MessageChannel`, Structured Clone).
-2. Binary files (`File` / `Blob`) are transferred in-memory with byte-level integrity.
-3. Neither server needs public API exposure, inbound ports, or cross-network access.
-4. Legacy applications only need to load the in-browser script and connect their existing UI or storage through a simple adapter—without writing any server-to-server APIs.
+This guide covers adopting **UMAI 0.2** (`Browser Wire Version 2`) in production web applications: choosing an integration path, working with the versioned filesystem spool (`spool_format: 2`) or custom database sinks, surfacing accepted content and peer limit refusals in your UI, managing mTLS 1.3 and Ed25519 keys, and deploying behind reverse proxies and load balancers.
 
 ---
 
-## 2. Architecture: Separation of Concerns
+## 1. Three Short Adopter Paths
 
-UMAI keeps four responsibilities strictly distinct:
+### Path A — Two-Origin Spool & Protected Browser Relay (Out-of-the-Box Go + JS)
 
-```mermaid
-graph TD
-    subgraph Layer 1: Application Frontend
-        A1[User Experience & Content Interpretation]
-        A2[Admission Policy & Manual-Transfer Alternatives]
-    end
+Use `pkg/umaispool.Handler` on your Go backend together with `js/umai.js` and `js/umai-spool.js` in the browser when you want zero-dependency durable spooling, mTLS 1.3 termination, and automatic retry/handover out of the box.
 
-    subgraph Layer 2: Storage / Spool Implementation
-        B1[getOutboxIds / Immutable Publication]
-        B2[getMessage / Complete Retrieval]
-        B3[getAcceptance / Duplicate Recognition]
-        B4[acceptMessage / Durable Atomic Commit]
-        B5[onAcknowledged / Verified Outbox Cleanup]
-    end
-
-    subgraph Layer 3: Protocol & umai.js
-        C1[umai.js / UmaiSession]
-        C2[Origin-Pinned MessagePort & Bounded Queues]
-        C3[OFFER / GET / PUT / ACK Reconciliation]
-    end
-
-    subgraph Layer 4: Downstream Business Processing
-        D1[Domain Validation, Case Assignment & Classification]
-    end
-
-    A1 --> B1
-    B4 --> D1
-    B1 --> C1
-    B2 --> C1
-    B3 --> C1
-    B4 --> C1
-    B5 --> C1
-```
-
-1. **Protocol and `js/umai.js`:** Connection security, bounded protocol processing, reconciliation, transfer coordination, and technical acceptance signaling. Has **zero** DOM knowledge, zero styling, zero framework dependencies, and no knowledge of your server technology.
-2. **Application Frontend:** User experience, content interpretation, application-specific admission policy, business workflow, and manual-transfer alternatives (such as oversized-document pickup).
-3. **Storage / Spool Implementation (via the 5-Method Adapter):** Independent authorization and technical validation, immutable publication, durable acceptance, integrity verification, and duplicate recognition.
-4. **Business Processing (Outside UMAI):** Domain validation, importing into business cases, classification, and subsequent actions—all occurring *after* technical acceptance.
-
----
-
-## 3. The 5-Method Storage Contract
-
-To integrate an application with UMAI, you provide a JavaScript object implementing five asynchronous methods:
-
-```typescript
-interface UmaiStorageAdapter {
-  // 1. Returns a list of pending message IDs waiting in the local outbox
-  getOutboxIds(): Promise<string[]>;
-
-  // 2. Returns the complete message payload, native File objects, and optional server signature (Rule 3).
-  // Retrieval is all-or-nothing: return null ONLY when the message no longer exists in the outbox;
-  // if metadata or ANY attachment fails to load completely, throw an error rather than returning fewer files.
-  getMessage(id: string): Promise<{
-    id: string;
-    payload: any;
-    attachments: File[];
-    signature?: string; // Optional opaque signature generated by the sending server
-  } | null>;
-
-  // 3. Checks a batch of message IDs for durable past acceptance (Rule 5).
-  // Must return a plain ID-keyed object containing an explicit { accepted: boolean, ackReceipt?: string }
-  // own-property entry for EVERY requested ID in `ids`. If the call throws or ANY requested ID is missing
-  // or malformed, the entire batch fails validation (zero ACKs, zero GETs) and retries with capped backoff.
-  getAcceptance(ids: string[]): Promise<Record<string, { accepted: boolean; ackReceipt?: string }>>;
-
-  // 4. Atomically commits an incoming complete message, its File attachments, and its durable Accepted Set
-  // record (Rules 3 & 4). `umai.js` relies on the adapter fulfilling this durability contract before returning
-  // `{ accepted: true, ackReceipt }` (or `true`). Must also handle concurrent or repeated calls for an
-  // already-accepted ID idempotently without duplicate import, returning its original `ackReceipt`.
-  // Returning `false` / `{ accepted: false }` signals failure and triggers retry/cutoff—never use it as a
-  // session-only or non-durable receipt mode.
-  acceptMessage(msg: {
-    id: string;
-    payload: any;
-    attachments: File[];
-    signature?: string;
-  }): Promise<{ accepted: boolean; ackReceipt?: string } | boolean>;
-
-  // 5. Cleans up acknowledged message IDs from the outbox (Rule 6), passing any signed ACK receipts.
-  onAcknowledged(ids: string[], receipts?: Record<string, string>): Promise<void>;
+#### 1. Backend Mounting (`pkg/umaispool`)
+```go
+storage, err := umaispool.NewStorage("/var/lib/umai/app-b", 100<<20)
+if err != nil {
+    log.Fatal(err) // Fails closed if directory contains legacy 0.1 or non-UMAI files
 }
-```
+if err := storage.SetSigningConfig(umaispool.SigningConfig{
+    LocalIdentity: "app-b",
+    PeerIdentity:  "app-a",
+    PrivateKey:    ownEd25519Priv,
+    PeerPublicKey: peerEd25519Pub,
+}); err != nil {
+    log.Fatal(err)
+}
 
----
+mtlsCfg, err := umaispool.ParseMTLSConfigFromPEM("app-b", "app-a", certPEM, keyPEM, peerCAPEM)
+if err != nil {
+    log.Fatal(err)
+}
 
-## 4. Step-by-Step Integration
-
-### Step 1: Prepare the Embedded Application (e.g. Legacy App A)
-
-If Application A (`https://app-a.company.com`) is embedded inside Application B (`https://app-b.company.org`) via an `<iframe>`:
-
-#### A. Set Content-Security-Policy & Session Cookie Attributes (Server-side)
-1. **Allow Application B's specific origin to embed Application A** (avoid wildcards `*`, and ensure any legacy `X-Frame-Options: DENY` or `SAMEORIGIN` header is removed on the embedded route):
-   ```http
-   Content-Security-Policy: frame-ancestors 'self' https://app-b.company.org;
-   ```
-2. **Configure Third-Party Session Cookies for Cross-Origin Iframes (CHIPS):**
-   Because Application A and Application B run on different domains, modern browsers treat Application A's cookies inside the iframe as third-party cookies. To prevent users from being logged out inside the iframe, Application A must issue its session cookie over HTTPS with `SameSite=None`, `Secure`, and the `Partitioned` attribute (CHIPS — *Cookies Having Independent Partitioned State*):
-   ```http
-   Set-Cookie: session_token=xyz; Path=/; Secure; HttpOnly; SameSite=None; Partitioned;
-   ```
-
-#### B. Include `umai.js` and Initialize the Session
-In Application A's web page (preferably placing the initialization script in an external `.js` file such as `/js/app-a-umai.js` so you can enforce a strict `script-src 'self'` Content-Security-Policy without `'unsafe-inline'`):
-
-```html
-<script src="/js/umai.js"></script>
-<script src="/js/app-a-umai.js"></script>
-```
-
-```javascript
-// /js/app-a-umai.js
-  // 1. Implement the 5 storage methods connecting to your own backend routes.
-  //    Note: The paths below (/custom-api/...) illustrate a custom application backend;
-  //    if your backend mounts `pkg/umaispool`, you can use `UMAI.createHttpSpoolAdapter`
-  //    from `js/umai-spool.js` directly instead of writing this adapter by hand (see Pattern 4).
-  const storage = {
-    async getOutboxIds() {
-      const res = await fetch('/custom-api/outbox/ids');
-      if (!res.ok) throw new Error(`Outbox listing failed (${res.status})`);
-      return await res.json(); // e.g. ["inv-2026-001"]
+handler, err := umaispool.NewHandler(umaispool.HandlerConfig{
+    Storage:     storage,
+    RoutePrefix: "/umai",
+    ListenAddr:  "127.0.0.1:8082",
+    Relay: &umaispool.RelayConfig{
+        MTLS:                  mtlsCfg,
+        FixedTLSRole:          umaispool.TLSRoleHost, // "host" initiates TLS; "embedded" accepts TLS
+        Limits:                umaispool.DefaultTransferLimits(),
+        RequireSignedMessages: true,
+        OnRefusal: func(ev umaispool.RefusalEvent) {
+            log.Printf("peer refused %s: code=%s retry=%s limit=%s",
+                ev.Key.MessageID, ev.Outcome, ev.Retry, ev.LimitName)
+        },
     },
-
-    async getMessage(id) {
-      const metaRes = await fetch(`/custom-api/outbox/${encodeURIComponent(id)}`);
-      if (metaRes.status === 404) return null;
-      if (!metaRes.ok) throw new Error(`Outbox metadata fetch failed (${metaRes.status})`);
-      const meta = await metaRes.json();
-
-      // Fetch all attachments completely (Rule 3: fail the whole message if any file fetch fails)
-      const files = [];
-      for (const att of meta.attachments || []) {
-        const fileRes = await fetch(
-          `/custom-api/outbox/${encodeURIComponent(id)}/files/${encodeURIComponent(att.filename)}`
-        );
-        if (!fileRes.ok) {
-          throw new Error(`Attachment fetch failed for ${att.filename} (${fileRes.status})`);
+    Authorizer: func(r *http.Request, op umaispool.Operation) (umaispool.Principal, error) {
+        user, sessID, ok := authenticateRequest(r) // Plug in your existing OIDC/SAML/cookie session
+        if !ok {
+            return umaispool.Principal{}, umaispool.ErrUnauthorized
         }
-        const blob = await fileRes.blob();
-        if (typeof att.size === 'number' && blob.size !== att.size) {
-          throw new Error(`Attachment size mismatch for ${att.filename}`);
-        }
-        files.push(new File([blob], att.filename));
-      }
-
-      return {
-        id: meta.id,
-        payload: meta.payload,
-        attachments: files,
-        signature: meta.signature || '' // Passed opaquely if server-side signing is enabled
-      };
+        return umaispool.Principal{
+            Subject:    user.ID, // Default ScopeResolver maps Subject -> "user:" + user.ID
+            SessionKey: sessID,
+        }, nil
     },
-
-    async getAcceptance(ids) {
-      const res = await fetch('/custom-api/inbox/acceptance', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids })
-      });
-      if (!res.ok) {
-        throw new Error(`Acceptance lookup failed (${res.status})`);
-      }
-      const data = await res.json();
-      // Returns { [id]: { accepted: boolean, ackReceipt?: string } } for every requested ID
-      return data.results;
-    },
-
-    async acceptMessage(msg) {
-      const formData = new FormData();
-      formData.append('id', msg.id);
-      const safePayload = (msg.payload !== undefined && msg.payload !== null) ? msg.payload : {};
-      formData.append('payload', JSON.stringify(safePayload));
-      if (msg.signature) {
-        formData.append('signature', msg.signature);
-      }
-      for (const file of msg.attachments) {
-        formData.append('files', file, file.name);
-      }
-
-      const res = await fetch('/custom-api/inbox/accept', { method: 'POST', body: formData });
-      if (!res.ok) return { accepted: false };
-      const data = await res.json();
-      return {
-        accepted: Boolean(data.accepted),
-        ackReceipt: data.ack_receipt || ''
-      };
-    },
-
-    async onAcknowledged(ids, receipts) {
-      const res = await fetch('/custom-api/outbox/acknowledge', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids, receipts })
-      });
-      if (!res.ok) {
-        throw new Error('Failed to acknowledge outbox messages on server');
-      }
-    }
-  };
-
-  // 2. Start UMAI session as embedded peer
-  const umai = new UMAI.UmaiSession({
-    peerOrigin: 'https://app-b.company.com',
-    role: 'embedded',
-    storage: storage,
-    onStatusChange({ state }) {
-      console.log('UMAI status:', state);
-    }
-  });
-
-  umai.start();
+})
+if err != nil {
+    log.Fatal(err)
+}
+handler.RegisterRoutes(mux)
 ```
 
----
-
-### Step 2: Prepare the Host Application (e.g. Modern App B)
-
-#### A. Allow the Iframe in Host B's Content-Security-Policy (Server-side)
-If Application B serves a `Content-Security-Policy` header, explicitly allow loading frames from Application A's origin (and disallow external sites from framing Host B):
-```http
-Content-Security-Policy: frame-ancestors 'none'; frame-src 'self' https://app-a.company.com;
-```
-
-#### B. Add the Iframe in Your HTML
-```html
-<iframe id="legacy-app-frame" src="https://app-a.company.com/embedded-view" style="width: 100%; height: 600px; border: 1px solid #ccc;"></iframe>
-<script src="/js/umai.js"></script>
-<script src="/js/app-b-umai.js"></script>
-```
-
-#### C. Initialize `UmaiSession` as Host (`/js/app-b-umai.js`)
-```javascript
-  const iframeElement = document.getElementById('legacy-app-frame');
-
-  // Implement the same 5-method storage adapter for App B
-  const storage = {
-    async getOutboxIds() { /* ... */ },
-    async getMessage(id) { /* ... */ },
-    async getAcceptance(ids) { /* ... */ },
-    async acceptMessage(msg) { /* ... */ },
-    async onAcknowledged(ids, receipts) { /* ... */ }
-  };
-
-  const umai = new UMAI.UmaiSession({
-    peerOrigin: 'https://app-a.company.com',
-    role: 'host',
-    iframe: iframeElement,
-    storage: storage,
-    onTransfer({ direction, type, id }) {
-      console.log(`UMAI Transfer: ${direction} ${type} ${id || ''}`);
-    }
-  });
-
-  // When iframe loads, start handshake
-  iframeElement.addEventListener('load', () => {
-    umai.start();
-  });
-```
-
----
-
-## 5. Storage Adapter Patterns: Complete Freedom of Implementation
-
-> [!IMPORTANT]
-> **UMAI has zero backend requirements.**
-> UMAI does not mandate any specific server endpoints, URL routes, databases, or filesystem conventions. The UMAI protocol engine (`umai.js`) lives entirely inside the browser and communicates strictly across window/iframe boundaries via `MessageChannel`.
-> 
-> How your application feeds messages into the 5-method adapter (`getOutboxIds`, `getMessage`) and how it persists accepted messages (`acceptMessage`) is **entirely up to you**.
-
-Below are six common patterns showing how different applications can implement the 5-method contract:
-
----
-
-### Pattern 1: Legacy HTML Form & Existing Backend Submission
-
-In many legacy systems, adding brand-new server-to-server APIs is impractical, while the application already has server-rendered HTML pages and form submission handlers. You can read immutable outgoing snapshots from rendered page state and submit incoming messages through an existing server form handler—**provided `ACK` is only emitted after durable server-side persistence**:
-
-```javascript
-const legacyFormAdapter = {
-  async getOutboxIds() {
-    // Only offer an already-snapshotted, immutable record ID rendered by the backend
-    const snapshotId = document.getElementById('current-snapshot-id')?.value;
-    return snapshotId ? [snapshotId] : [];
-  },
-
-  async getMessage(id) {
-    const snapshotId = document.getElementById('current-snapshot-id')?.value;
-    if (snapshotId !== id) return null;
-
-    const title = document.getElementById('record-title')?.textContent || '';
-    const fileInput = document.getElementById('existing-file-upload');
-    const files = fileInput && fileInput.files.length > 0 ? Array.from(fileInput.files) : [];
-
-    // Rule 1: Return the immutable payload associated with this snapshot ID
-    return {
-      id: id,
-      payload: { title: title },
-      attachments: files
-    };
-  },
-
-  async getAcceptance(ids) {
-    // Query the legacy backend's durable Accepted Set (e.g. a UNIQUE message_id column)
-    const res = await fetch('/legacy/check-imported-ids', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids })
-    });
-    if (!res.ok) throw new Error(`Acceptance check failed (${res.status})`);
-    return (await res.json()).results;
-  },
-
-  async acceptMessage(msg) {
-    // Submit complete message + files to the legacy backend's durable import handler.
-    // IMPORTANT: Never return `{ accepted: true }` merely for populating unsaved DOM fields!
-    const form = document.getElementById('legacy-import-form');
-    if (!form) return { accepted: false };
-
-    const data = new FormData();
-    data.append('umai_message_id', msg.id);
-    data.append('payload_json', JSON.stringify(msg.payload));
-    for (const file of msg.attachments) {
-      data.append('uploaded_file', file, file.name);
-    }
-
-    const response = await fetch(form.action, { method: form.method || 'POST', body: data });
-    if (!response.ok) return { accepted: false };
-    return { accepted: true };
-  },
-
-  async onAcknowledged(ids) {
-    // Mark the snapshot as delivered on the backend so it is no longer offered
-    const res = await fetch('/legacy/mark-delivered', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids })
-    });
-    if (!res.ok) throw new Error(`Failed marking delivered (${res.status})`);
-  }
-};
-```
-
-> [!WARNING]
-> **Preserve the Durable Meaning of `ACK`:**
-> Returning `{ accepted: true }` emits `ACK`, authorizing the sender to delete its outgoing copy (Rule 6). Never return `{ accepted: true }` for temporary in-memory DOM pre-fills before the backend has durably saved the message and recorded `msg.id` in its Accepted Set, and avoid relying on browser `localStorage` for production acceptance tracking (clearing browser data or switching devices loses `localStorage` state).
-
----
-
-### Pattern 2: Offline-First Client-Side Applications (`IndexedDB`)
-
-For genuinely local-first Progressive Web Apps (PWAs) where the browser's `IndexedDB` **is** the application's primary durable store:
-
-- Commit both the incoming message (`payload` + `Blob`/`File` objects) and the Accepted Set entry (`accepted_messages` object store keyed by `id`) inside **a single `readwrite` `IndexedDB` transaction**, resolving `acceptMessage(msg)` with `{ accepted: true }` only inside `tx.oncomplete`.
-- Query that same `accepted_messages` object store inside `getAcceptance(ids)`.
-- **Operational boundary:** Client-only storage ties both message retention and acceptance records to that specific browser profile. If the user clears site storage, both are lost.
-- **Why ad-hoc `showSaveFilePicker` prompts are NOT a valid standalone `acceptMessage` implementation:** Saving files via a one-off browser file picker without recording `msg.id` in a durable Accepted Set breaks Rule 5 deduplication if `ACK` is lost, while returning `false` when a user cancels the picker enters `umai.js` transport failure/retry handling rather than acting as a clean "session-only" mode. If users want to save files to their desktop, accept the message into a durable Incoming Tray first (`ACK`), then offer a normal download/save button in your application UI.
-
----
-
-### Pattern 3: Hooking into Existing Internal APIs
-
-If your application already has an established internal communication layer—such as:
-- Existing GraphQL queries and mutations
-- Existing WebSocket or Server-Sent Events (SSE) connections
-- Existing internal REST or RPC endpoints
-
-The 5-method adapter simply calls your application's existing client services. No new protocol daemons or specialized endpoints are required.
-
----
-
-### Pattern 4: Reusable HTTP Spool Endpoints (`pkg/umaispool` + `js/umai-spool.js`)
-
-If you are integrating a Go backend (or mounting `pkg/umaispool` as a sidecar) and want ready-made spool endpoints, `umaispool.Handler` exposes a clean HTTP surface gated by your application's `Authorizer` hook (`func(r *http.Request, op umaispool.Operation) (umaispool.Principal, error)`), paired with the zero-dependency browser client `UMAI.createHttpSpoolAdapter` (`js/umai-spool.js`, used verbatim by `examples/app-a` and `examples/app-b`):
-
+#### 2. Browser Relay Bootstrap (`js/umai.js` + `js/umai-spool.js`)
 ```html
 <script src="/js/umai.js"></script>
 <script src="/js/umai-spool.js"></script>
-```
-```javascript
-const storage = UMAI.createHttpSpoolAdapter({
-  baseUrl: '/api',
-  onAccepted(msg, serverResponse) { /* optional UI refresh */ },
-  onAcknowledged(ids, receipts)   { /* optional UI refresh */ }
-});
-```
+<script>
+  const adapter = UMAI.createHttpRelayAdapter({ baseUrl: '/umai' });
 
-Under `<RoutePrefix>` (default `/api`), `umaispool.Handler` serves:
-1. `GET /api/outbox` (`OpOutboxList`): Returns pending outbox message objects (`[{ id, created_at, ... }]`), rotated per `Principal.SessionKey`.
-2. `GET /api/outbox/{id}` & `GET /api/outbox/{id}/attachments/{filename}` (`OpOutboxRead`): Fetches message metadata and streams each attachment with `Content-Type: application/octet-stream` and sandbox CSP (`js/umai-spool.js` aborts `getMessage(id)` if any attachment fails or mismatches its declared byte size, and reconstructs `File.type` strictly from authenticated `att.media_type` metadata rather than HTTP `blob.type` so absent types remain `""` while declared `lowercase type/subtype` values round-trip intact).
-3. `POST /api/inbox/acceptance` (`OpAcceptanceLookup`): Checks a batch of `{ "ids": [...] }` against the durable Accepted Set in one call, returning `{ "results": { [id]: { "accepted": boolean, "accepted_at"?: string, "ack_receipt"?: string } } }` for every requested ID.
-4. `POST /api/inbox` (`OpInboxAccept`): Receives a `multipart/form-data` upload (`id`, JSON string `payload`, optional `signature`, `attachments` file parts, and explicit 1:1 `attachment_meta` JSON `[{ "name": "...", "media_type"?: "type/subtype" }]` bounded to `64 KiB` without duplicate/missing/extra entries) and persists it atomically, returning `{ "accepted": true, "accepted_at": "...", "ack_receipt": "..." }` (or `409 Conflict` if a duplicate submission carries conflicting content for an already-accepted ID).
-5. `POST /api/outbox/ack` (`OpOutboxAck`): Verifies `{ "ids": [...], "receipts": { ... } }` and removes acknowledged messages from the outbox.
-6. `GET /api/inbox`, `GET /api/inbox/{id}`, `GET /api/inbox/{id}/attachments/{filename}`, `GET /api/accepted`, `GET /api/accepted/receipts` (`OpInboxRead`): Authenticated read endpoints for inbox inspection (attachment downloads always emit `Content-Type: application/octet-stream` + sandbox CSP regardless of sender-declared `media_type`).
+  // Host application (embeds peer in an iframe OR opens a companion window when 3P cookies are blocked)
+  const relay = new UMAI.UmaiRelay({
+    role: 'host',
+    peerOrigin: 'https://app-a.example.org',
+    iframe: document.getElementById('peer-sync-frame'), // Or pass peerWindow / call relay.setPeerWindow(win)
+    adapter,
+    onStatusChange: (state, detail) => console.log('UMAI relay state:', state, detail),
+  });
+  relay.start();
 
-> [!NOTE]
-> Even in this pattern, these endpoints **only talk to the user's existing, authenticated browser session** via standard internal cookies or headers. They never talk directly to the peer server over the network. Zero firewall rules, zero public exposure, and zero cross-network tunnels.
+  // Companion-window fallback when third-party cookies block iframe authentication:
+  document.getElementById('open-companion-btn')?.addEventListener('click', () => {
+    const win = window.open('https://app-a.example.org/sync.html', 'umai-peer');
+    if (win) relay.setPeerWindow(win);
+  });
+</script>
+```
+On the embedded/companion peer (`https://app-a.example.org`), instantiate `new UMAI.UmaiRelay({ role: 'embedded', peerOrigin: 'https://app-b.example.net', adapter })` and call `relay.start()`.
 
 ---
 
-### Pattern 5: Relational Database (SQL) & The "Incoming Tray" Pattern
+### Path B — Custom `MessageSource` & `MessageSink` (Database / Object Store Integration)
 
-If your specialty application already uses a relational database (PostgreSQL, MySQL, SQL Server, Oracle, SQLite), **you do not need to write custom filesystem staging or crash-recovery code like `pkg/umaispool/storage.go`**. A single database transaction with a `UNIQUE` constraint on `umai_message_id` gives you atomic commit (Rule 3), durable acceptance (Rule 4), and idempotent duplicate detection (Rule 5) automatically:
+You do **not** need the filesystem spool to use Go's mTLS 1.3 relay, framing, work leases, and recovery engine. Pass custom `MessageSource` and `MessageSink` implementations to `RelayConfig` or `EndpointConfig`.
 
-```sql
--- 1. Durable incoming tray table (technical acceptance is decoupled from business case assignment)
-CREATE TABLE umai_incoming_tray (
-    umai_message_id VARCHAR(128) PRIMARY KEY,
-    received_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    payload_json    JSONB NOT NULL,
-    sender_sig      TEXT,
-    ack_receipt     TEXT,
-    -- Downstream business classification happens AFTER technical ACK:
-    assigned_case_id VARCHAR(64) NULL,
-    processing_state VARCHAR(32) NOT NULL DEFAULT 'UNASSIGNED'
-);
-```
+#### Behavioural Contracts (`pkg/umaispool/sink.go`)
+- **`MessageSource`:**
+  - `SourceCapabilities() SourceCapabilities` (`CanReplayRanges: true` for seekable/re-readable blobs)
+  - `ListEligible(allowedScopes []string, cursor string, maxCount, maxBytes int) ([]OfferedMessage, string, error)` — Filter eligible messages strictly by `allowedScopes` at the query layer!
+  - `StreamRange(key ScopedKey, expectedRef [32]byte, offset, length uint64, w io.Writer) error` — Verify `DescriptorRef` still matches `expectedRef` and stream `[offset, offset+length)` across `principal || attachment_0 || ...`.
+  - `Retire(ack AckConfirmation) error` — Verify `(ack.Key, ack.DescriptorRef)` (and signed receipt if required) before marking the outbox row delivered.
+- **`MessageSink` & `SinkAttempt`:**
+  - `SinkCapabilities() SinkCapabilities` — Set `RequiresOrderedRanges: true` if your sink streams sequentially (`AttemptCoordinator` automatically clamps `W = 1` and delivers chunks `0 .. N-1` in order on one session), or `false` if your sink writes random-access offsets across concurrent/replacement paths.
+  - `LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupResult, error)` — Batch lookup against your durable acceptance table (`UNIQUE(sender_id, receiver_id, exchange_scope, message_id)`).
+  - `BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, sigHex string, requireSignature bool) (SinkAttempt, error)` — Reserve transient staging quota (`ErrQuotaUnavailable` when full) and return a private `SinkAttempt`.
+  - `SinkAttempt.WriteChunk(chunkIndex uint64, r io.Reader) error`, `Commit() (CommitResult, error)`, and `Abort() error`.
 
-When `POST /api/inbox/acceptance` is called by `getAcceptance(ids)`:
-1. Execute a single batch query scoped to the authenticated user/tenant/storage identity (e.g., `SELECT umai_message_id, ack_receipt FROM umai_incoming_tray WHERE tenant_id = $1 AND umai_message_id = ANY($2)`).
-2. **Only after a complete, successful database query in that correct identity scope**, populate an explicit plain-object entry for **every** requested `id` in `ids`: `{ "accepted": true, "ack_receipt": row.ack_receipt }` for returned rows, and `{ "accepted": false }` for requested IDs absent from the result set. A failed, timed-out, or truncated query MUST return an HTTP `5xx` error (never negative `{ "accepted": false }` entries) so `js/umai.js` backs off and retries safely once the database recovers.
+> [!IMPORTANT]
+> **Transaction & Staging Ownership Rule**
+>
+> Your `SinkAttempt` owns private staging. **Never** trigger irreversible external side effects (sending emails, firing webhooks, mutating live business records) inside `WriteChunk`: chunks may arrive out of order, retry across reconnections, or abort on `AttemptTTL` expiry. Make the message visible to downstream business logic **only** inside `Commit()` after verifying declared byte lengths and part SHA-256 digests. If `Commit()` encounters an ambiguous database timeout, return `umaispool.ErrAcceptanceUnknown` (`ACCEPTANCE_UNKNOWN`) and reconcile durable state in `LookupAcceptance` before deleting staging or re-executing side effects.
 
-When `POST /api/inbox/accept` is called by `acceptMessage(msg)`:
-1. Begin an SQL transaction (`BEGIN`).
-2. Verify the sender's cryptographic signature (if enabled) and compute `ack_receipt`.
-3. Insert the message and attachments (`INSERT INTO umai_incoming_tray ... ON CONFLICT (umai_message_id) DO NOTHING`) with `processing_state = 'UNASSIGNED'`.
-4. Commit the transaction (`COMMIT`) and return `{ "accepted": true, "ack_receipt": "..." }`.
-5. Later, a user in your application opens the **Incoming Tray**, reviews the message, and assigns it to a business case or workflow (`UPDATE umai_incoming_tray SET assigned_case_id = ...`).
-
-> [!TIP]
-> **Why Separating Technical Acceptance from Business Classification Matters (And How User Approval / Drag-and-Drop Works Above UMAI):**
-> Never reject `acceptMessage()` inside the UMAI transport layer just because a business field (like an internal case number) is unknown or needs human review, and do not pause the transport state machine between `OFFER` and `GET` (since `OFFER` carries only opaque IDs, not subjects or metadata).
-> Instead, human approval, selective transfer, and drag-and-drop belong cleanly **one layer above UMAI**:
-> - **Sender-Side Selection / Drag-and-Drop (Outbox Gating):** Keep draft documents in your normal application storage and only insert a message into the UMAI Outbox (`getOutboxIds()`) when the user clicks *"Send"* or drags-and-drops the item.
-> - **Receiver-Side Approval (Incoming Tray Gating):** Let UMAI transfer incoming messages automatically into your durable **Unassigned Incoming Tray** (`acceptMessage` → `ACK`), where your UI has the full verified payload, subject, and attachments and can let the user click *"Import to Case"* or *"Discard"* at their leisure.
+See `umaispool.NewMemorySink` in [`pkg/umaispool/sink.go`](pkg/umaispool/sink.go) and `TestEndpoint_CustomMemorySink_Parity` in [`tests/admission_and_endpoint_test.go`](tests/admission_and_endpoint_test.go) for a complete reference ordered custom sink tested alongside `Storage`.
 
 ---
 
-### Pattern 6: Standalone File-Spool / Sidecar Bridge (Using `pkg/umaispool`)
+### Path C — Independent Wire Implementation from `SPEC.md` & `testdata/fixtures/`
 
-Many existing specialty or packaged applications already exchange data via local "hot folders" (file spools) or local REST calls and prefer not to add UMAI database tables directly to their core web application. You can embed `pkg/umaispool` inside a lightweight Go HTTP wrapper (or run a sidecar server like `examples/app-a` / `examples/app-b`) as a **file-spool bridge**:
+Teams implementing UMAI 0.2 in another language (e.g. Rust, Java, C#, Python, or Node.js) can reuse `js/umai.js` and `js/umai-spool.js` **verbatim** in the browser by implementing:
+1. The 5 same-origin HTTP byte-relay routes (`/relay/open`, `/read`, `/write`, `/wake`, `/close`) specified in [`SPEC.md` §7.3](SPEC.md);
+2. Standard TLS 1.3 (`ALPN "umai-mtls-1"`, 0-RTT disabled, mutual X.509 cert + `urn:umai:endpoint:<id>` SAN URI verification) per [`SPEC.md` §7.1](SPEC.md);
+3. Deterministic CBOR Descriptor v1 (`<= 64 KiB`) and the 5-byte length-delimited inner frames (`0x01`..`0x07`) per [`SPEC.md` §§2, 6, 8, 9](SPEC.md).
 
-- **How It Works:** Your application embeds a sync page backed by `pkg/umaispool` + `js/umai-spool.js` (or opens it as a companion window) and interacts with `pkg/umaispool`'s local data directory (`./data/outbox/` and `./data/inbox/`).
-- **Directory Ownership, Direct Filesystem Publication & Inbox Consumption Rules:**
-  1. **Collision-Resistant Internal Directory Keys (`m-<sha256(id)>`):** Because valid protocol Message IDs are case-sensitive (`CaseID` vs `caseid`) and may coincide with OS-reserved names on Windows (`CON`, `NUL`, trailing dots), `pkg/umaispool` stores all messages under collision-resistant internal directory keys `inbox/m-<sha256(id)>/` and `outbox/m-<sha256(id)>/` (`StorageDirKey(id)`), keeping the exact protocol `id` inside `message.json` and verifying `msg.ID == id` on every read.
-  2. **Server-Owned vs. Producer-Owned Directories (`.staging/`, `.committing/`, and `prepare/`):** `.staging/` and `.committing/` inside `dataDir` belong exclusively to the single `pkg/umaispool` server process; on startup (`NewStorage`), the server **deletes `.staging/` completely** and reconciles/cleans `.committing/`. External producers MUST NEVER stage, read, modify, or delete files inside `.staging/`, `.committing/`, or `accepted.json`. Instead, external producers stage outgoing messages inside `<dataDir>/prepare/`, which server startup never purges.
-  3. **Outbox Publication Contract (`outbox/`):** When publishing an outgoing message:
-     - **Stateless Go API (`umaispool.Publish`) or CLI (`cmd/umai-spool`):** External backend jobs, scripts, or non-Go applications can publish directly without opening server `Storage` by calling `umaispool.Publish(umaispool.PublishRequest{...})` or running `umai-spool publish`:
-       ```bash
-       UMAI_SIGNING_PRIVATE_KEY=<hex-seed> \
-       go run ./cmd/umai-spool publish \
-         -data ./data-a \
-         -sender https://app-a.company.com \
-         -receiver https://app-b.company.org \
-         -payload '{"invoice":"INV-2026-0042"}' \
-         -attach ./exports/invoice.pdf
-       ```
-       Both stage inside `<dataDir>/prepare/`, `fsync` attachments and `message.json`, sign `UMAI-PUT-V1` (unless `-unsigned` / `AllowUnsigned: true` is explicitly set), refuse to overwrite any existing published ID (`ErrAlreadyPublished`), and atomically `rename()` into `outbox/m-<sha256(id)>/` + `fsync(outbox/)`.
-     - **In-Process Go API:** Call `storage.CreateOutboxMessage(payload, attachments)` or `storage.CreateOutboxMessageWithID(id, payload, attachments)` (used by the demo server's `POST /api/outbox` route), which snapshots attachments, computes SHA-256 digests and `UMAI-PUT-V1` signatures, `fsync`s files, and atomically publishes `outbox/m-<sha256(id)>/`.
-     - **Custom Direct Filesystem Publication:** If writing your own non-Go producer without `cmd/umai-spool`, prepare the complete message directory (`attachments/<sanitized_name>` + `message.json` with exact byte sizes, SHA-256 hashes, and required `UMAI-PUT-V1` signature) inside `<dataDir>/prepare/` (or another producer-owned staging directory on the same filesystem outside `outbox/`, `inbox/`, `.staging/`, and `.committing/`). Close and `fsync` all files and their parent directories, verify `outbox/m-<sha256(id)>/` does not already exist (never overwrite or modify a published message in place), publish via a single atomic directory `rename()` into `outbox/m-<sha256(id)>/`, and `fsync(outbox/)`. Only published messages may be offered (`pkg/umaispool`'s attachment existence and size checks in `ListOutboxForSession` supplement atomic publication; they do not replace it).
-  4. **Incoming Messages & Idempotent Inbox Consumption (`inbox/`):**
-     - `pkg/umaispool` commits incoming messages in four stages: `.staging/` → `.committing/m-<sha256(id)>/` → `accepted.json` (`id -> { accepted_at, ack_receipt, digest }` in UTC) + `fsync(dataDir)` → `inbox/m-<sha256(id)>/` (`message.json` with UTC `accepted_at`) + `fsync(inbox/)`. External consumers polling `inbox/` never observe partial or un-flushed commits.
-     - Consumers **may archive or delete `inbox/m-<sha256(id)>/` after successful import or deliberate discard**, while leaving `accepted.json` intact so `pkg/umaispool` continues to recognize the accepted ID, verify duplicate content digests (`409 Conflict` on conflicting content), and repeat `ACK`s (Rule 5).
-     - **Downstream business imports MUST be idempotent by `message.id`:** UMAI deduplicates transport delivery, not distributed transactions in an external business database. If your consumer crashes *after* importing a message into its database *before* deleting `inbox/m-<sha256(id)>/`, the directory will still be present on restart.
-     - **Single-Consumer or Atomic Claiming:** Operate either a single inbox consumer process or claim each directory atomically (`rename("inbox/m-<sha256(id)>", "<consumer-processing-dir>/m-<sha256(id)>")` on the same filesystem) before importing so concurrent workers cannot import the same message twice.
-  5. **HTTP Upload Limits, Multipart Buffering & Error Status Codes (`pkg/umaispool`):**
-     - `DefaultMaxUploadSize` (`100 MiB`) bounds per-attachment bytes (`io.LimitReader`) while `http.MaxBytesReader` bounds total HTTP request body size (`MaxUploadSize + 10 MiB` envelope overhead on `POST /inbox`, `256 KiB` on `POST /inbox/acceptance`, `4 MiB` on `POST /outbox/ack`).
-     - `DefaultMultipartMemory` (`4 MiB`) bounds the multipart parser's in-memory file buffering (spilling larger file parts to temporary files cleaned up via `MultipartForm.RemoveAll()`). Note that this bounds only that multipart parser's file-part RAM threshold, not total request or server memory; total request-size limits and concurrent activity still matter.
-     - `HTTPStatusForError` classifies spool errors consistently: `400 Bad Request` (malformed IDs, invalid `media_type` / `attachment_meta`, or invalid signatures/receipts), `404 Not Found`, `409 Conflict` (conflicting duplicate content or storage collision), `413 Request Entity Too Large` (oversized attachment or HTTP body), and `500 Internal Server Error` (storage/durability `fsync` failures, without leaking internal filesystem paths).
-
----
-
-### Alternative Window Topology: Top-Level Companion / Popup Window (`window.open`)
-
-While embedding a background sync frame (`<iframe>`) is the most seamless UX, some environments or enterprise policies prohibit cross-origin iframes entirely. Because `js/umai.js` runs over a `MessagePort`, you can also connect two **top-level windows** via `window.open` with zero changes to your 5-method storage adapter:
-
-```javascript
-// In Host Application B (on user button click):
-const companionWin = window.open('https://app-a.company.com/sync.html', 'umai_companion', 'popup,width=460,height=600');
-
-const umai = new UMAI.UmaiSession({
-  peerOrigin: 'https://app-a.company.com',
-  role: 'host',
-  peerWindow: companionWin, // Uses top-level popup instead of an <iframe>!
-  storage: storage
-});
-umai.start();
-```
-Inside `https://app-a.company.com/sync.html`, `UmaiSession` automatically detects `window.opener` when `window.parent === window` and performs the exact same origin-pinned `READY` → `INIT` (`MessagePort`) → `INIT_ACK` handshake. Because both applications run as top-level windows, **zero third-party or partitioned cookies are required**.
-
----
-
-## 6. Real-Time Sync State Indicators (Transfer Ongoing vs. Complete Sync)
-
-In production user interfaces, users need clear visual feedback on whether synchronization is actively transferring data or whether both applications are completely in sync.
-
-The `UmaiSession` provides an `onSyncStatus` callback specifically for this purpose:
-
-```javascript
-const umai = new UMAI.UmaiSession({
-  peerOrigin: 'https://app-a.company.com',
-  role: 'host',
-  iframe: document.getElementById('legacy-app-frame'),
-  storage: myStorageAdapter,
-  onSyncStatus({ isSyncing, state, pendingOutgoing, pendingIncoming, detail }) {
-    const badge = document.getElementById('sync-indicator');
-
-    if (state !== 'connected') {
-      badge.textContent = '⏳ Connecting...';
-      badge.className = 'status-connecting';
-    } else if (isSyncing) {
-      // Transfers are actively ongoing!
-      badge.textContent = `🔄 Syncing (${pendingOutgoing} out, ${pendingIncoming} in)...`;
-      badge.className = 'status-syncing';
-    } else {
-      // Complete sync has been reached for now!
-      badge.textContent = '🟢 In Sync';
-      badge.className = 'status-idle';
-    }
-  }
-});
+Validate your implementation against the portable JSON test vectors in [`testdata/fixtures/`](testdata/fixtures/) and run the Go reference conformance runner as an oracle or live peer:
+```bash
+go run ./cmd/umai-conformance -fixtures ./testdata/fixtures
 ```
 
-### Event Lifecycle:
-1. **Idle State (`isSyncing: false`):** Both sides have empty outboxes or have acknowledged all transfers. The UI displays **`🟢 In Sync`**.
-2. **Transfer In-Flight (`isSyncing: true`):** An `OFFER` resulted in a `GET`, and a `PUT` is currently streaming over the `MessageChannel`. The UI displays **`🔄 Syncing...`** with an animated spinner.
-3. **Completion:** Upon successful `acceptMessage` and `ACK` receipt, `isSyncing` automatically transitions back to `false`, informing the user that synchronization is complete.
+---
+
+## 2. Versioned Filesystem Spool Contract (`spool_format: 2`)
+
+External producer processes (cron jobs, ERP exporters, document generators) and inbox consumers can interact with `<dataDir>` safely without linking Go code by following the version 2 directory contract:
+
+```text
+<dataDir>/
+├── format.json                       # {"spool_format": 2} (initialized only in empty/new dir)
+├── accepted.json                     # Durable scoped acceptance ledger (retained after inbox deletion!)
+├── prepare/                          # Producer-owned temporary staging before atomic publish
+├── outbox/
+│   └── m-<sha256_scoped_key>/        # Immutable published outgoing snapshot
+│       ├── descriptor.cbor           # Canonical CBOR Descriptor v1 bytes
+│       ├── meta.json                 # {"spool_format":2,"descriptor_ref":"...","created_at":"...","signature":"..."}
+│       └── parts/
+│           ├── part-0000.bin         # Exact raw bytes of mandatory principal payload (0 B if empty)
+│           ├── part-0001.bin         # Exact raw bytes of parts[1] (attachment 0)
+│           └── part-NNNN.bin         # Exact raw bytes of parts[N] (displayName lives in descriptor.cbor)
+├── .staging/                         # Receiver-owned private uncommitted chunk staging
+├── .committing/                      # Receiver-owned crash-recoverable commit journal
+└── inbox/
+    └── m-<sha256_scoped_key>/        # Complete verified delivered snapshot (same layout as outbox/m-*/)
+```
+
+### Producer & Consumer Operational Rules
+1. **External Atomic Publication:** Prefer the standalone CLI (`cmd/umai-spool publish`), which enforces explicit payload selection (`-payload`, `-payload-file`, or `-empty-payload`), streams SHA-256 digests, signs `UMAI-SIG-V2` when configured, `fsync`s all files and directories under `<dataDir>/prepare/`, and atomically renames the completed directory to `<dataDir>/outbox/m-<hash>/`:
+   ```bash
+   ./bin/umai-spool publish \
+     -data /var/lib/umai/app-a \
+     -sender app-a -receiver app-b -scope user:alice \
+     -payload-file ./order.bin -payload-type application/octet-stream \
+     -attach ./Contract.pdf -attach-type Contract.pdf=application/pdf \
+     -signing-key-file /etc/umai/app-a.ed25519.hex
+   ```
+   The running `RelayManager` discovers external drops automatically via its **single shared periodic scan** (`OutboxScanInterval`, default `1 s`)—browser `/read` polls never scan disk.
+2. **Consuming & Removing Inbox Messages:** Once a directory appears under `<dataDir>/inbox/m-<hash>/`, all parts are verified and committed. Your consumer reads `descriptor.cbor` and `parts/part-*.bin`, imports them into your business system, and removes the whole `inbox/m-<hash>/` directory in one operation (`storage.DeleteInboxMessageScoped(key)` or atomic move out of `inbox/` + `rm -rf`). **Never edit or truncate `accepted.json`**: keeping `accepted.json` intact allows the receiver to re-issue valid `ACK`s if a previous `ACK` was lost in transit.
+3. **Single-Owner Assumption & Ledger Scaling:** One `Storage` process owns `<dataDir>` on a POSIX/atomic-rename local filesystem (do not share one `<dataDir>` across uncoordinated NFS/SMB writers). In reference workload benchmarks (`TestAcceptedLedgerGrowth_And_CommitLatency_ReferenceWorkload`), `500` signed acceptance records occupy **`258.4 KiB` (`516.9 B/record`)** in `accepted.json`, with commit latency dominated by hardware file/directory `fsync` (`~92 ms` file-synced / `~177 ms` full directory-synced p50 on macOS APFS) rather than JSON serialization (`< 2 ms`). Deployments retaining tens of thousands of historical records at high commit rates can implement `MessageSink` backed by SQLite WAL or PostgreSQL while preserving identical wire behaviour.
 
 ---
 
-## 7. Handling Oversized Documents: Small Notification & Manual Authenticated Pickup
+## 3. Frontend Content Access & Handling Peer Limit Refusals
 
-UMAI transfers complete logical messages in memory over a browser `MessagePort` (`50 MiB` default combined payload + attachment limit in `js/umai.js`; `100 MiB` default `MaxUploadSize` in `pkg/umaispool`). Rather than raising in-memory limits arbitrarily for rare multi-hundred-megabyte or multi-gigabyte files, applications should use the **Small Notification + Manual Authenticated Pickup** pattern:
+### Accessing Accepted Content from Your Frontend
+Because `/umai/relay/*` carries **encrypted mTLS ciphertext only**, browser JavaScript never reads plaintext messages from the relay. Instead, expose accepted business records through your application's **own authenticated HTTP API** after backend commit:
+1. Subscribe to `RelayConfig.OnAccepted(key, descriptorRef)` (or poll/push via your app's own notification channel) to index newly committed `inbox/` messages into your application database under the owning user/tenant.
+2. Serve part previews or downloads from your own controller after checking application-level read permissions, setting `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` for untrusted binary/document parts.
+3. If a user edits a received document to send a revision back, publish the edited content as a **new `messageID`** (Rule 1 immutability).
 
-1. **Transfer Ordinary Messages Directly:** Send standard documents and structured records within configured size limits directly as UMAI messages.
-2. **Keep Oversized Files at the Source & Send a Small Notification Message:**
-   - Retain the oversized file inside the source application's normal authenticated interface.
-   - Publish a small UMAI notification message **with its own distinct Message ID** (and zero binary attachments) whose `payload` describes the available pickup:
-     ```json
-     {
-       "kind": "manual_pickup_available",
-       "document_ref": "doc-2026-9941",
-       "title": "Site Survey Orthophoto Archive.zip",
-       "byte_size": 1845493760,
-       "pickup_url": "https://app-a.company.com/cases/9941/downloads/doc-2026-9941"
-     }
-     ```
-3. **`ACK` Confirms the Notification Only — Never Delete the Referenced File on `ACK`:**
-   - When the receiving application accepts the notification into its Incoming Tray, the resulting UMAI `ACK` confirms receipt of **the notification message only**.
-   - `ACK` does **not** confirm that the user has downloaded or imported the referenced oversized document, and **must never** trigger automatic deletion of the oversized file on the source server.
-4. **Security, Snapshot & Lifecycle Boundaries to Keep Explicit:**
-   - **Source Authorization Enforced:** Opening `pickup_url` navigates to the source application, which enforces its own normal user authentication and access control before serving the file.
-   - **Snapshot & Retention Semantics Belong to the Source Application:** Unlike inline UMAI attachments, a URL/ID reference does not automatically guarantee an immutable byte snapshot or permanent availability unless the source application explicitly snapshots and retains referenced documents according to its own retention policy.
-   - **Clear UI State Distinction:** Application UIs should clearly distinguish four distinct states for users:
-     1. **Transferred via UMAI** (complete payload and attachments delivered automatically).
-     2. **Manual Pickup Available** (notification delivered; user opens the authenticated source link to download/upload the oversized file).
-     3. **Unsupported Size** (local outgoing item exceeds the configured UMAI transfer limit and requires manual pickup).
-     4. **Transfer Failure** (technical validation, storage, or retry-cutoff error requiring attention).
+### Actionable Feedback & Manual Pickup When a Peer Declines Large Transfers
+When a receiver rejects an offered descriptor prior to body transfer (for example, `OutcomeLimitExceeded` on `max_message_bytes` or `max_chunks_per_message`), the sender endpoint invokes `OnRefusal(RefusalEvent)` without deleting the outbox item:
+- `ev.Outcome`: e.g. `LIMIT_EXCEEDED` (`3`) or `POLICY_REFUSED` (`2`)
+- `ev.Retry`: `NEVER` (`1`) or `BACKOFF` (`2`)
+- `ev.LimitName` & `*ev.PermittedValue`: e.g. `"max_message_bytes"` = `16777216` (`16 MiB`)
+
+**Recommended UI pattern:** Record the refusal status on the outgoing business item so the sender's UI displays a clear, actionable message (*"Application B declined automatic transfer because the 42 MiB package exceeds its 16 MiB limit"*) alongside an optional authenticated manual download/pickup link on Application A—while never allowing a peer's advertised value to raise your own local limits.
 
 ---
 
-## 8. Browser Security, CSP & Cross-Origin Cookie Checklist
+## 4. Key Provisioning, Rotation & Authorization Policies
 
-When integrating two applications running on different origins (`https://app-a.company.com` and `https://app-b.company.org`) with separate user authentications, ensure your deployment satisfies these three browser security requirements:
+### Provisioning ECDSA P-256 mTLS & Ed25519 Keys
+Each endpoint requires:
+1. An **ECDSA P-256 X.509 leaf certificate** carrying Extended Key Usage `ServerAuth, ClientAuth` and a Subject Alternative Name `URI` of `urn:umai:endpoint:<localID>` (see `umaispool.GenerateP256CA` and `umaispool.IssueP256EndpointCert` in [`pkg/umaispool/mtls.go`](pkg/umaispool/mtls.go), or standard `openssl` PKI tooling).
+2. A **PEM bundle of CA root(s)** trusted to issue the peer's certificate (`UMAI_TLS_PEER_CA_FILE`).
+3. When `RequireSignedMessages` is enabled, a 32-byte **Ed25519** private seed (`UMAI_SIGNING_PRIVATE_KEY`) and the peer's 32-byte Ed25519 public key (`UMAI_PEER_PUBLIC_KEY`).
 
-### 1. Content Security Policy (CSP) Configuration
-Both applications must explicitly trust the specific peer origin (never use `*`):
-- **Host (Application B):** Must allow loading the iframe from Application A:
-  ```http
-  Content-Security-Policy: frame-ancestors 'none'; frame-src 'self' https://app-a.company.com;
-  ```
-- **Embedded (Application A):** Must allow being framed by Application B (clickjacking protection) and must not send a conflicting `X-Frame-Options: DENY` or `SAMEORIGIN` header:
-  ```http
-  Content-Security-Policy: frame-ancestors 'self' https://app-b.company.org;
-  ```
+See [`SECURITY.md` §2](SECURITY.md) for zero-downtime leaf/CA certificate rotation, `RevokedSerials` emergency revocation, and Ed25519 key rotation across historical receipts.
 
-### 2. Authentication, Partitioned Cookies (CHIPS) & First-Party Companion Window Fallback
-- **Production HTTPS Across Different Domains:** Modern browsers partition or block traditional third-party cookies inside cross-origin iframes. To maintain an authenticated session inside the embedded iframe, Application A should emit its session cookie with `Secure`, `SameSite=None`, and `Partitioned` (CHIPS):
-  ```http
-  Set-Cookie: session_token=xyz; Path=/; Secure; HttpOnly; SameSite=None; Partitioned;
-  ```
-- **When Federated Identity Providers (OIDC / SAML / Enterprise SSO) Forbid Framing or Browsers Block Third-Party Cookies:** External identity providers typically set `X-Frame-Options: DENY` and cannot be rendered inside an `<iframe>`, and strict browser privacy settings may block third-party cookies inside iframes altogether. Instead of inventing custom cross-context token-transfer endpoints, switch `UmaiSession` to **First-Party Companion Window Mode**:
-  1. On user click ("Open Companion Window"), Host Application B opens `https://app-a.company.com/sync.html?companion=1` (or Application A's top-level workspace) via `const companionWin = window.open(url, 'umai_companion', 'popup,width=440,height=560')` (without `noopener`).
-  2. Host Application B binds its `UmaiSession` to that top-level window via `umai.setPeerWindow(companionWin)`.
-  3. Inside the companion window, Application A runs in a **first-party top-level context** where standard `SameSite=Lax` cookies and normal OIDC/SAML redirects work out of the box, and `UmaiSession` (`role: 'embedded'`) automatically handshakes with `window.opener` over a dedicated `MessagePort` (implemented in `examples/app-a/static/sync.js`, `examples/app-b/static/minimal.js`, and `examples/app-b/static/app.js`).
-- **Local Development on `127.0.0.1` / `localhost` (Strict Origin Equality & RFC 6265 § 8.5):** Browsers and `UmaiSession` treat `http://127.0.0.1:PORT` and `http://localhost:PORT` as distinct `scheme://host:port` origins (`isAllowedOrigin` requires exact origin equality), so always use the same loopback hostname consistently across both apps' URLs and `peerOrigin` configuration. In addition, because browser cookies are not isolated by port number on the same host, use distinct cookie names (e.g. `umai_session_a` and `umai_session_b`) when testing both applications on different ports of `127.0.0.1` or `localhost`.
-
-### 3. Secure Cross-Document Messaging (`postMessage` Origin Pinning)
-- **Handled Automatically by `js/umai.js`:** When you pass `peerOrigin` to `new UMAI.UmaiSession({ peerOrigin: 'https://...' })`, `umai.js` automatically:
-  1. Passes the exact `peerOrigin` (never `'*'`) as the target origin on every `postMessage` call.
-  2. Verifies `event.origin === peerOrigin` and `event.source` (matching `iframe.contentWindow`, `peerWindow`, `window.parent`, or `window.opener`) before processing any handshake message.
-  3. Transfers a private `MessageChannel` (`MessagePort`) so all subsequent `OFFER`, `GET`, `PUT`, and `ACK` frames travel over a dedicated point-to-point port rather than the shared `window` event bus.
-- **Custom Control Messages:** If your UI sends any custom `window.postMessage` notifications outside `umai.js`, always specify the exact target origin (`iframeWindow.postMessage(data, 'https://app-a.company.com')`) and verify `if (event.origin !== 'https://expected-origin.com') return;` in your listener.
-
-### 4. Protocol Invariants
-1. **Rule 1 — Immutability:** Never modify a message once offered. If data changes, generate a new message ID.
-2. **Rule 3 — All-or-Nothing Acceptance:** If saving any file fails in `acceptMessage`, return `{ accepted: false }`. Never acknowledge or store a partial message.
-3. **Rule 5 — Repeated Acknowledgements:** If `getAcceptance(ids)` returns `{ accepted: true, ackReceipt }` for an offered message ID, UMAI automatically sends `ACK` without re-requesting the message. Ensure your `getAcceptance` method checks persistent storage and returns an explicit `{ accepted: boolean }` entry for every requested ID so accepted IDs survive browser restarts.
+### User-Scoped Default vs. Explicit Pool Carriage
+- **User-Scoped (Default):** Omit `Pools` and map each authenticated user in `ScopeResolver` to their authorized bilateral scope(s) (default `"user:" + principal.Subject`). Both origins must authorize matching scopes inside mTLS `HELLO` before any `OFFER` is sent.
+- **Explicit Pool (`PoolGrant`):** To let dedicated operator/kiosk sessions carry encrypted mTLS traffic for shared queues without reading plaintext, return `Principal{Subject: "pool-worker-1", RelayOnly: true}` from `Authorizer` and register `Pools: map[string]umaispool.PoolGrant{"pool-worker-1": {PeerIdentity: "app-a", AllowedScopes: []string{"queue:claims"}}}`. `Handler` automatically blocks `RelayOnly` principals (`403 Forbidden`) from all non-relay routes.
 
 ---
 
-## 9. Integration Economics & Effort Estimate
+## 5. Stateless Web Applications, Load Balancers & Failover
 
-When a messaging platform (Application A) provides a ready-to-embed sync endpoint (`/sync.html`), an independently developed specialty application (Application B) with existing document/message tables can typically integrate UMAI in **4–7 developer-days**:
+Ordinary business routes (`/dashboard`, `/cases`, SQL/S3 APIs) can scale horizontally across stateless web replicas. However, **one live inner TLS 1.3 connection (`path_id`) owns in-memory AEAD traffic secrets, sequence numbers, and bounded byte queues inside one Go `tls.Conn` instance**—a shared SQL database or TLS session ticket cannot migrate an already-open TLS stream mid-flight to a different process.
 
-| Specialty Application Task | Typical Implementation | Estimated Effort |
-|---|---|---|
-| **1. Embed Sync Frame & Status UI** | Embed `<iframe src="https://app-a.example/sync.html">`, set CSP `frame-src`, wire `onSyncStatus` badge. | **0.5 days** |
-| **2. Outgoing Adapter (`getOutboxIds`, `getMessage`, `onAcknowledged`)** | Query existing outgoing queue/snapshots and mark records as delivered upon `ACK`. | **1.0 – 2.0 days** |
-| **3. Incoming Adapter (`getAcceptance`, `acceptMessage`)** | Query batch acceptance (`WHERE umai_message_id IN (...)`) and insert incoming payload/files into an "Incoming Tray" SQL table with a `UNIQUE` constraint on `umai_message_id`. | **1.0 – 2.0 days** |
-| **4. Server-Side Signature & Receipt Verification (Optional)** | Verify `Ed25519` signature on `PUT` and sign `ACK` receipt using standard library crypto. | **0.5 – 1.0 days** |
-| **5. End-to-End & Fault Testing** | Verify duplicate suppression, interrupted transfers, and session permissions. | **1.0 – 1.5 days** |
-| **Total Specialty Application Effort** | **Zero VPNs, zero mTLS gateways, zero IdP credential sharing.** | **4 – 7 developer-days** |
-
-| Integration Dimension | Conventional Server-to-Server B2B API | UMAI Browser Mediation |
-|---|---|---|
-| **Network Configuration** | VPNs, NATs, firewall rules, service gateways | Standard HTTPS browsing (`connect-src 'self'`) |
-| **Authentication** | Shared mTLS, API keys, OAuth client credentials | Each app uses its own existing user session |
-| **Specialty App Effort** | Weeks to months per vendor | **~4–7 developer-days** (5-method adapter) |
-| **Data Immutability** | Complex distributed transactions | Built-in 4-message protocol with Rule 5 recovery |
+### Supported Deployment Topologies
+1. **Reference Single-Handler Routing (Simplest):** Configure your ingress/reverse proxy (e.g. Caddy, Envoy, NGINX, ALB path rule—see [`deploy/Caddyfile.example`](deploy/Caddyfile.example)) to route `/umai/relay/*` to one long-running UMAI handler instance per site while load-balancing all other routes across replicas. Make sure `flush_interval -1` (unbuffered streaming/long-polling) is set on `/umai/relay/*`.
+2. **Adopter-Managed Multi-Handler Replication:** Sites running multiple UMAI handler replicas MUST:
+   - Route `/relay/{path_id}/{read,write,wake,close}` consistently to the replica that created `path_id` (via sticky path-ID prefix/cookie routing or internal RPC forwarding);
+   - Re-verify local user authorization (`Authorizer`) on every request; and
+   - Back `MessageSource` / `MessageSink` with shared transactional storage so concurrent or failover replicas agree atomically on `(ScopedKey, DescriptorRef)` acceptance.
+3. **Failover & Short-Lived Platform Limits:** If a handler process restarts mid-transfer, active `/relay/{path_id}/*` polls return `410 Gone` (or disconnect), the browser closes the stale `generation` and opens a fresh mTLS 1.3 connection, `LookupAcceptance` reconciles any already-committed messages via repeat `ACK`, and unfinished transfers restart cleanly. Platforms that terminate every HTTP process after a few hundred milliseconds without any long-lived worker/durable-object owner cannot hold a live inner TLS 1.3 stream across long-polls and are outside the scope of the `umai-mtls-1` live-stream binding.

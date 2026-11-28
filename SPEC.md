@@ -355,3 +355,124 @@ The exact same inner framing (`GET`, `PUT`, `CHUNK`, `ACK`, `REFUSE`) scales fro
 
 ### 8.3 64-Bit Multi-Chunk Fixtures
 Normative 64-bit (`5 GiB > 2^32`) descriptor and multi-chunk range vectors are published in `testdata/fixtures/multichunk_and_64bit_v2.json`.
+
+### 8.4 Truncated Frames, Unknown Codes & State-Transition Violations
+1. **Truncated Frames & Premature EOF:** Any stream closure before reading all `5` prefix bytes, all `header_len` CBOR header bytes, or all `chunkByteLen` raw body bytes of an in-flight `CHUNK` MUST be treated as an incomplete transport drop. The receiver MUST NOT mark the interrupted `chunkIndex` complete and MUST release its active work lease without committing.
+2. **Unknown Frame Codes or Out-of-Order Greeting:** Any frame arriving prior to a valid `HELLO` (`0x01`), a second `HELLO` on the same stream, an unknown `frame_type` (`0x00` or `>= 0x08`), non-canonical CBOR encoding, or trailing header bytes MUST fail closed immediately and terminate the stream.
+3. **Unsolicited `PUT` or `CHUNK`:** A receiver MUST reject and close the stream if a peer sends `PUT` or `CHUNK` for an unknown, expired, or unleased `(attemptID, chunkIndex)` or declares a `chunkByteLen` that differs from $\min(C, L - \text{chunkIndex} \times C)$.
+
+---
+
+## 9. Standalone Object Signatures & Signed Receipts (`UMAI-SIG-V2` / `UMAI-ACK-V2`)
+
+While mTLS 1.3 (`umai-mtls-1`) authenticates live peer endpoints in transit, profiles or deployments requiring stored object origin authentication and independently verifiable acceptance receipts use **Ed25519** ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032.html)) signatures bound to `DescriptorRef`.
+
+### 9.1 Standalone Object Signature (`UMAI-SIG-V2`)
+1. **Mandatory Part Digests:** A descriptor signed under `UMAI-SIG-V2` MUST carry a non-null 32-byte `sha256` digest on **every** entry in `descriptor.parts` (`parts[0..m]`). Signing or verifying a descriptor with any `null` part digest MUST fail closed (`INVALID_DATA`). Because `DescriptorRef` commits to the canonical CBOR descriptor (including `senderID`, `receiverID`, `exchangeScope`, `messageID`, `totalContentBytes`, part order, display names, media types, and every part's SHA-256 digest), signing `DescriptorRef` authenticates the entire message metadata and all part bytes without re-buffering content in memory.
+2. **Exact Signed Byte Sequence (`44` bytes):**
+   ```text
+   sig_input = "UMAI-SIG-V2" || 0x00 || DescriptorRef
+   signature = Ed25519.Sign(sender_private_key, sig_input)   // 64 raw bytes
+   ```
+3. **Wire & Spool Encoding:**
+   - On the inner UMAI wire (`PUT` frame field `objectSigOrNull`), the signature is carried as a 64-byte CBOR byte string (`0x58 0x40 <64 raw bytes>`), or `null` (`0xf6`) when unsigned.
+   - In spool metadata (`meta.json`), it is stored as 128 lowercase hexadecimal ASCII characters.
+4. **Verification Rule:** When `requireSignedMessages` is enabled (the reference production default), the receiver MUST verify `Ed25519.Verify(peer_public_key, sig_input, signature)` AND confirm `descriptor.senderID == expectedPeerIdentity` and `descriptor.receiverID == localIdentity` **before** committing the attempt.
+
+### 9.2 Standalone Acceptance Receipt (`UMAI-ACK-V2`)
+1. **Direct Binding to `DescriptorRef`:** Unlike UMAI `0.1` (which bound receipts to a message signature string), UMAI `0.2` binds durable receiver acceptance directly to the 32-byte `DescriptorRef`. Consequently, `UMAI-ACK-V2` works uniformly whether or not an independent `UMAI-SIG-V2` object signature was attached.
+2. **Exact Signed Byte Sequence (`44` bytes):**
+   ```text
+   ack_input = "UMAI-ACK-V2" || 0x00 || DescriptorRef
+   receipt   = Ed25519.Sign(receiver_private_key, ack_input) // 64 raw bytes
+   ```
+3. **Wire, Persistence & Key Rotation:**
+   - On the inner UMAI wire (`ACK` frame field `receiptOrNull`), `receipt` is carried as a 64-byte CBOR byte string (`0x58 0x40 <64 raw bytes>`), or `null` (`0xf6`) when omitted.
+   - A receiver promising signed receipts MUST persist `receipt` in its durable acceptance record (`accepted.json`) so lost-`ACK` reconciliations return the original signed receipt even after inbox content deletion.
+   - During Ed25519 key rotation, endpoints SHOULD verify incoming signatures and historical receipts against an ordered verification set `[activePeerPublicKey, ...retiringPeerPublicKeys]` while signing new outbound descriptors and receipts with the active private key.
+
+### 9.3 Normative Ed25519 Signature & Receipt Vectors
+Machine-readable RFC 8032 vectors over Section 3 Fixture 2 (`DescriptorRef = 80b53d388cac57ab049b30f83d6074fece18b922b81ca66c5d4ba5bb08e9d0a8`) are published in `testdata/fixtures/signatures_ed25519_v2.json`:
+- `sender_ed25519_public_hex`: `fa7598dcb1009b162d004dde6f2c8d7f2c70a8f3e0bc293b470df236fd8382f4`
+- `object_signature_hex`: `235fe374b5afa1f48b14069ae84f2ac6bc360b7a3f00b4b20a939bc5f3f26d26915ccd78bf46804e1feafdfcd948d33c19a46abf8134bcd00c3cdd899017c90d`
+- `receiver_ed25519_public_hex`: `de58313da113b3c880f2fc0cc662694256d743c64b37f68c030bf1daa860fd39`
+- `ack_receipt_hex`: `06060dc08d72cc6d224a6f095a43a86af0efe57af895b581ceb67178175b9ffb638382524219e2afa01b3f05efe616d02b2fff233adf9271a0a15c19390c4805`
+
+---
+
+## 10. Unified Configuration, Bounds, Limits & Timeouts Reference
+
+### 10.1 Mandatory Protocol Parsing & Structural Bounds (Non-Negotiable)
+
+| Parameter | Unit | Normative Bound | Enforcement Point |
+|---|---|---|---|
+| `MaxSafeContentBytes` | Logical content bytes (`L`) | `9,007,199,254,740,991` (`2^53 - 1`) | Descriptor decode & admission |
+| `MaxDescriptorBytes` | Canonical CBOR bytes | `65,536` (`64 KiB`) | Pre-decode length check |
+| `MaxPartsPerMessage` | Part entries (`1 + attachments`) | `51` (`1` principal + `0..50` attachments) | Descriptor decode & producer |
+| `MaxIdentityBytes` / `MaxScopeBytes` | UTF-8 bytes | `256` | `HELLO`, descriptor, `ACK`, `REFUSE` |
+| `MaxMessageIDBytes` | Restricted ASCII bytes | `128` | Descriptor, `ACK`, `REFUSE` |
+| `MaxPartNameBytes` | UTF-8 bytes | `255` | Descriptor & producer |
+| `MaxMediaTypeLen` | Lowercase ASCII bytes | `127` | Descriptor & producer |
+| `MaxControlFrameBytes` | CBOR header bytes | `65,536` (`64 KiB`) | Pre-allocation check in `ReadFrameHeader` |
+| `MaxChunkHeaderBytes` | CBOR header bytes | `256` | Pre-allocation check in `ReadFrameHeader` |
+| `MaxScopesPerHello` | Scope strings | `64` | `HELLO` encode/decode |
+| `MaxOfferPageCount` | Descriptors per `OFFER` | `64` | `OFFER` encode/decode |
+| `MaxOfferPageBytes` | Packed descriptor bytes | `49,152` (`48 KiB`) | Sender `OFFER` pagination |
+| `MaxSignatureWireBytes` | Raw signature/receipt bytes | `512` (`64` for Ed25519) | `PUT` & `ACK` decode |
+| `MaxLimitNameBytes` | ASCII bytes | `64` | `REFUSE` encode/decode |
+| `MaxRelayFrameBytesCap` | Outer TLS ciphertext bytes | `262,144` (`256 KiB`) | Browser `MessagePort` & HTTP `/relay/*/write` |
+
+### 10.2 Configurable Endpoint Limits, Attempt Selection & Timeouts
+
+| Parameter | Unit | Owner | Reference Default | Attempt Selection / Behaviour |
+|---|---|---|---|---|
+| `maxMessageBytes` | Logical content bytes (`L`) | Both endpoints + app policy | `50 MiB` (`52,428,800` B) | $M = \min(M_S, M_R, M_{\text{app}})$; refuses with `LIMIT_EXCEEDED` (`max_message_bytes`) before body transfer if $L > M$. |
+| `maxChunkBytes` | Logical chunk bytes (`C`) | Both endpoints | `4 MiB` (`4,194,304` B) | $C = \min(C_S, C_R)$ ($C \ge 1$). |
+| `maxChunksPerMessage` | Chunk count (`N`) | Both endpoints | `16` (`1` for single-chunk profile) | $K = \min(K_S, K_R)$; refuses with `LIMIT_EXCEEDED` (`max_chunks_per_message`) before body transfer if $N > K$. |
+| `maxInFlightChunks` | Chunks per live connection (`W`) | Both endpoints + sink | `1` (`4` in bulk profile) | $W = \min(W_S, W_R)$, clamped to `1` if `SinkCapabilities.RequiresOrderedRanges == true`. |
+| `maxActiveAttempts` | Uncommitted receiver attempts | Receiver sink | `16` | Refuses with `QUOTA_UNAVAILABLE` (`BACKOFF`) when full. |
+| `maxStagingBytes` | Reserved uncommitted content bytes | Receiver sink | `256 MiB` (`268,435,456` B) | Refuses with `QUOTA_UNAVAILABLE` (`BACKOFF`) when exceeded. |
+| `maxRelayFrameBytes` | Outer TLS ciphertext bytes | Browser + own HTTP relay | `64 KiB` (`65,536` B) | Independent of `C`; `1` outstanding frame per direction (`FRAME_CREDIT = 1`). |
+| `maxBufferedBytesPerDir` | Per-path backend TLS queue bytes | Own HTTP relay | `256 KiB` (`262,144` B) | Bounds in-memory TLS ciphertext per relay direction; overflow closes path (`410`). |
+| `maxActivePaths` | Concurrent live relay paths | Own HTTP relay | `64` | Rejects excess `/relay/open` requests (`503`) without disturbing active paths. |
+| `chunkLeaseDuration` | Monotonic duration | Receiver coordinator | `30 s` | Unfinished chunk lease becomes available to replacement paths after expiry or disconnect. |
+| `attemptTTL` | Monotonic idle duration | Receiver coordinator | `2 min` | Uncommitted idle attempt aborts and releases `.staging/` quota after expiry. |
+| `relayPollTimeout` | Monotonic duration | Own HTTP relay | `15 s` | `GET /relay/{id}/read` returns `204 No Content` on idle timeout; browser renews while open. |
+| `outboxScanInterval` | Monotonic duration | Sender spool manager | `1 s` | Single shared outbox scan schedule across all active relay paths. |
+
+### 10.3 Operational Logging Hygiene
+Implementations MUST NOT write raw principal bytes, attachment content, private keys, session tokens, or raw `UMAI-ACK-V2` / `UMAI-SIG-V2` byte values to operational logs or browser error messages. Diagnostic logs SHOULD record only `ScopedKey`, `DescriptorRef` (hex), `attemptID` (hex), `OutcomeCode`, `RetryClass`, and numeric byte/chunk counters.
+
+---
+
+## 11. Experimental Stability Status, Conformance, Changelog & Extension Policy
+
+### 11.1 Experimental Status & Gate to Stable Draft
+UMAI `0.2` is published as an **Experimental Draft**. Two deployed instances of the same Go reference implementation establish *integration*, not *standard interoperability*. UMAI `0.2` will remain labelled **Experimental** until at least one independent non-Go endpoint implemented strictly from `SPEC.md` and `testdata/fixtures/` completes bidirectional interoperability testing (including mTLS 1.3 role reversal, limit refusals, mid-chunk interruption, and post-deletion lost-`ACK` recovery) with any discovered specification ambiguities resolved in errata.
+
+### 11.2 Portable Conformance Corpus & Runner
+Third-party implementers validate wire compliance using `testdata/fixtures/` and `cmd/umai-conformance`:
+1. `testdata/fixtures/descriptor_v1.json`: Positive and negative Core Deterministic CBOR descriptors (empty principal, non-UTF-8 binary principal, case-distinct attachments, `5 GiB` 64-bit lengths, non-canonical rejections).
+2. `testdata/fixtures/framing_and_admission_v2.json`: Exact outer+inner wire bytes for `HELLO`, `OFFER`, `GET`, `PUT`, `CHUNK`, `ACK`, and `REFUSE`, plus pre-body `AdmitTransfer` boundary vectors.
+3. `testdata/fixtures/tls_p256_v2.json`: Public ECDSA P-256 Root CA, `urn:umai:endpoint:<id>` leaf certificates, untrusted rogue CA, mismatched SAN URI intruder, and revoked serial vectors.
+4. `testdata/fixtures/multichunk_and_64bit_v2.json`: Multi-chunk `5 GiB` descriptor, `GET` window at the `4 GiB` (`2^32`) boundary, and 64-bit `CHUNK` range mappings.
+5. `testdata/fixtures/signatures_ed25519_v2.json`: Independent RFC 8032 `UMAI-SIG-V2` and `UMAI-ACK-V2` signatures, receipts, and signed `PUT`/`ACK` frames.
+
+### 11.3 Versioned Specification Changelog
+- **`0.2` (Experimental Draft — November 2026):**
+  - Replaced JSON-tree principal payloads and browser wire `version: 1` with exact opaque byte semantics (`parts = [principal, *attachment]`, zero-byte principal allowed, `version: 2` fail-closed discriminator).
+  - Defined deterministic CBOR Descriptor v1 (`MaxDescriptorBytes = 64 KiB`, `MaxSafeContentBytes = 2^53 - 1`) and stable `DescriptorRef = SHA-256("UMAI descriptor 1\x00" || cbor)`.
+  - Replaced plaintext browser-inspected `OFFER`/`GET`/`PUT`/`ACK` JSON frames with an end-to-end mutually authenticated **TLS 1.3** stream (`ALPN "umai-mtls-1"`, 0-RTT disabled, `urn:umai:endpoint:<id>` SAN URI verification) carried over ordinary same-origin HTTPS requests and `MessagePort` per-direction `FRAME_CREDIT` flow control.
+  - Added `ScopedKey = (senderID, receiverID, exchangeScope, messageID)` isolation, user-scoped default relay authorization (`"user:<subject>"`), and explicit `RelayOnly` pool carriage grants.
+  - Added pre-body receiver admission (`AdmitTransfer`), typed `REFUSE` outcomes, compact progress bitsets, bounded chunk work leases, multi-path handover across `2^32` boundaries, standalone `UMAI-SIG-V2` / `UMAI-ACK-V2` Ed25519 signatures, and versioned `spool_format: 2` storage.
+- **`0.1` (Initial Proof of Concept — Historical):**
+  - Browser-driven JSON payload + `File` `MessagePort` state machine (`version: 1`), multipart HTTP spool routes, and whole-message Ed25519 canonical JSON/metadata signing.
+
+### 11.4 Errata, Security Reporting & Profile Review Policy
+- **Errata & Ambiguities:** Specification errata and test-vector discrepancies SHOULD be filed in the repository issue tracker referencing the exact `SPEC.md` section and fixture name.
+- **Security Reporting:** Suspected protocol, TLS binding, or reference-implementation vulnerabilities MUST follow the coordinated disclosure procedure in `SECURITY.md` rather than public issues.
+- **Review Rule for New Profiles & Extensions:** Every proposed profile (e.g., alternative post-quantum TLS/signature suites or non-HTTP local stream bindings) MUST provide:
+  1. A concrete multi-organization adopter requirement not satisfied by `umai-mtls-1`;
+  2. Deterministic wire encodings, capability negotiation, and fail-closed downgrade behaviour;
+  3. A security and memory/disk exhaustion analysis; and
+  4. Reproducible positive and negative byte vectors under `testdata/fixtures/`.

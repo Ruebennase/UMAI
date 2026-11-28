@@ -1,3 +1,16 @@
+> [!IMPORTANT]
+> **Historical Document (UMAI 0.1 Proof-of-Concept Assignment)**
+>
+> This file is preserved solely as historical background for the initial **UMAI 0.1** proof of concept (browser wire `version: 1`, JSON-only principal payloads, and plaintext browser-mediated spool routes).
+>
+> **Do not implement against this document.** For the current **UMAI 0.2 (Experimental, Browser Wire Version 2)** architecture, mTLS 1.3 relay binding, opaque byte descriptors, conformance fixtures, and reference implementation, consult:
+> - [`SPEC.md`](SPEC.md) — Normative UMAI 0.2 wire, framing, mTLS 1.3, and conformance specification
+> - [`README.md`](README.md) — Overview, architecture, and shortest working two-origin quickstart
+> - [`INTEGRATION_GUIDE.md`](INTEGRATION_GUIDE.md) — Source/sink adapters, `spool_format: 2` contract, key rotation, and deployment topologies
+> - [`SECURITY.md`](SECURITY.md) — Layered trust model, `FRAME_CREDIT` isolation, mTLS/Ed25519 key lifecycle, and vulnerability disclosure
+
+---
+
 # Coding Agent Assignment: UMAI 0.1
 
 ## User-Mediated Application Interoperability
