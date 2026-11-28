@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -127,6 +128,16 @@ type RelayManager struct {
 	scanCount         atomic.Uint64
 	handshakeFailures atomic.Uint64
 	peakBufferedBytes atomic.Int64
+
+	// Shared bounded discovery state (advances fairly across pages & scopes; eliminates per-path enumeration).
+	ensureMu        sync.Mutex
+	discMu          sync.RWMutex
+	scanCursor      string
+	sweepInProgress bool
+	sweepScopesKey  string
+	sweepAccum      map[string]OfferedMessage
+	liveItems       map[string]OfferedMessage
+	coveredScopes   map[string]bool
 }
 
 func newRelayManager(cfg RelayConfig, defaultStorage *Storage) (*RelayManager, error) {
@@ -179,12 +190,14 @@ func newRelayManager(cfg RelayConfig, defaultStorage *Storage) (*RelayManager, e
 	}
 
 	rm := &RelayManager{
-		cfg:        cfg,
-		coord:      coord,
-		paths:      make(map[string]*relayPath),
-		stopScanCh: make(chan struct{}),
-		scanWakeCh: make(chan struct{}, 1),
-		scanDoneCh: make(chan struct{}),
+		cfg:           cfg,
+		coord:         coord,
+		paths:         make(map[string]*relayPath),
+		stopScanCh:    make(chan struct{}),
+		scanWakeCh:    make(chan struct{}, 1),
+		scanDoneCh:    make(chan struct{}),
+		liveItems:     make(map[string]OfferedMessage),
+		coveredScopes: make(map[string]bool),
 	}
 	go rm.runSharedOutboxScanner()
 	return rm, nil
@@ -292,7 +305,9 @@ func (rm *RelayManager) resolveScopesForPrincipal(p Principal) ([]string, error)
 	return scopes, nil
 }
 
-// runSharedOutboxScanner executes ONE configurable periodic scan across all active paths.
+// runSharedOutboxScanner executes ONE configurable periodic scan across all active paths,
+// advancing a bounded cursor fairly across pages and scopes while feeding a shared in-memory
+// snapshot so awakened paths never redundantly enumerate the underlying outbox.
 // Browser GET /read requests never invoke this scanner.
 func (rm *RelayManager) runSharedOutboxScanner() {
 	defer close(rm.scanDoneCh)
@@ -330,16 +345,61 @@ func (rm *RelayManager) runSharedOutboxScanner() {
 		for sc := range scopeUnionMap {
 			unionScopes = append(unionScopes, sc)
 		}
+		sort.Strings(unionScopes)
+		scopesKey := strings.Join(unionScopes, "\x00")
+
+		rm.discMu.RLock()
+		cursor := rm.scanCursor
+		rm.discMu.RUnlock()
 
 		rm.scanCount.Add(1)
-		items, _, err := rm.cfg.Source.ListEligible(unionScopes, "", MaxOfferPageCount, MaxOfferPageBytes)
-		if err != nil || len(items) == 0 {
+		items, nextCursor, err := rm.cfg.Source.ListEligible(unionScopes, cursor, MaxOfferPageCount, MaxOfferPageBytes)
+		if err != nil {
 			return
 		}
 
 		readyScopes := make(map[string]struct{}, len(items))
+		rm.discMu.Lock()
+		for _, sc := range unionScopes {
+			rm.coveredScopes[sc] = true
+		}
+		if cursor == "" {
+			rm.sweepInProgress = true
+			rm.sweepScopesKey = scopesKey
+			rm.sweepAccum = make(map[string]OfferedMessage, len(items))
+		} else if rm.sweepInProgress && rm.sweepScopesKey != scopesKey {
+			// Active scope set changed mid-sweep: keep advancing cursor fairly without pruning unscanned scopes.
+			rm.sweepInProgress = false
+			rm.sweepAccum = nil
+		}
 		for _, it := range items {
+			canon := it.Key.CanonicalString()
+			rm.liveItems[canon] = it
+			if rm.sweepInProgress {
+				rm.sweepAccum[canon] = it
+			}
 			readyScopes[it.Key.ExchangeScope] = struct{}{}
+		}
+		if nextCursor == "" {
+			if rm.sweepInProgress && rm.sweepScopesKey == scopesKey {
+				for canon, existing := range rm.liveItems {
+					if _, inUnion := scopeUnionMap[existing.Key.ExchangeScope]; inUnion {
+						if _, stillPresent := rm.sweepAccum[canon]; !stillPresent {
+							delete(rm.liveItems, canon)
+						}
+					}
+				}
+			}
+			rm.scanCursor = ""
+			rm.sweepInProgress = false
+			rm.sweepAccum = nil
+		} else {
+			rm.scanCursor = nextCursor
+		}
+		rm.discMu.Unlock()
+
+		if len(readyScopes) == 0 {
+			return
 		}
 		for _, p := range snapshot {
 			for _, sc := range p.getAgreedScopes() {
@@ -361,6 +421,131 @@ func (rm *RelayManager) runSharedOutboxScanner() {
 			scanOnce()
 		}
 	}
+}
+
+// ensureScopesCovered performs a single coalesced bounded scan if any scope in allowedScopes
+// has not yet been scanned by the shared scanner (e.g. first tab opening for a new user).
+func (rm *RelayManager) ensureScopesCovered(allowedScopes []string) error {
+	if rm.cfg.Source == nil || len(allowedScopes) == 0 {
+		return nil
+	}
+	var missing []string
+	rm.discMu.RLock()
+	for _, sc := range allowedScopes {
+		if !rm.coveredScopes[sc] {
+			missing = append(missing, sc)
+		}
+	}
+	rm.discMu.RUnlock()
+	if len(missing) == 0 {
+		return nil
+	}
+
+	rm.ensureMu.Lock()
+	defer rm.ensureMu.Unlock()
+
+	missing = missing[:0]
+	rm.discMu.RLock()
+	for _, sc := range allowedScopes {
+		if !rm.coveredScopes[sc] {
+			missing = append(missing, sc)
+		}
+	}
+	rm.discMu.RUnlock()
+	if len(missing) == 0 {
+		return nil
+	}
+
+	sort.Strings(missing)
+	rm.scanCount.Add(1)
+	items, _, err := rm.cfg.Source.ListEligible(missing, "", MaxOfferPageCount, MaxOfferPageBytes)
+	if err != nil {
+		return err
+	}
+	rm.discMu.Lock()
+	for _, sc := range missing {
+		rm.coveredScopes[sc] = true
+	}
+	for _, it := range items {
+		rm.liveItems[it.Key.CanonicalString()] = it
+	}
+	rm.discMu.Unlock()
+	return nil
+}
+
+// sharedDiscoverySource wraps rm.cfg.Source so every live relayPath reads eligible offers
+// from RelayManager's shared bounded discovery snapshot rather than enumerating the outbox per path.
+type sharedDiscoverySource struct {
+	rm *RelayManager
+}
+
+func (s *sharedDiscoverySource) SourceCapabilities() SourceCapabilities {
+	return s.rm.cfg.Source.SourceCapabilities()
+}
+
+func (s *sharedDiscoverySource) ListEligible(allowedScopes []string, cursor string, maxCount int, maxBytes int) ([]OfferedMessage, string, error) {
+	if len(allowedScopes) == 0 {
+		return nil, "", nil
+	}
+	if err := s.rm.ensureScopesCovered(allowedScopes); err != nil {
+		return nil, "", err
+	}
+	if maxCount <= 0 {
+		maxCount = MaxOfferPageCount
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxOfferPageBytes
+	}
+	scopeSet := make(map[string]struct{}, len(allowedScopes))
+	for _, sc := range allowedScopes {
+		scopeSet[sc] = struct{}{}
+	}
+
+	s.rm.discMu.RLock()
+	candidates := make([]sortableOffered, 0, len(s.rm.liveItems))
+	for canon, it := range s.rm.liveItems {
+		if _, ok := scopeSet[it.Key.ExchangeScope]; !ok {
+			continue
+		}
+		if cursor != "" && canon <= cursor {
+			continue
+		}
+		candidates = append(candidates, sortableOffered{sortKey: canon, item: it})
+	}
+	s.rm.discMu.RUnlock()
+
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].sortKey < candidates[j].sortKey
+	})
+
+	var page []OfferedMessage
+	usedBytes := 0
+	for i, c := range candidates {
+		cost := len(c.item.DescriptorBytes) + 5
+		if len(page) >= maxCount || (len(page) > 0 && usedBytes+cost > maxBytes) {
+			return page, pageLastSortKey(candidates, i-1), nil
+		}
+		page = append(page, c.item)
+		usedBytes += cost
+	}
+	return page, "", nil
+}
+
+func (s *sharedDiscoverySource) StreamRange(key ScopedKey, descriptorRef [32]byte, offset uint64, length uint64, w io.Writer) error {
+	return s.rm.cfg.Source.StreamRange(key, descriptorRef, offset, length, w)
+}
+
+func (s *sharedDiscoverySource) Retire(ack AckConfirmation) error {
+	if err := s.rm.cfg.Source.Retire(ack); err != nil {
+		return err
+	}
+	s.rm.discMu.Lock()
+	delete(s.rm.liveItems, ack.Key.CanonicalString())
+	if s.rm.sweepAccum != nil {
+		delete(s.rm.sweepAccum, ack.Key.CanonicalString())
+	}
+	s.rm.discMu.Unlock()
+	return nil
 }
 
 // -----------------------------------------------------------------------------
@@ -480,12 +665,17 @@ func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*re
 		}
 	}
 
+	var pathSource MessageSource
+	if rm.cfg.Source != nil {
+		pathSource = &sharedDiscoverySource{rm: rm}
+	}
+
 	ep, err := NewEndpoint(EndpointConfig{
 		LocalIdentity:         rm.cfg.MTLS.LocalIdentity,
 		PeerIdentity:          rm.cfg.MTLS.ExpectedPeerIdentity,
 		AllowedScopes:         scopes,
 		Limits:                rm.cfg.Limits,
-		Source:                rm.cfg.Source,
+		Source:                pathSource,
 		Sink:                  rm.cfg.Sink,
 		Coordinator:           rm.coord,
 		AdmissionPolicy:       rm.cfg.AdmissionPolicy,

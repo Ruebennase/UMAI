@@ -226,16 +226,31 @@ class MockBackendRelay {
     return { pathId: id, role, maxFrameBytes: this.maxFrameBytes, pollTimeoutMs: 50 };
   }
 
-  async readChunk(pathId, { signal } = {}) {
+  _takeSlice(item, maxBytes) {
+    if (!item || item.closed || !item.data || item.data.byteLength === 0) {
+      return item;
+    }
+    const limit = Math.min(this.maxFrameBytes, typeof maxBytes === 'number' && maxBytes > 0 ? maxBytes : this.maxFrameBytes);
+    if (item.data.byteLength <= limit) {
+      return item;
+    }
+    const view = new Uint8Array(item.data);
+    const head = view.slice(0, limit).buffer;
+    const tail = view.slice(limit).buffer;
+    this.outboundQueue.unshift({ closed: false, data: tail });
+    return { closed: false, data: head };
+  }
+
+  async readChunk(pathId, { maxBytes, signal } = {}) {
     this.readCallCount += 1;
     if (!this.openPaths.has(pathId)) {
       return { closed: true, data: null };
     }
     if (this.outboundQueue.length > 0) {
-      return this.outboundQueue.shift();
+      return this._takeSlice(this.outboundQueue.shift(), maxBytes);
     }
     return new Promise((resolve, reject) => {
-      const waiter = (val) => resolve(val);
+      const waiter = (val) => resolve(this._takeSlice(val, maxBytes));
       this.readWaiters.push(waiter);
       if (signal) {
         signal.addEventListener('abort', () => {
@@ -250,6 +265,9 @@ class MockBackendRelay {
   async writeChunk(pathId, seq, arrayBuffer) {
     if (!this.openPaths.has(pathId)) {
       throw new Error('path closed');
+    }
+    if (arrayBuffer.byteLength > this.maxFrameBytes) {
+      throw new Error(`writeChunk exceeded backend maxFrameBytes (${arrayBuffer.byteLength} > ${this.maxFrameBytes})`);
     }
     if (this.failNextWrite) {
       this.failNextWrite = false;
@@ -780,6 +798,80 @@ async function runTests() {
 
     await adapter.closePath('p-123');
     console.log('✓ Test 9: createHttpRelayAdapter CSRF, redirect rejection, 401 hook, and media_type checks passed');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Test 10 (Finding 3.1): Equal browser defaults + unequal backend limits (bidirectional, no reconnect loop)
+  // ---------------------------------------------------------------------------
+  {
+    const env = createLinkedWindows();
+    // Both browsers use DEFAULT_MAX_RELAY_FRAME_BYTES (2 MiB), while Backend Host allows 2 MiB
+    // and Backend Embedded only allows 8192 bytes!
+    const relayHost = new MockBackendRelay(UMAI.DEFAULT_MAX_RELAY_FRAME_BYTES);
+    const relayEmb = new MockBackendRelay(8192);
+    const hostErrors = [];
+    const embErrors = [];
+
+    const host = new UMAI.UmaiRelay({
+      peerOrigin: 'https://emb-app.example',
+      role: 'host',
+      iframe: env.iframe,
+      relay: relayHost,
+      onError: (e) => hostErrors.push(e),
+      windowImpl: env.hostWin,
+      MessageChannelImpl: MessageChannel
+    });
+    const emb = new UMAI.UmaiRelay({
+      peerOrigin: 'https://host-app.example',
+      role: 'embedded',
+      relay: relayEmb,
+      onError: (e) => embErrors.push(e),
+      windowImpl: env.embWin,
+      MessageChannelImpl: MessageChannel
+    });
+
+    const payloadHostToEmb = makeBytes(30000, 0x11); // > 8192 (4 frames at <= 8192)
+    const payloadEmbToHost = makeBytes(25000, 0x77); // > 8192 (4 frames at <= 8192)
+    relayHost.pushOutbound({ closed: false, data: payloadHostToEmb.slice(0) });
+    relayEmb.pushOutbound({ closed: false, data: payloadEmbToHost.slice(0) });
+
+    host.start();
+    emb.start();
+
+    const concatWrites = (writes) => {
+      const total = writes.reduce((acc, w) => acc + w.bytes.byteLength, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const w of writes) {
+        out.set(w.bytes, off);
+        off += w.bytes.byteLength;
+      }
+      return out;
+    };
+
+    await waitFor(() => {
+      const gotEmb = relayEmb.receivedWrites.reduce((a, w) => a + w.bytes.byteLength, 0);
+      const gotHost = relayHost.receivedWrites.reduce((a, w) => a + w.bytes.byteLength, 0);
+      return gotEmb === 30000 && gotHost === 25000;
+    }, 4000);
+
+    // Every single frame transferred to the smaller backend MUST fit its 8192-byte ceiling!
+    assert.ok(relayEmb.receivedWrites.length >= 4, 'expected multi-frame slicing to smaller backend');
+    for (const w of relayEmb.receivedWrites) {
+      assert.ok(w.bytes.byteLength <= 8192, `frame exceeded receiving backend ceiling: ${w.bytes.byteLength}`);
+    }
+    assert.deepEqual(concatWrites(relayEmb.receivedWrites), new Uint8Array(payloadHostToEmb));
+    assert.deepEqual(concatWrites(relayHost.receivedWrites), new Uint8Array(payloadEmbToHost));
+
+    // Must complete on generation 1 with zero errors and zero reconnect loops!
+    assert.equal(hostErrors.length, 0, 'host errors: ' + hostErrors.map(e => e.message).join('; '));
+    assert.equal(embErrors.length, 0, 'emb errors: ' + embErrors.map(e => e.message).join('; '));
+    assert.equal(host.getSyncStatus().generation, 1);
+    assert.equal(emb.getSyncStatus().generation, 1);
+
+    host.stop();
+    emb.stop();
+    console.log('✓ Test 10: Equal browser defaults with unequal backend limits (bidirectional, zero reconnect loop) passed');
   }
 
   console.log('--- All UMAI 0.2 JavaScript Wire v2 Tests Passed ---');

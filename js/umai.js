@@ -428,7 +428,10 @@
         ackConfirmed: false,
         openingBackend: false,
         pathId: null,
-        effectiveMaxFrameBytes: this.maxRelayFrameBytes,
+        localMaxFrameBytes: this.maxRelayFrameBytes,
+        peerBrowserMaxFrameBytes: MAX_RELAY_FRAME_BYTES_CAP,
+        peerMaxFrameBytes: null,
+        outboundMaxFrameBytes: this.maxRelayFrameBytes,
         outboundCredit: 1,
         awaitingCreditSeq: 0,
         outSeq: 0,
@@ -514,7 +517,7 @@
       const port = ports[0];
       const conn = this._createConnState(msg.generation, port);
       if (isPositiveSafeInt(msg.maxFrameBytes)) {
-        conn.effectiveMaxFrameBytes = Math.min(conn.effectiveMaxFrameBytes, msg.maxFrameBytes);
+        conn.peerBrowserMaxFrameBytes = Math.min(MAX_RELAY_FRAME_BYTES_CAP, msg.maxFrameBytes);
       }
       conn.ackConfirmed = true;
       this._activeConn = conn;
@@ -559,24 +562,45 @@
         }
         conn.pathId = info.pathId;
         if (isPositiveSafeInt(info.maxFrameBytes)) {
-          conn.effectiveMaxFrameBytes = Math.min(conn.effectiveMaxFrameBytes, info.maxFrameBytes);
+          conn.localMaxFrameBytes = Math.min(conn.localMaxFrameBytes, info.maxFrameBytes);
         }
         conn.openingBackend = false;
         this._reconnectAttempts = 0;
+
+        // Advertise this side's effective receiving ceiling (min of browser + backend maxFrameBytes)
+        // so the peer sizes outgoing frames to fit this backend's limit before transferring them.
+        try {
+          conn.port.postMessage({
+            protocol: PROTOCOL_NAME,
+            version: PROTOCOL_VERSION,
+            type: 'PATH_LIMIT',
+            generation: conn.generation,
+            maxFrameBytes: conn.localMaxFrameBytes
+          });
+        } catch (postErr) {
+          this._teardownAndScheduleReconnect(conn, 'PATH_LIMIT post failed: ' + postErr.message, false);
+          return;
+        }
+
+        if (conn.peerMaxFrameBytes !== null) {
+          conn.outboundMaxFrameBytes = Math.min(conn.localMaxFrameBytes, conn.peerMaxFrameBytes);
+        }
         this._setState('connected', 'mTLS relay path open');
 
         if (conn.pendingBeforeOpen) {
           const pending = conn.pendingBeforeOpen;
           conn.pendingBeforeOpen = null;
-          if (pending.data.byteLength > conn.effectiveMaxFrameBytes) {
-            this._emitError('Queued RELAY_FRAME exceeds negotiated maxFrameBytes', 'FRAME_TOO_LARGE');
+          if (pending.data.byteLength > conn.localMaxFrameBytes) {
+            this._emitError('Queued RELAY_FRAME exceeds local receiving maxFrameBytes', 'FRAME_TOO_LARGE');
             this._teardownAndScheduleReconnect(conn, 'frame exceeds maxFrameBytes', true);
             return;
           }
           this._writeInboundToBackend(conn, pending.seq, pending.data);
         }
 
-        this._pumpOutboundRead(conn);
+        if (conn.peerMaxFrameBytes !== null) {
+          this._pumpOutboundRead(conn);
+        }
       } catch (err) {
         if (conn.closed || this._activeConn !== conn) return;
         this._emitError('Failed opening backend relay path: ' + (err && err.message ? err.message : String(err)), 'OPEN_FAILED');
@@ -603,10 +627,29 @@
             return;
           }
           if (isPositiveSafeInt(msg.maxFrameBytes)) {
-            conn.effectiveMaxFrameBytes = Math.min(conn.effectiveMaxFrameBytes, msg.maxFrameBytes);
+            conn.peerBrowserMaxFrameBytes = Math.min(MAX_RELAY_FRAME_BYTES_CAP, msg.maxFrameBytes);
           }
           conn.ackConfirmed = true;
           this._openBackendPath(conn);
+          return;
+        }
+
+        case 'PATH_LIMIT': {
+          if (
+            !conn.ackConfirmed ||
+            conn.peerMaxFrameBytes !== null ||
+            !isPositiveSafeInt(msg.maxFrameBytes) ||
+            msg.maxFrameBytes > MAX_RELAY_FRAME_BYTES_CAP
+          ) {
+            this._emitError('Invalid or duplicate PATH_LIMIT on port', 'PROTOCOL_ERROR');
+            this._teardownAndScheduleReconnect(conn, 'invalid PATH_LIMIT', true);
+            return;
+          }
+          conn.peerMaxFrameBytes = Math.min(conn.peerBrowserMaxFrameBytes, msg.maxFrameBytes);
+          if (conn.pathId) {
+            conn.outboundMaxFrameBytes = Math.min(conn.localMaxFrameBytes, conn.peerMaxFrameBytes);
+            this._pumpOutboundRead(conn);
+          }
           return;
         }
 
@@ -647,7 +690,7 @@
           if (
             !isArrayBufferLike(msg.data) ||
             msg.data.byteLength < 1 ||
-            msg.data.byteLength > conn.effectiveMaxFrameBytes
+            msg.data.byteLength > conn.localMaxFrameBytes
           ) {
             this._emitError('RELAY_FRAME payload must be a bounded non-empty ArrayBuffer', 'FRAME_TOO_LARGE');
             this._teardownAndScheduleReconnect(conn, 'invalid or oversized RELAY_FRAME', true);
@@ -722,15 +765,29 @@
     }
 
     async _pumpOutboundRead(conn) {
-      if (conn.closed || this._activeConn !== conn || !conn.pathId || conn.readLoopRunning || conn.outboundCredit !== 1) {
+      if (
+        conn.closed ||
+        this._activeConn !== conn ||
+        !conn.pathId ||
+        conn.peerMaxFrameBytes === null ||
+        conn.readLoopRunning ||
+        conn.outboundCredit !== 1
+      ) {
         return;
       }
       conn.readLoopRunning = true;
       try {
-        while (!conn.closed && this._activeConn === conn && conn.pathId && conn.outboundCredit === 1) {
+        while (
+          !conn.closed &&
+          this._activeConn === conn &&
+          conn.pathId &&
+          conn.peerMaxFrameBytes !== null &&
+          conn.outboundCredit === 1
+        ) {
+          const maxBytes = conn.outboundMaxFrameBytes;
           const signal = conn.abortController ? conn.abortController.signal : undefined;
           const res = await this.relay.readChunk(conn.pathId, {
-            maxBytes: conn.effectiveMaxFrameBytes,
+            maxBytes,
             signal
           });
           if (conn.closed || this._activeConn !== conn) {
@@ -746,7 +803,7 @@
           if (res.data === null || res.data === undefined || res.data.byteLength === 0) {
             continue;
           }
-          if (!isArrayBufferLike(res.data) || res.data.byteLength > conn.effectiveMaxFrameBytes) {
+          if (!isArrayBufferLike(res.data) || res.data.byteLength > maxBytes) {
             throw new Error('Backend readChunk returned invalid or oversized ArrayBuffer');
           }
 

@@ -53,6 +53,7 @@ func (s *Storage) ListEligible(allowedScopes []string, cursor string, maxCount i
 	}
 
 	s.mu.RLock()
+	s.outboxEnumCount.Add(1)
 	entries, err := os.ReadDir(s.outboxDir)
 	if err != nil {
 		s.mu.RUnlock()

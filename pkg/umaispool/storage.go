@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -215,6 +216,12 @@ type Storage struct {
 	maxStagingBytes   uint64
 	activeAttempts    int
 	reservedStaging   uint64
+	outboxEnumCount   atomic.Uint64
+}
+
+// OutboxEnumCount returns the total number of outbox directory enumerations performed by ListEligible.
+func (s *Storage) OutboxEnumCount() uint64 {
+	return s.outboxEnumCount.Load()
 }
 
 // EnsureSpoolDirV2 verifies that dataDir either already carries a valid format.json (spool_format = 2)

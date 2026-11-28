@@ -60,8 +60,8 @@ When `RequireSignedMessages` is enabled, messages and durable receipts carry sta
   2. Configure the peer to accept both `[newPublicKey, retiringPublicKey]` during the transition window while signing new outbound messages/receipts with `newPrivateKey`.
   3. Drain pending outbox messages signed under the retiring key before removing `retiringPublicKey` from live admission; retain historical public keys in audit archives if offline verification of old `accepted.json` receipts is required.
 
-### 2.3 Loopback Demo Key Guardrails
-`internal/demoapp` includes deterministic loopback keys strictly for local evaluation (`-demo`). `NewServer` refuses to start with built-in demo keys or the default demo password whenever `-demo` is omitted OR whenever `ListenAddr`, `PeerOrigin`, or `PeerEmbedURL` references any non-loopback host.
+### 2.3 Loopback Demo Credential Guardrails
+`internal/demoapp` includes deterministic loopback Ed25519 keys, bundled loopback mTLS 1.3 certificates, and a default demo password strictly for local evaluation (`-demo`). `NewServer` refuses to start with any of those built-in demo credentials (Ed25519 keys, mTLS certificates, or default password) whenever `-demo` is omitted OR whenever `ListenAddr`, `PeerOrigin`, or `PeerEmbedURL` references any non-loopback host.
 
 ---
 

@@ -18,7 +18,7 @@ func main() {
 	flag.StringVar(&cfg.AuthUsername, "user", cfg.AuthUsername, "Demo authentication username")
 	flag.StringVar(&cfg.AuthPassword, "pass", cfg.AuthPassword, "Demo authentication password")
 	flag.Int64Var(&cfg.MaxUploadSize, "max-upload", cfg.MaxUploadSize, "Max upload size in bytes")
-	flag.BoolVar(&cfg.AllowDemoDefaults, "demo", cfg.AllowDemoDefaults, "Allow demo keys and default password on non-loopback addresses")
+	flag.BoolVar(&cfg.AllowDemoDefaults, "demo", cfg.AllowDemoDefaults, "Allow built-in demo keys, mTLS certs, and default password for loopback-only local evaluation")
 	staticDirFlag := flag.String("static", "", "Path to static directory (defaults to ./static next to binary/source)")
 
 	flag.Parse()
