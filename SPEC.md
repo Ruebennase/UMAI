@@ -323,4 +323,35 @@ The reference browser-to-own-backend adapter uses ordinary same-origin HTTP(S) r
 3. **Backend-Owned Outbox Discovery:**
    - Each spool runs **at most one** shared configurable periodic scan across all active relay paths (plus optional in-process wakeup on `CreateOutbox`), filtering offers per path by `agreedScopes`.
 
-*(Note: Multi-chunk range scheduling, bounded work leases across paths, mid-chunk interruption handover, and the 5 GiB benchmark will be expanded in Increment 4.)*
+---
+
+## 8. Multi-Chunk Scheduling, Work Leases, Path Handover & 64-Bit Range Addressing
+
+The exact same inner framing (`GET`, `PUT`, `CHUNK`, `ACK`, `REFUSE`) scales from 0-chunk and 1-chunk transfers to multi-chunk and multi-gigabyte messages (`L <= 2^53 - 1`, including offsets `>= 2^32`).
+
+### 8.1 Windowed Range Grants & Bounded Work Leases
+1. **Concurrency Window (`W`):**
+   - After `HELLO`, let $W = \min(\text{maxInFlightChunks}_S, \text{maxInFlightChunks}_R)$ ($W \ge 1$).
+   - If the receiver's `MessageSink` declares `RequiresOrderedRanges == true`, the receiver MUST force an effective grant window of $1$ contiguous chunk at a time in strict ascending index order (`0, 1, ..., N-1`) and bind at most one active session at a time to that attempt.
+   - If `RequiresOrderedRanges == false` (such as the reference filesystem spool), the receiver's `AttemptCoordinator` MAY lease up to $W$ uncompleted chunks per `GET` grant (`[startChunkIdx, startChunkIdx + chunkCount)`), issuing the next `GET` window as leased chunks complete.
+2. **Bounded Work Leases & Expiry Cleanup:**
+   - Each leased chunk index carries a monotonic deadline (`LeaseDuration`, default `30 s`).
+   - Each uncommitted `attemptID` carries an idle expiration deadline (`AttemptTTL`, default `2 min`), refreshed whenever a verified chunk completes.
+   - If an uncommitted attempt exceeds `AttemptTTL` with no remaining active work, the coordinator aborts the `SinkAttempt`, deletes private `.staging/` data, releases reserved staging quota, and allows a subsequent offer to begin a fresh attempt from zero.
+3. **Idempotent `PUT` Confirmation Across Windows & Paths:**
+   - Each `GET` fulfillment sends `PUT(descriptorRef, attemptID, totalChunks, objectSigOrNull)` followed by the solicited `CHUNK` frames. Receivers MUST accept repeated `PUT` frames for an active `attemptID` when `(descriptorRef, totalChunks, objectSigOrNull)` are byte-identical, and MUST fail closed on any mismatch.
+
+### 8.2 Connection Interruption, Single-Chunk Retry & Multi-Path Handover
+1. **Mid-Chunk Path Drop:**
+   - A `CHUNK` range is marked complete in the coordinator's compact progress bitset **only** after all `expectedLen` bytes of that chunk are written into private staging.
+   - If a live browser tab or mTLS connection drops partway through chunk $i$, the coordinator immediately releases that connection's unfinished chunk lease(s) while preserving all previously verified chunks of `attemptID` up to `AttemptTTL`.
+   - When a second authorized connection for the same `(ScopedKey, DescriptorRef)` connects (and its advertised `maxChunkBytes >= C`), the coordinator attaches to the existing `attemptID` and issues `GET` **only** for the uncompleted/unleased chunk(s) (overwriting any partial bytes at `[i * C, i * C + expectedLen)` cleanly in private staging).
+2. **Duplicate & Out-of-Order Chunks:**
+   - Random-access sinks (`RequiresOrderedRanges == false`) accept leased chunks in any completion order across paths and verify full-part SHA-256 digests in logical byte order (`part 0 .. part M`) prior to atomic commit.
+   - A late or duplicate chunk with identical bytes contributes at most once to coverage; conflicting bytes at an already-verified range fail closed with `CONFLICT` (`6`).
+   - Whichever path completes the final missing chunk invokes `Commit()` once; co-participating or subsequent paths receive the resulting durable `ACK`.
+3. **Backend Process Restart:**
+   - On backend process restart, the store resolves any pending durability commits (`accepted.json` / `.committing/`) first and discards uncommitted `.staging/` directories; reconnecting peers reconcile committed messages via repeat `ACK` or restart uncommitted transfers cleanly under a fresh `attemptID`.
+
+### 8.3 64-Bit Multi-Chunk Fixtures
+Normative 64-bit (`5 GiB > 2^32`) descriptor and multi-chunk range vectors are published in `testdata/fixtures/multichunk_and_64bit_v2.json`.

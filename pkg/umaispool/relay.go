@@ -92,8 +92,11 @@ type RelayConfig struct {
 	MTLS                   MTLSConfig
 	FixedTLSRole           TLSRole // Optional ("host" or "embedded"); when set, enforces deterministic role on this server
 	Limits                 TransferLimits
-	Source                 MessageSource // Defaults to Handler.Storage when nil
-	Sink                   MessageSink   // Defaults to Handler.Storage when nil
+	Source                 MessageSource       // Defaults to Handler.Storage when nil
+	Sink                   MessageSink         // Defaults to Handler.Storage when nil
+	Coordinator            *AttemptCoordinator // Shared across paths; created automatically when nil and Sink != nil
+	ChunkLeaseDuration     time.Duration
+	AttemptTTL             time.Duration
 	AdmissionPolicy        AdmissionPolicyFunc
 	RequireSignedMessages  bool
 	ScopeResolver          ScopeResolverFunc    // Defaults to DefaultUserScopeResolver
@@ -111,6 +114,7 @@ type RelayConfig struct {
 // RelayManager owns active live mTLS 1.3 + Endpoint paths and the single shared outbox scanner.
 type RelayManager struct {
 	cfg               RelayConfig
+	coord             *AttemptCoordinator
 	mu                sync.Mutex
 	closed            bool
 	paths             map[string]*relayPath
@@ -161,8 +165,19 @@ func newRelayManager(cfg RelayConfig, defaultStorage *Storage) (*RelayManager, e
 		cfg.MaxActivePaths = DefaultMaxActiveRelayPaths
 	}
 
+	coord := cfg.Coordinator
+	if coord == nil && cfg.Sink != nil {
+		coord = NewAttemptCoordinator(CoordinatorConfig{
+			Sink:              cfg.Sink,
+			LeaseDuration:     cfg.ChunkLeaseDuration,
+			AttemptTTL:        cfg.AttemptTTL,
+			RequireSignatures: cfg.RequireSignedMessages,
+		})
+	}
+
 	rm := &RelayManager{
 		cfg:        cfg,
+		coord:      coord,
 		paths:      make(map[string]*relayPath),
 		stopScanCh: make(chan struct{}),
 		scanWakeCh: make(chan struct{}, 1),
@@ -192,6 +207,9 @@ func (rm *RelayManager) Close() error {
 	for _, p := range active {
 		p.close()
 	}
+	if rm.coord != nil {
+		rm.coord.AbortAll()
+	}
 	return nil
 }
 
@@ -216,6 +234,11 @@ func (rm *RelayManager) HandshakeFailures() uint64 {
 // PeakBufferedBytes returns the high-water mark of bytes buffered in any single relay pipe direction.
 func (rm *RelayManager) PeakBufferedBytes() int64 {
 	return rm.peakBufferedBytes.Load()
+}
+
+// Coordinator returns the shared AttemptCoordinator managing active multi-chunk leases across paths.
+func (rm *RelayManager) Coordinator() *AttemptCoordinator {
+	return rm.coord
 }
 
 // ActivePathCount returns the number of currently open live relay paths.
@@ -279,6 +302,9 @@ func (rm *RelayManager) runSharedOutboxScanner() {
 	defer ticker.Stop()
 
 	scanOnce := func() {
+		if rm.coord != nil {
+			rm.coord.SweepExpired()
+		}
 		rm.mu.Lock()
 		if len(rm.paths) == 0 {
 			rm.mu.Unlock()
@@ -435,11 +461,12 @@ func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*re
 		Limits:                rm.cfg.Limits,
 		Source:                rm.cfg.Source,
 		Sink:                  rm.cfg.Sink,
+		Coordinator:           rm.coord,
 		AdmissionPolicy:       rm.cfg.AdmissionPolicy,
 		RequireSignedMessages: rm.cfg.RequireSignedMessages,
-		OnAccepted:            rm.cfg.OnAccepted,
-		OnRetired:             rm.cfg.OnRetired,
-		OnRefusal:             rm.cfg.OnRefusal,
+		OnAccepted:             rm.cfg.OnAccepted,
+		OnRetired:              rm.cfg.OnRetired,
+		OnRefusal:              rm.cfg.OnRefusal,
 	})
 	if err != nil {
 		return nil, err

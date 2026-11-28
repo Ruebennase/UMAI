@@ -1,0 +1,40 @@
+{
+  "suite": "umai-0.2-multichunk-and-64bit-v2",
+  "total_content_bytes": 5368709120,
+  "principal_bytes": 4294967296,
+  "attachment_bytes": 1073741824,
+  "chunk_bytes": 4194304,
+  "total_chunks": 1280,
+  "descriptor_5gib_cbor_hex": "8701656170702d61656170702d626962756c6b2d35676962782435303030303030302d303030302d343030302d383030302d3030303030303030353030301b000000014000000082841b0000000100000000f678186170706c69636174696f6e2f6f637465742d73747265616df6841a400000006f6265796f6e642d346769622e62696e78186170706c69636174696f6e2f6f637465742d73747265616df6",
+  "descriptor_5gib_ref_hex": "46bbed0b5a81810eeecd547c1c9ed9b1b5a8975be7865fa29616e54d67cd16dd",
+  "attempt_id_hex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0",
+  "get_window_at_4gib_hex": "030000003d85582046bbed0b5a81810eeecd547c1c9ed9b1b5a8975be7865fa29616e54d67cd16dd50a1a2a3a4a5a6a7a8a9aaabacadaeafb01a0040000019040004",
+  "chunk_1025_header_hex": "050000003c84582046bbed0b5a81810eeecd547c1c9ed9b1b5a8975be7865fa29616e54d67cd16dd50a1a2a3a4a5a6a7a8a9aaabacadaeafb01904011a00400000",
+  "range_checks": [
+    {
+      "chunk_index": 0,
+      "expected_offset": 0,
+      "expected_len": 4194304
+    },
+    {
+      "chunk_index": 1023,
+      "expected_offset": 4290772992,
+      "expected_len": 4194304
+    },
+    {
+      "chunk_index": 1024,
+      "expected_offset": 4294967296,
+      "expected_len": 4194304
+    },
+    {
+      "chunk_index": 1025,
+      "expected_offset": 4299161600,
+      "expected_len": 4194304
+    },
+    {
+      "chunk_index": 1279,
+      "expected_offset": 5364514816,
+      "expected_len": 4194304
+    }
+  ]
+}

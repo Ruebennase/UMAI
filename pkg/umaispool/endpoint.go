@@ -2,7 +2,6 @@ package umaispool
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,6 +24,7 @@ type EndpointConfig struct {
 	Limits                TransferLimits
 	Source                MessageSource
 	Sink                  MessageSink
+	Coordinator           *AttemptCoordinator // Optional shared coordinator across connections for multi-path handover
 	AdmissionPolicy       AdmissionPolicyFunc
 	RequireSignedMessages bool
 	OfferPageMaxCount     int
@@ -42,6 +42,7 @@ type SessionStats struct {
 	Retired         []ScopedKey
 	Refusals        []RefusalEvent // Refusals received from peer for our offered messages
 	SentRefusals    []RefusalEvent // Refusals we sent to peer before or during attempts
+	GetFramesSent   uint64
 	PutFramesSent   uint64
 	ChunkFramesSent uint64
 	ChunkBytesSent  uint64
@@ -50,7 +51,9 @@ type SessionStats struct {
 // Endpoint executes the UMAI 0.2 inner wire state machine (HELLO, paged OFFER, batched scoped
 // acceptance lookup, pre-body admission/REFUSE, streamed PUT/CHUNK, atomic Commit -> ACK, and Retire).
 type Endpoint struct {
-	cfg EndpointConfig
+	cfg         EndpointConfig
+	coord       *AttemptCoordinator
+	sharedCoord bool
 }
 
 // NewEndpoint validates cfg and constructs an Endpoint.
@@ -91,7 +94,15 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 	if cfg.OfferPageMaxBytes <= 0 || cfg.OfferPageMaxBytes > MaxOfferPageBytes {
 		cfg.OfferPageMaxBytes = MaxOfferPageBytes
 	}
-	return &Endpoint{cfg: cfg}, nil
+	coord := cfg.Coordinator
+	shared := coord != nil
+	if coord == nil && cfg.Sink != nil {
+		coord = NewAttemptCoordinator(CoordinatorConfig{
+			Sink:              cfg.Sink,
+			RequireSignatures: cfg.RequireSignedMessages,
+		})
+	}
+	return &Endpoint{cfg: cfg, coord: coord, sharedCoord: shared}, nil
 }
 
 type sendTask struct {
@@ -99,43 +110,38 @@ type sendTask struct {
 	fulfill  *GetFrame
 }
 
-type incomingAttemptState struct {
-	attempt     SinkAttempt
-	gotPut      bool
-	startIdx    uint64
-	grantCount  uint64
-	receivedCnt uint64
-}
-
 type endpointSession struct {
-	ep           *Endpoint
-	ctx          context.Context
-	conn         io.ReadWriteCloser
-	writeMu      sync.Mutex
-	stateMu      sync.Mutex
-	sendCh       chan sendTask
-	doneCheckCh  chan struct{}
-	peerHello    HelloFrame
-	peerLimits   TransferLimits
-	agreedScopes []string
-	scopeSet     map[string]struct{}
+	ep             *Endpoint
+	coordSessID    uint64
+	ctx            context.Context
+	conn           io.ReadWriteCloser
+	writeMu        sync.Mutex
+	stateMu        sync.Mutex
+	sendCh         chan sendTask
+	doneCheckCh    chan struct{}
+	peerHello      HelloFrame
+	peerLimits     TransferLimits
+	agreedScopes   []string
+	scopeSet       map[string]struct{}
 
 	// Outgoing tracking
-	liveMode          bool
-	sentFinalOffer    bool
-	nextLocalPage     uint64
-	offeredByRef      map[[32]byte]OfferedMessage
-	pendingOutcomes   map[string][32]byte // canonKey -> DescriptorRef awaiting ACK or REFUSE
-	settledRefusals   map[[32]byte]RetryClass
-	inFlightFulfill   int
+	liveMode        bool
+	sentFinalOffer  bool
+	nextLocalPage   uint64
+	offeredByRef    map[[32]byte]OfferedMessage
+	pendingOutcomes map[string][32]byte // canonKey -> DescriptorRef awaiting ACK or REFUSE
+	settledRefusals map[[32]byte]RetryClass
+	inFlightFulfill int
 
 	// Incoming tracking
 	peerSentFinalOffer bool
 	nextPeerOfferPage  uint64
-	incomingAttempts   map[[16]byte]*incomingAttemptState
+	incomingAttempts   map[[16]byte]*managedAttempt
+	watchingAttempts   map[[16]byte]bool
 
 	// Session metrics
 	stats           SessionStats
+	getSentAtomic   atomic.Uint64
 	putSentAtomic   atomic.Uint64
 	chunkSentAtomic atomic.Uint64
 	bytesSentAtomic atomic.Uint64
@@ -182,8 +188,13 @@ func (ep *Endpoint) RunLiveSession(ctx context.Context, conn io.ReadWriteCloser,
 }
 
 func (ep *Endpoint) runSessionInternal(ctx context.Context, conn io.ReadWriteCloser, liveMode bool, wakeCh <-chan struct{}, onHello func(agreedScopes []string)) (SessionStats, error) {
+	var coordSessID uint64
+	if ep.coord != nil {
+		coordSessID = ep.coord.AllocateSessionID()
+	}
 	sess := &endpointSession{
 		ep:               ep,
+		coordSessID:      coordSessID,
 		ctx:              ctx,
 		conn:             conn,
 		liveMode:         liveMode,
@@ -192,9 +203,10 @@ func (ep *Endpoint) runSessionInternal(ctx context.Context, conn io.ReadWriteClo
 		offeredByRef:     make(map[[32]byte]OfferedMessage),
 		pendingOutcomes:  make(map[string][32]byte),
 		settledRefusals:  make(map[[32]byte]RetryClass),
-		incomingAttempts: make(map[[16]byte]*incomingAttemptState),
+		incomingAttempts: make(map[[16]byte]*managedAttempt),
+		watchingAttempts: make(map[[16]byte]bool),
 	}
-	defer sess.abortUnfinishedAttempts()
+	defer sess.cleanupAttemptsOnExit()
 
 	if err := sess.exchangeHello(); err != nil {
 		_ = conn.Close()
@@ -329,16 +341,25 @@ func (s *endpointSession) isQuiescent() bool {
 		len(s.incomingAttempts) == 0
 }
 
-func (s *endpointSession) abortUnfinishedAttempts() {
+func (s *endpointSession) cleanupAttemptsOnExit() {
 	s.stateMu.Lock()
-	leftovers := make([]SinkAttempt, 0, len(s.incomingAttempts))
-	for id, st := range s.incomingAttempts {
-		leftovers = append(leftovers, st.attempt)
+	leftovers := make([]*managedAttempt, 0, len(s.incomingAttempts))
+	for id, ma := range s.incomingAttempts {
+		leftovers = append(leftovers, ma)
 		delete(s.incomingAttempts, id)
 	}
 	s.stateMu.Unlock()
-	for _, att := range leftovers {
-		_ = att.Abort()
+
+	if s.ep.coord == nil {
+		return
+	}
+	if s.ep.sharedCoord {
+		// Preserve completed chunks in shared coordinator up to AttemptTTL and release only this session's leases!
+		s.ep.coord.ReleaseSessionLeases(s.coordSessID)
+		return
+	}
+	for _, ma := range leftovers {
+		s.ep.coord.AbortAttempt(ma, ErrRelayClosed)
 	}
 }
 
@@ -352,6 +373,7 @@ func (s *endpointSession) snapshotStats() SessionStats {
 		Retired:         append([]ScopedKey(nil), s.stats.Retired...),
 		Refusals:        append([]RefusalEvent(nil), s.stats.Refusals...),
 		SentRefusals:    append([]RefusalEvent(nil), s.stats.SentRefusals...),
+		GetFramesSent:   s.getSentAtomic.Load(),
 		PutFramesSent:   s.putSentAtomic.Load(),
 		ChunkFramesSent: s.chunkSentAtomic.Load(),
 		ChunkBytesSent:  s.bytesSentAtomic.Load(),
@@ -960,13 +982,20 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 			continue
 		}
 
-		var attemptID [16]byte
-		if _, err := rand.Read(attemptID[:]); err != nil {
-			return err
+		effWindow := minUint64(s.ep.cfg.Limits.MaxInFlightChunks, peerLim.MaxInFlightChunks)
+		if effWindow == 0 {
+			effWindow = 1
 		}
 
-		// Note: standalone object signature travels in PUT; BeginAttempt validates descriptor, per-part caps, and reserves quota.
-		attempt, beginErr := s.ep.cfg.Sink.BeginAttempt(attemptID, po.raw, adm.WorkingChunkBytes, "", false)
+		ma, grant, alreadyCommitted, beginErr := s.ep.coord.AcquireOrJoinOffer(
+			s.coordSessID,
+			po.raw,
+			po.desc,
+			po.ref,
+			adm.WorkingChunkBytes,
+			peerLim.MaxChunkBytes,
+			effWindow,
+		)
 		if beginErr != nil {
 			code := ClassifyOutcome(beginErr)
 			var limName string
@@ -991,27 +1020,23 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 			continue
 		}
 
-		s.stateMu.Lock()
-		s.incomingAttempts[attemptID] = &incomingAttemptState{
-			attempt:    attempt,
-			gotPut:     false,
-			startIdx:   0,
-			grantCount: adm.RequiredChunks,
+		if alreadyCommitted != nil {
+			if err := s.sendAckForCommit(ctx, po.key, po.ref, *alreadyCommitted); err != nil {
+				return err
+			}
+			continue
 		}
+
+		s.stateMu.Lock()
+		s.incomingAttempts[ma.attemptID] = ma
 		s.stateMu.Unlock()
 
-		getRaw, err := EncodeGetFrame(GetFrame{
-			DescriptorRef:      po.ref,
-			AttemptID:          attemptID,
-			AdmittedChunkBytes: adm.WorkingChunkBytes,
-			StartChunkIdx:      0,
-			ChunkCount:         adm.RequiredChunks,
-		})
-		if err != nil {
-			return err
-		}
-		if err := s.enqueueRaw(ctx, getRaw); err != nil {
-			return err
+		if grant != nil {
+			if err := s.sendRangeGrant(ctx, *grant); err != nil {
+				return err
+			}
+		} else {
+			s.watchSharedAttemptCompletion(ctx, ma)
 		}
 	}
 
@@ -1022,6 +1047,69 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 		s.notifyProgress()
 	}
 	return nil
+}
+
+func (s *endpointSession) sendRangeGrant(ctx context.Context, g RangeGrant) error {
+	getRaw, err := EncodeGetFrame(GetFrame{
+		DescriptorRef:      g.DescriptorRef,
+		AttemptID:          g.AttemptID,
+		AdmittedChunkBytes: g.AdmittedChunkBytes,
+		StartChunkIdx:      g.StartChunkIdx,
+		ChunkCount:         g.ChunkCount,
+	})
+	if err != nil {
+		return err
+	}
+	s.getSentAtomic.Add(1)
+	return s.enqueueRaw(ctx, getRaw)
+}
+
+func (s *endpointSession) watchSharedAttemptCompletion(ctx context.Context, ma *managedAttempt) {
+	s.stateMu.Lock()
+	if s.watchingAttempts[ma.attemptID] {
+		s.stateMu.Unlock()
+		return
+	}
+	s.watchingAttempts[ma.attemptID] = true
+	s.stateMu.Unlock()
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ma.doneCh:
+			s.stateMu.Lock()
+			_, stillTracked := s.incomingAttempts[ma.attemptID]
+			delete(s.incomingAttempts, ma.attemptID)
+			delete(s.watchingAttempts, ma.attemptID)
+			s.stateMu.Unlock()
+			if !stillTracked {
+				return
+			}
+			ma.mu.Lock()
+			committed := ma.committed
+			res := ma.commitRes
+			commitErr := ma.commitErr
+			ma.mu.Unlock()
+			if committed {
+				_ = s.sendAckForCommit(ctx, ma.key, ma.descRef, res)
+			} else {
+				code := ClassifyOutcome(commitErr)
+				if commitErr == nil {
+					code = OutcomeAttemptExpired
+				}
+				attCopy := ma.attemptID
+				_ = s.sendRefuse(ctx, RefuseFrame{
+					Key:           ma.key,
+					DescriptorRef: ma.descRef,
+					AttemptID:     &attCopy,
+					Outcome:       code,
+					Retry:         DefaultRetryClass(code),
+				})
+			}
+			s.notifyProgress()
+		}
+	}()
 }
 
 func (s *endpointSession) sendRefuse(ctx context.Context, rf RefuseFrame) error {
@@ -1045,39 +1133,38 @@ func (s *endpointSession) sendRefuse(ctx context.Context, rf RefuseFrame) error 
 }
 
 func (s *endpointSession) handlePut(ctx context.Context, f PutFrame) error {
-	s.stateMu.Lock()
-	st, ok := s.incomingAttempts[f.AttemptID]
-	s.stateMu.Unlock()
+	if s.ep.coord == nil {
+		return fmt.Errorf("%w: received unsolicited PUT with nil Sink", ErrWireProtocol)
+	}
+	ma, ok := s.ep.coord.LookupByAttemptID(f.AttemptID)
 	if !ok {
 		return fmt.Errorf("%w: received unsolicited PUT for unknown attemptID", ErrWireProtocol)
 	}
-	if st.gotPut {
-		return fmt.Errorf("%w: duplicate PUT for attemptID", ErrWireProtocol)
-	}
-	if f.DescriptorRef != st.attempt.DescriptorRef() {
-		return fmt.Errorf("%w: PUT descriptorRef mismatch", ErrWireProtocol)
-	}
-	if f.TotalChunks != st.attempt.TotalChunks() {
-		return fmt.Errorf("%w: PUT totalChunks=%d != expected %d", ErrWireProtocol, f.TotalChunks, st.attempt.TotalChunks())
-	}
 
-	// Verify standalone object signature if required or supplied against Storage/MemorySink peer public key.
-	sigHex := ""
-	if len(f.ObjectSignature) > 0 {
-		sigHex = hex.EncodeToString(f.ObjectSignature)
-	}
-	if s.ep.cfg.RequireSignedMessages && sigHex == "" {
-		return s.abortAndRefuseAttempt(ctx, f.AttemptID, st, OutcomeInvalidData, RetryNever)
-	}
-	if sigHex != "" || s.ep.cfg.RequireSignedMessages {
-		if err := s.verifyAttemptObjectSignature(st.attempt, sigHex); err != nil {
-			return s.abortAndRefuseAttempt(ctx, f.AttemptID, st, ClassifyOutcome(err), RetryNever)
+	readyEmpty, err := s.ep.coord.RecordPut(ma, f, s.verifyAttemptObjectSignature, s.ep.cfg.RequireSignedMessages)
+	if err != nil {
+		if errors.Is(err, ErrWireProtocol) {
+			return err
 		}
+		s.stateMu.Lock()
+		delete(s.incomingAttempts, f.AttemptID)
+		s.stateMu.Unlock()
+		s.ep.coord.AbortAttempt(ma, err)
+		code := ClassifyOutcome(err)
+		attCopy := f.AttemptID
+		rErr := s.sendRefuse(ctx, RefuseFrame{
+			Key:           ma.key,
+			DescriptorRef: ma.descRef,
+			AttemptID:     &attCopy,
+			Outcome:       code,
+			Retry:         DefaultRetryClass(code),
+		})
+		s.notifyProgress()
+		return rErr
 	}
 
-	st.gotPut = true
-	if st.attempt.TotalChunks() == 0 {
-		return s.finalizeAttemptCommit(ctx, f.AttemptID, st)
+	if readyEmpty {
+		return s.finalizeManagedCommit(ctx, ma)
 	}
 	return nil
 }
@@ -1119,23 +1206,18 @@ func (s *endpointSession) verifyAttemptObjectSignature(att SinkAttempt, sigHex s
 }
 
 func (s *endpointSession) handleChunk(ctx context.Context, ch ChunkHeader) error {
+	if s.ep.coord == nil {
+		return fmt.Errorf("%w: received CHUNK with nil Sink", ErrWireProtocol)
+	}
 	// Validate (attemptID, descriptorRef, chunkIndex, chunkByteLen) BEFORE reading raw body bytes!
-	s.stateMu.Lock()
-	st, ok := s.incomingAttempts[ch.AttemptID]
-	s.stateMu.Unlock()
+	ma, ok := s.ep.coord.LookupByAttemptID(ch.AttemptID)
 	if !ok {
 		return fmt.Errorf("%w: received CHUNK for unknown attemptID", ErrWireProtocol)
 	}
-	if !st.gotPut {
-		return fmt.Errorf("%w: received CHUNK before PUT", ErrWireProtocol)
-	}
-	if ch.DescriptorRef != st.attempt.DescriptorRef() {
+	if ch.DescriptorRef != ma.descRef {
 		return fmt.Errorf("%w: CHUNK descriptorRef mismatch", ErrWireProtocol)
 	}
-	if ch.ChunkIndex < st.startIdx || ch.ChunkIndex >= st.startIdx+st.grantCount {
-		return fmt.Errorf("%w: CHUNK index %d outside admitted grant [%d, %d)", ErrWireProtocol, ch.ChunkIndex, st.startIdx, st.startIdx+st.grantCount)
-	}
-	_, expectedLen, err := ExpectedChunkRange(st.attempt.Descriptor().TotalContentBytes, st.attempt.ChunkSize(), ch.ChunkIndex)
+	_, expectedLen, err := ExpectedChunkRange(ma.desc.TotalContentBytes, ma.chunkSize, ch.ChunkIndex)
 	if err != nil {
 		return err
 	}
@@ -1143,33 +1225,62 @@ func (s *endpointSession) handleChunk(ctx context.Context, ch ChunkHeader) error
 		return fmt.Errorf("%w: CHUNK %d declared %d bytes, expected %d", ErrWireProtocol, ch.ChunkIndex, ch.ChunkByteLen, expectedLen)
 	}
 
-	alreadyHad := st.attempt.HasChunk(ch.ChunkIndex)
-	bodyReader := &exactReadTracker{r: io.LimitReader(s.conn, int64(expectedLen))}
-	writeErr := st.attempt.WriteChunk(ch.ChunkIndex, bodyReader)
-	if writeErr != nil {
-		// If WriteChunk aborted before draining all expectedLen bytes from conn, drain remaining bytes
-		// only if small, otherwise close stream to avoid framing desynchronization.
-		rem := int64(expectedLen) - bodyReader.n
-		if rem > 0 {
-			if rem <= 64*1024 {
-				_, _ = io.CopyN(io.Discard, s.conn, rem)
-			} else {
-				return writeErr
-			}
-		}
-		code := ClassifyOutcome(writeErr)
-		return s.abortAndRefuseAttempt(ctx, ch.AttemptID, st, code, DefaultRetryClass(code))
-	}
-	if bodyReader.n != int64(expectedLen) {
-		return io.ErrUnexpectedEOF
-	}
-	if !alreadyHad {
-		st.receivedCnt++
+	s.stateMu.Lock()
+	peerLim := s.peerLimits
+	s.stateMu.Unlock()
+	effWindow := minUint64(s.ep.cfg.Limits.MaxInFlightChunks, peerLim.MaxInFlightChunks)
+	if effWindow == 0 {
+		effWindow = 1
 	}
 
-	if st.attempt.IsComplete() {
-		return s.finalizeAttemptCommit(ctx, ch.AttemptID, st)
+	nextGrant, shouldCommit, alreadyCommitted, writeErr := s.ep.coord.WriteAndAdvanceChunk(ma, s.coordSessID, ch, s.conn, effWindow)
+	if writeErr != nil {
+		if errors.Is(writeErr, io.EOF) || errors.Is(writeErr, io.ErrUnexpectedEOF) || errors.Is(writeErr, io.ErrClosedPipe) || errors.Is(writeErr, ErrRelayClosed) {
+			// Transport dropped mid-chunk: return immediately so cleanupAttemptsOnExit releases only leases
+			// and preserves already-verified chunks for single-chunk retry on a replacement connection!
+			return writeErr
+		}
+		if errors.Is(writeErr, ErrWireProtocol) {
+			return writeErr
+		}
+		s.stateMu.Lock()
+		delete(s.incomingAttempts, ch.AttemptID)
+		s.stateMu.Unlock()
+		s.ep.coord.AbortAttempt(ma, writeErr)
+		code := ClassifyOutcome(writeErr)
+		attCopy := ch.AttemptID
+		rErr := s.sendRefuse(ctx, RefuseFrame{
+			Key:           ma.key,
+			DescriptorRef: ma.descRef,
+			AttemptID:     &attCopy,
+			Outcome:       code,
+			Retry:         DefaultRetryClass(code),
+		})
+		s.notifyProgress()
+		return rErr
 	}
+
+	if alreadyCommitted != nil {
+		s.stateMu.Lock()
+		delete(s.incomingAttempts, ch.AttemptID)
+		s.stateMu.Unlock()
+		if err := s.sendAckForCommit(ctx, ma.key, ma.descRef, *alreadyCommitted); err != nil {
+			return err
+		}
+		s.notifyProgress()
+		return nil
+	}
+
+	if shouldCommit {
+		return s.finalizeManagedCommit(ctx, ma)
+	}
+
+	if nextGrant != nil {
+		return s.sendRangeGrant(ctx, *nextGrant)
+	}
+
+	// All remaining chunks are leased to a co-participating session; wait for its completion if needed.
+	s.watchSharedAttemptCompletion(ctx, ma)
 	return nil
 }
 
@@ -1184,41 +1295,18 @@ func (e *exactReadTracker) Read(p []byte) (int, error) {
 	return readN, err
 }
 
-func (s *endpointSession) abortAndRefuseAttempt(ctx context.Context, attemptID [16]byte, st *incomingAttemptState, code OutcomeCode, retry RetryClass) error {
+func (s *endpointSession) finalizeManagedCommit(ctx context.Context, ma *managedAttempt) error {
 	s.stateMu.Lock()
-	delete(s.incomingAttempts, attemptID)
-	s.stateMu.Unlock()
-	_ = st.attempt.Abort()
-	attCopy := attemptID
-	err := s.sendRefuse(ctx, RefuseFrame{
-		Key:           st.attempt.Descriptor().ScopedKey(),
-		DescriptorRef: st.attempt.DescriptorRef(),
-		AttemptID:     &attCopy,
-		Outcome:       code,
-		Retry:         retry,
-	})
-	s.notifyProgress()
-	return err
-}
-
-func (s *endpointSession) finalizeAttemptCommit(ctx context.Context, attemptID [16]byte, st *incomingAttemptState) error {
-	s.stateMu.Lock()
-	delete(s.incomingAttempts, attemptID)
+	delete(s.incomingAttempts, ma.attemptID)
 	s.stateMu.Unlock()
 
-	key := st.attempt.Descriptor().ScopedKey()
-	ref := st.attempt.DescriptorRef()
-
-	commitRes, err := st.attempt.Commit()
+	commitRes, err := s.ep.coord.FinalizeCommit(ma)
 	if err != nil {
-		if !errors.Is(err, ErrAcceptanceUnknown) {
-			_ = st.attempt.Abort()
-		}
 		code := ClassifyOutcome(err)
-		attCopy := attemptID
+		attCopy := ma.attemptID
 		rErr := s.sendRefuse(ctx, RefuseFrame{
-			Key:           key,
-			DescriptorRef: ref,
+			Key:           ma.key,
+			DescriptorRef: ma.descRef,
 			AttemptID:     &attCopy,
 			Outcome:       code,
 			Retry:         DefaultRetryClass(code),
@@ -1227,6 +1315,14 @@ func (s *endpointSession) finalizeAttemptCommit(ctx context.Context, attemptID [
 		return rErr
 	}
 
+	if err := s.sendAckForCommit(ctx, ma.key, ma.descRef, commitRes); err != nil {
+		return err
+	}
+	s.notifyProgress()
+	return nil
+}
+
+func (s *endpointSession) sendAckForCommit(ctx context.Context, key ScopedKey, ref [32]byte, commitRes CommitResult) error {
 	var recBytes []byte
 	if commitRes.AckReceipt != "" {
 		if b, dErr := hex.DecodeString(commitRes.AckReceipt); dErr == nil {
@@ -1248,12 +1344,7 @@ func (s *endpointSession) finalizeAttemptCommit(ctx context.Context, attemptID [
 	if s.ep.cfg.OnAccepted != nil {
 		s.ep.cfg.OnAccepted(key, ref)
 	}
-
-	if err := s.enqueueRaw(ctx, ackRaw); err != nil {
-		return err
-	}
-	s.notifyProgress()
-	return nil
+	return s.enqueueRaw(ctx, ackRaw)
 }
 
 func (s *endpointSession) handleAck(f AckFrame) error {
