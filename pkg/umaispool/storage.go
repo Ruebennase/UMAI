@@ -74,7 +74,7 @@ type AttachmentInfo struct {
 	MediaType string `json:"media_type,omitempty"`
 }
 
-// AcceptedRecord is the durable scoped acceptance entry persisted in accepted.json.
+// AcceptedRecord is the durable scoped acceptance entry persisted in accepted.ndjson.
 type AcceptedRecord struct {
 	SenderID      string    `json:"sender_id"`
 	ReceiverID    string    `json:"receiver_id"`
@@ -280,7 +280,7 @@ func EnsureSpoolDirV2(dataDir string) error {
 			}
 			hasNonInitEntry = true
 			switch name {
-			case "accepted.json", "outbox", "inbox", ".staging", ".committing", "prepare":
+			case "accepted.json", "accepted.ndjson", "outbox", "inbox", ".staging", ".committing", "prepare":
 				hasLegacyName = true
 			}
 		}
@@ -388,7 +388,7 @@ func NewStorage(dataDir string, maxUploadSize int64) (*Storage, error) {
 	prepareDir := filepath.Join(absDataDir, "prepare")
 	outboxDir := filepath.Join(absDataDir, "outbox")
 	inboxDir := filepath.Join(absDataDir, "inbox")
-	acceptedFile := filepath.Join(absDataDir, "accepted.json")
+	acceptedFile := filepath.Join(absDataDir, acceptedLedgerFileName)
 
 	for _, dir := range []string{absDataDir, stagingDir, committingDir, prepareDir, outboxDir, inboxDir} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -2262,9 +2262,9 @@ func (s *Storage) commitStagedInboxMessage(
 			AcceptedAt:    acceptedAt,
 			AckReceipt:    existing.AckReceipt,
 		}
-		renamedOnDisk, pErr := s.persistAcceptedRecordsWithCandidateLocked(canon, &candidateRec)
+		writtenOnDisk, pErr := s.appendAcceptedRecordLocked(candidateRec)
 		if pErr != nil {
-			if renamedOnDisk {
+			if writtenOnDisk {
 				s.pendingCommits[canon] = existing
 				return nil, fmt.Errorf("persisting accepted record: %w: %v", ErrAcceptanceUnknown, pErr)
 			}
@@ -2307,7 +2307,7 @@ func (s *Storage) commitStagedInboxMessage(
 		return nil, err
 	}
 
-	// 4. Persist accepted.json and sync dataDir BEFORE exposing inbox/
+	// 4. Append accepted record to accepted.ndjson and sync dataDir BEFORE exposing inbox/
 	acceptedAt := time.Now().UTC()
 	if stagedMsg.AcceptedAt != nil && !stagedMsg.AcceptedAt.IsZero() {
 		acceptedAt = stagedMsg.AcceptedAt.UTC()
@@ -2321,9 +2321,9 @@ func (s *Storage) commitStagedInboxMessage(
 		AcceptedAt:    acceptedAt,
 		AckReceipt:    stagedMsg.AckReceipt,
 	}
-	renamedOnDisk, err := s.persistAcceptedRecordsWithCandidateLocked(canon, &candidateRec)
+	writtenOnDisk, err := s.appendAcceptedRecordLocked(candidateRec)
 	if err != nil {
-		if !renamedOnDisk {
+		if !writtenOnDisk {
 			_ = os.RemoveAll(committingPath)
 			_ = s.syncDirLocked(s.committingDir)
 			return nil, fmt.Errorf("persisting accepted record: %w", err)
@@ -2384,285 +2384,4 @@ func (s *Storage) finalizePendingCommitLocked(canonKey string) (*Message, error)
 	}
 	delete(s.pendingCommits, canonKey)
 	return pendingMsg, nil
-}
-
-// -----------------------------------------------------------------------------
-// Persistence & Crash Recovery
-// -----------------------------------------------------------------------------
-
-func (s *Storage) loadAcceptedRecords() error {
-	_ = os.RemoveAll(s.stagingDir)
-	if err := os.MkdirAll(s.stagingDir, 0700); err != nil {
-		return err
-	}
-
-	needsPersist := false
-	loadedIndexFile := false
-
-	data, err := os.ReadFile(s.acceptedFile)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if err == nil {
-		loadedIndexFile = true
-		var mapFormat map[string]AcceptedRecord
-		if err := json.Unmarshal(data, &mapFormat); err != nil || mapFormat == nil {
-			if err != nil {
-				return err
-			}
-			return errors.New("invalid accepted.json format")
-		}
-		for canonKey, rec := range mapFormat {
-			k := rec.ScopedKey()
-			if err := k.Validate(); err != nil || k.CanonicalString() != canonKey {
-				return ErrInvalidDescriptor
-			}
-			if raw, dErr := hex.DecodeString(rec.DescriptorRef); dErr != nil || len(raw) != 32 {
-				return ErrInvalidDescriptor
-			}
-			if rec.AcceptedAt.IsZero() {
-				rec.AcceptedAt = time.Now().UTC()
-			} else {
-				rec.AcceptedAt = rec.AcceptedAt.UTC()
-			}
-			s.acceptedRecords[canonKey] = rec
-		}
-	}
-
-	if loadedIndexFile {
-		if err := s.syncDirLocked(s.dataDir); err != nil {
-			return err
-		}
-	}
-
-	commEntries, commReadErr := os.ReadDir(s.committingDir)
-	if commReadErr != nil && !os.IsNotExist(commReadErr) {
-		return fmt.Errorf("reading committing directory during crash recovery: %w", commReadErr)
-	}
-	if commReadErr == nil {
-		commChanged := false
-		inboxChanged := false
-		for _, entry := range commEntries {
-			commPath := filepath.Join(s.committingDir, entry.Name())
-			if !entry.IsDir() {
-				continue
-			}
-			msg, readErr := readMessageSnapshot(commPath)
-			if readErr != nil {
-				// Preserve files on any read/I/O/permission error so accepted content is never lost.
-				return fmt.Errorf("recovering committing snapshot %s: %w", entry.Name(), readErr)
-			}
-			expectedDir := scopedStorageDirKeyUnchecked(msg.ScopedKey())
-			if entry.Name() != expectedDir {
-				return fmt.Errorf("recovering committing snapshot %s: unexpected directory key (expected %s)", entry.Name(), expectedDir)
-			}
-			canon := msg.ScopedKey().CanonicalString()
-			if rec, ok := s.acceptedRecords[canon]; ok && strings.EqualFold(rec.DescriptorRef, msg.DescriptorRef) {
-				if msg.AckReceipt != "" && rec.AckReceipt == "" {
-					rec.AckReceipt = msg.AckReceipt
-					s.acceptedRecords[canon] = rec
-					needsPersist = true
-				}
-				dstInbox := filepath.Join(s.inboxDir, entry.Name())
-				if _, statErr := os.Stat(dstInbox); os.IsNotExist(statErr) {
-					if renErr := os.Rename(commPath, dstInbox); renErr != nil {
-						return renErr
-					}
-					commChanged = true
-					inboxChanged = true
-				} else if statErr == nil {
-					if verifyErr := verifyPublishedSnapshotMatches(dstInbox, commPath, msg, rec); verifyErr != nil {
-						// Existing inbox destination is incomplete, corrupt, or unreadable: preserve .committing intact!
-						return fmt.Errorf("recovering committing snapshot %s: existing inbox copy failed verification: %w", entry.Name(), verifyErr)
-					}
-					_ = os.RemoveAll(commPath)
-					commChanged = true
-				} else {
-					return fmt.Errorf("checking inbox destination %s during recovery: %w", entry.Name(), statErr)
-				}
-				continue
-			}
-			// Snapshot was parsed cleanly and is definitively NOT in acceptedRecords (crash before durable acceptance).
-			_ = os.RemoveAll(commPath)
-			commChanged = true
-		}
-		if inboxChanged {
-			if err := s.syncDirLocked(s.inboxDir); err != nil {
-				return err
-			}
-		}
-		if commChanged {
-			if err := s.syncDirLocked(s.committingDir); err != nil {
-				return err
-			}
-		}
-	}
-
-	if entries, err := os.ReadDir(s.inboxDir); err == nil {
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			dirName := entry.Name()
-			msg, readErr := readMessageSnapshot(filepath.Join(s.inboxDir, dirName))
-			if readErr != nil {
-				continue
-			}
-			key := msg.ScopedKey()
-			if dirName != scopedStorageDirKeyUnchecked(key) {
-				continue
-			}
-			canon := key.CanonicalString()
-			rec, exists := s.acceptedRecords[canon]
-			if !exists {
-				acceptedAt := time.Now().UTC()
-				if msg.AcceptedAt != nil && !msg.AcceptedAt.IsZero() {
-					acceptedAt = msg.AcceptedAt.UTC()
-				}
-				s.acceptedRecords[canon] = AcceptedRecord{
-					SenderID:      key.SenderID,
-					ReceiverID:    key.ReceiverID,
-					ExchangeScope: key.ExchangeScope,
-					MessageID:     key.MessageID,
-					DescriptorRef: msg.DescriptorRef,
-					AcceptedAt:    acceptedAt,
-					AckReceipt:    msg.AckReceipt,
-				}
-				needsPersist = true
-				continue
-			}
-			if msg.AckReceipt != "" && rec.AckReceipt == "" {
-				rec.AckReceipt = msg.AckReceipt
-				s.acceptedRecords[canon] = rec
-				needsPersist = true
-			}
-		}
-	}
-
-	if needsPersist {
-		if _, err := s.persistAcceptedRecordsWithCandidateLocked("", nil); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// verifyPublishedSnapshotMatches verifies that an already-present inbox snapshot directory matches
-// the accepted descriptor and contains every expected part file with exact length and SHA-256 content
-// before crash recovery is allowed to remove the intact .committing copy.
-func verifyPublishedSnapshotMatches(dstInbox, commPath string, commMsg *Message, rec AcceptedRecord) error {
-	inboxMsg, err := readMessageSnapshot(dstInbox)
-	if err != nil {
-		return fmt.Errorf("reading inbox snapshot: %w", err)
-	}
-	if inboxMsg.ScopedKey() != commMsg.ScopedKey() {
-		return fmt.Errorf("inbox scoped key mismatch")
-	}
-	if !strings.EqualFold(inboxMsg.DescriptorRef, rec.DescriptorRef) || !bytes.Equal(inboxMsg.DescriptorBytes, commMsg.DescriptorBytes) {
-		return fmt.Errorf("inbox descriptor does not match accepted descriptor_ref %s", rec.DescriptorRef)
-	}
-	for i, part := range inboxMsg.Descriptor.Parts {
-		inPartPath := filepath.Join(dstInbox, partsSubdirName, partFileName(i))
-		fi, err := os.Lstat(inPartPath)
-		if err != nil {
-			return fmt.Errorf("stat inbox part %d: %w", i, err)
-		}
-		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("inbox part %d is not a regular file", i)
-		}
-		if fi.Size() != int64(part.ByteLength) {
-			return fmt.Errorf("inbox part %d size=%d != expected %d", i, fi.Size(), part.ByteLength)
-		}
-		gotSum, err := hashRegularFileSHA256(inPartPath)
-		if err != nil {
-			return fmt.Errorf("hashing inbox part %d: %w", i, err)
-		}
-		if part.SHA256 != nil {
-			if gotSum != *part.SHA256 {
-				return fmt.Errorf("inbox part %d sha256 mismatch", i)
-			}
-		} else {
-			commPartPath := filepath.Join(commPath, partsSubdirName, partFileName(i))
-			wantSum, err := hashRegularFileSHA256(commPartPath)
-			if err != nil {
-				return fmt.Errorf("hashing committing part %d for comparison: %w", i, err)
-			}
-			if gotSum != wantSum {
-				return fmt.Errorf("inbox part %d content differs from committing snapshot", i)
-			}
-		}
-	}
-	return nil
-}
-
-func hashRegularFileSHA256(path string) ([32]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return [32]byte{}, err
-	}
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out, nil
-}
-
-func (s *Storage) persistAcceptedRecordsWithCandidateLocked(candidateCanon string, candidate *AcceptedRecord) (bool, error) {
-	consolidated := make(map[string]AcceptedRecord, len(s.acceptedRecords)+len(s.pendingCommits)+1)
-	for k, rec := range s.acceptedRecords {
-		rec.AcceptedAt = rec.AcceptedAt.UTC()
-		consolidated[k] = rec
-	}
-	for k, pending := range s.pendingCommits {
-		acceptedAt := time.Now().UTC()
-		if pending.AcceptedAt != nil && !pending.AcceptedAt.IsZero() {
-			acceptedAt = pending.AcceptedAt.UTC()
-		}
-		pk := pending.ScopedKey()
-		consolidated[k] = AcceptedRecord{
-			SenderID:      pk.SenderID,
-			ReceiverID:    pk.ReceiverID,
-			ExchangeScope: pk.ExchangeScope,
-			MessageID:     pk.MessageID,
-			DescriptorRef: pending.DescriptorRef,
-			AcceptedAt:    acceptedAt,
-			AckReceipt:    pending.AckReceipt,
-		}
-	}
-	if candidateCanon != "" && candidate != nil {
-		c := *candidate
-		c.AcceptedAt = c.AcceptedAt.UTC()
-		consolidated[candidateCanon] = c
-	}
-	return s.writeAtomicJSONWithCommitState(s.acceptedFile, consolidated)
-}
-
-func (s *Storage) writeAtomicJSONWithCommitState(targetPath string, v any) (bool, error) {
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return false, err
-	}
-
-	var nonce [8]byte
-	_, _ = rand.Read(nonce[:])
-	nameSum := sha256.Sum256([]byte(filepath.Base(targetPath)))
-	tmpPath := filepath.Join(s.stagingDir, fmt.Sprintf("json-%s-%s", hex.EncodeToString(nameSum[:8]), hex.EncodeToString(nonce[:])))
-	if err := writeNewSyncedFile(tmpPath, data); err != nil {
-		return false, err
-	}
-	if err := s.syncDirLocked(s.stagingDir); err != nil {
-		_ = os.Remove(tmpPath)
-		return false, err
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return false, err
-	}
-	if err := s.syncDirLocked(filepath.Dir(targetPath)); err != nil {
-		return true, err
-	}
-	return true, nil
 }

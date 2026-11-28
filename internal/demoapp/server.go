@@ -643,6 +643,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	sessionID := s.auth.GetSessionID(r)
 	if sessionID != "" {
 		s.auth.RevokeSession(sessionID)
+		if s.spool != nil {
+			s.spool.RevokeSession(sessionID)
+		}
 	}
 	s.auth.ClearSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})

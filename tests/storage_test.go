@@ -287,8 +287,8 @@ func TestStorage_CrashRecoveryAndFailClosedAck(t *testing.T) {
 		t.Fatalf("AcceptSignedMessage: %v", err)
 	}
 
-	// Simulate a crash where accepted.json was lost while inbox/ snapshot exists, plus .staging/ orphan
-	_ = os.Remove(filepath.Join(tmpDir, "accepted.json"))
+	// Simulate a crash where accepted.ndjson was lost while inbox/ snapshot exists, plus .staging/ orphan
+	_ = os.Remove(filepath.Join(tmpDir, "accepted.ndjson"))
 	orphanTmp := filepath.Join(tmpDir, ".staging", "inbox-msg-orphan-12345")
 	_ = os.MkdirAll(orphanTmp, 0700)
 
@@ -310,8 +310,8 @@ func TestStorage_CrashRecoveryAndFailClosedAck(t *testing.T) {
 	if !store2.IsAccepted("msg-crash-99") {
 		t.Errorf("Expected msg-crash-99 to be reconciled from inbox/ into acceptedRecords on startup")
 	}
-	if _, err := os.Stat(filepath.Join(tmpDir, "accepted.json")); err != nil {
-		t.Errorf("Expected accepted.json to be persisted after startup reconciliation: %v", err)
+	if _, err := os.Stat(filepath.Join(tmpDir, "accepted.ndjson")); err != nil {
+		t.Errorf("Expected accepted.ndjson to be persisted after startup reconciliation: %v", err)
 	}
 
 	// Verify fail-closed AcknowledgeMessagesVerified when receipt is invalid
@@ -404,8 +404,8 @@ func TestStorage_IndexWriteFailure_CommitRecovery_And_HotFolderDeletion(t *testi
 	attBytes := []byte("attachment payload")
 	_, sigHex := signTestDescriptor(t, privA, "app-a", "app-b", umaispool.DefaultExchangeScope, msgID, prinBytes, "application/json", "doc.bin", attBytes, "")
 
-	// 1. Obstruct accepted.json with a non-empty directory so atomic rename fails
-	acceptedPath := filepath.Join(tmpDir, "accepted.json")
+	// 1. Obstruct accepted.ndjson with a non-empty directory so append fails
+	acceptedPath := filepath.Join(tmpDir, "accepted.ndjson")
 	_ = os.Remove(acceptedPath)
 	if err := os.MkdirAll(filepath.Join(acceptedPath, "blocker"), 0700); err != nil {
 		t.Fatalf("MkdirAll blocker: %v", err)
@@ -512,19 +512,18 @@ func TestStorage_IndexWriteFailure_CommitRecovery_And_HotFolderDeletion(t *testi
 	_ = os.WriteFile(filepath.Join(commPath, "meta.json"), metaRaw, 0600)
 
 	existingRec, _ := storeAfterConsume.GetAcceptedRecord(msgID)
-	consolidatedBytes, _ := json.Marshal(map[string]umaispool.AcceptedRecord{
-		existingRec.ScopedKey().CanonicalString(): existingRec,
-		crashKey.CanonicalString(): {
-			SenderID:      crashKey.SenderID,
-			ReceiverID:    crashKey.ReceiverID,
-			ExchangeScope: crashKey.ExchangeScope,
-			MessageID:     crashKey.MessageID,
-			DescriptorRef: crashRefHex,
-			AcceptedAt:    crashAcceptedAt,
-			AckReceipt:    "rec-crash-1",
-		},
+	line1, _ := json.Marshal(existingRec)
+	line2, _ := json.Marshal(umaispool.AcceptedRecord{
+		SenderID:      crashKey.SenderID,
+		ReceiverID:    crashKey.ReceiverID,
+		ExchangeScope: crashKey.ExchangeScope,
+		MessageID:     crashKey.MessageID,
+		DescriptorRef: crashRefHex,
+		AcceptedAt:    crashAcceptedAt,
+		AckReceipt:    "rec-crash-1",
 	})
-	_ = os.WriteFile(filepath.Join(tmpDir, "accepted.json"), consolidatedBytes, 0600)
+	ndjsonBytes := append(append(append(line1, '\n'), line2...), '\n')
+	_ = os.WriteFile(filepath.Join(tmpDir, "accepted.ndjson"), ndjsonBytes, 0600)
 
 	storeRecovered, err := umaispool.NewStorage(tmpDir, 10*1024*1024)
 	if err != nil {

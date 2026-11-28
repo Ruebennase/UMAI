@@ -330,6 +330,11 @@ type syntheticAddr string
 func (a syntheticAddr) Network() string { return "umai-relay" }
 func (a syntheticAddr) String() string  { return string(a) }
 
+type streamDeadlineSetter interface {
+	SetReadDeadline(t time.Time) error
+	SetWriteDeadline(t time.Time) error
+}
+
 type streamNetConn struct {
 	rwc        io.ReadWriteCloser
 	localAddr  net.Addr
@@ -354,8 +359,28 @@ func (s *streamNetConn) Close() error {
 	})
 	return s.closeErr
 }
-func (s *streamNetConn) LocalAddr() net.Addr                { return s.localAddr }
-func (s *streamNetConn) RemoteAddr() net.Addr               { return s.remoteAddr }
-func (s *streamNetConn) SetDeadline(t time.Time) error      { return nil }
-func (s *streamNetConn) SetReadDeadline(t time.Time) error  { return nil }
-func (s *streamNetConn) SetWriteDeadline(t time.Time) error { return nil }
+func (s *streamNetConn) LocalAddr() net.Addr  { return s.localAddr }
+func (s *streamNetConn) RemoteAddr() net.Addr { return s.remoteAddr }
+func (s *streamNetConn) SetDeadline(t time.Time) error {
+	if ds, ok := s.rwc.(streamDeadlineSetter); ok {
+		errR := ds.SetReadDeadline(t)
+		errW := ds.SetWriteDeadline(t)
+		if errR != nil {
+			return errR
+		}
+		return errW
+	}
+	return nil
+}
+func (s *streamNetConn) SetReadDeadline(t time.Time) error {
+	if ds, ok := s.rwc.(streamDeadlineSetter); ok {
+		return ds.SetReadDeadline(t)
+	}
+	return nil
+}
+func (s *streamNetConn) SetWriteDeadline(t time.Time) error {
+	if ds, ok := s.rwc.(streamDeadlineSetter); ok {
+		return ds.SetWriteDeadline(t)
+	}
+	return nil
+}

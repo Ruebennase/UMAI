@@ -264,12 +264,16 @@
         return res.ok;
       },
 
-      async closePath(pathId) {
+      async closePath(pathId, closeOpts) {
         if (typeof pathId !== 'string' || pathId.length === 0) return;
+        const init = { method: 'POST' };
+        if (closeOpts && closeOpts.keepalive === true) {
+          init.keepalive = true;
+        }
         try {
           await request(
             '/relay/' + encodeURIComponent(pathId) + '/close',
-            { method: 'POST' },
+            init,
             true
           );
         } catch (_) {}

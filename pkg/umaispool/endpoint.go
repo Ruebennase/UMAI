@@ -1599,6 +1599,7 @@ func (s *endpointSession) handleAck(f AckFrame) error {
 	if curRef, ok := s.pendingOutcomes[canon]; ok && curRef == f.DescriptorRef {
 		delete(s.pendingOutcomes, canon)
 	}
+	delete(s.offeredByRef, f.DescriptorRef)
 	s.stats.Retired = append(s.stats.Retired, f.Key)
 	s.stateMu.Unlock()
 	if s.ep.cfg.OnRetired != nil {
@@ -1607,6 +1608,8 @@ func (s *endpointSession) handleAck(f AckFrame) error {
 	s.notifyProgress()
 	return nil
 }
+
+const maxSettledRefusalsPerSession = 4096
 
 func (s *endpointSession) handleRefuse(f RefuseFrame) error {
 	ev := RefusalEvent{
@@ -1622,6 +1625,14 @@ func (s *endpointSession) handleRefuse(f RefuseFrame) error {
 	s.stateMu.Lock()
 	if expRef, ok := s.pendingOutcomes[canon]; ok && expRef == f.DescriptorRef {
 		delete(s.pendingOutcomes, canon)
+	}
+	delete(s.offeredByRef, f.DescriptorRef)
+	if len(s.settledRefusals) >= maxSettledRefusalsPerSession {
+		// Evict an entry to keep long-lived session memory strictly bounded.
+		for k := range s.settledRefusals {
+			delete(s.settledRefusals, k)
+			break
+		}
 	}
 	s.settledRefusals[f.DescriptorRef] = f.Retry
 	s.stats.Refusals = append(s.stats.Refusals, ev)

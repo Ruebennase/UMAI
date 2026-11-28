@@ -184,6 +184,7 @@
       this._localNonce = randomNonce();
 
       this._boundWindowMessage = this._onWindowMessage.bind(this);
+      this._boundPageHide = this._onPageHide.bind(this);
     }
 
     _safeCall(fn, arg) {
@@ -268,6 +269,9 @@
       if (!this._running) {
         this._running = true;
         this._win.addEventListener('message', this._boundWindowMessage);
+        if (typeof this._win.addEventListener === 'function') {
+          this._win.addEventListener('pagehide', this._boundPageHide);
+        }
       }
       this._clearReconnectTimer();
       if (this._activeConn && !this._activeConn.closed && this.state === 'connected') {
@@ -281,12 +285,25 @@
       this._clearReadyTimer();
       this._clearReconnectTimer();
       this._win.removeEventListener('message', this._boundWindowMessage);
+      if (typeof this._win.removeEventListener === 'function') {
+        this._win.removeEventListener('pagehide', this._boundPageHide);
+      }
       if (this._activeConn) {
         this._closeConnection(this._activeConn, true, 'stopped');
         this._activeConn = null;
       }
       this._reconnectAttempts = 0;
       this._setState('disconnected', 'stopped');
+    }
+
+    _onPageHide() {
+      const conn = this._activeConn;
+      if (!conn || conn.closed || !conn.pathId) return;
+      const pid = conn.pathId;
+      conn.pathId = null;
+      try {
+        Promise.resolve(this.relay.closePath(pid, { keepalive: true })).catch(() => {});
+      } catch (_) {}
     }
 
     setPeerWindow(win) {

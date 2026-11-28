@@ -421,9 +421,9 @@ func TestAcceptedLedgerGrowth_And_CommitLatency_ReferenceWorkload(t *testing.T) 
 		_ = storeScale.DeleteInboxMessageScoped(desc.ScopedKey())
 	}
 
-	fi, err := os.Stat(filepath.Join(dirScale, "accepted.json"))
+	fi, err := os.Stat(filepath.Join(dirScale, "accepted.ndjson"))
 	if err != nil {
-		t.Fatalf("stat accepted.json: %v", err)
+		t.Fatalf("stat accepted.ndjson: %v", err)
 	}
 	ledgerBytes := fi.Size()
 	bytesPerRecord := float64(ledgerBytes) / float64(totalCommits)
@@ -475,11 +475,11 @@ func TestAcceptedLedgerGrowth_And_CommitLatency_ReferenceWorkload(t *testing.T) 
 	fsyncP50 := fsyncDurations[len(fsyncDurations)/2]
 	fsyncP95 := fsyncDurations[(len(fsyncDurations)*95)/100]
 
-	t.Logf("Ledger growth & commit latency (%d signed records, inbox deleted): accepted.json=%d bytes (%.1f B/record), index-rewrite p50=%v p95=%v finalCommit=%v; full-fsync p50=%v p95=%v",
+	t.Logf("Ledger growth & commit latency (%d signed records, inbox deleted): accepted.ndjson=%d bytes (%.1f B/record), append p50=%v p95=%v finalCommit=%v; full-fsync p50=%v p95=%v",
 		totalCommits, ledgerBytes, bytesPerRecord, p50, p95, lastCommit, fsyncP50, fsyncP95)
 
 	if bytesPerRecord > 600 {
-		t.Fatalf("unexpectedly large accepted.json entry size: %.1f B/record", bytesPerRecord)
+		t.Fatalf("unexpectedly large accepted.ndjson entry size: %.1f B/record", bytesPerRecord)
 	}
 }
 

@@ -119,6 +119,14 @@ func (h *Handler) Close() error {
 	return nil
 }
 
+// RevokeSession immediately closes any active live relay paths owned by sessionKey (e.g. on user logout).
+func (h *Handler) RevokeSession(sessionKey string) int {
+	if h.relay != nil {
+		return h.relay.CloseSessionPaths(sessionKey)
+	}
+	return 0
+}
+
 // NotifyOutboxReady wakes active relay paths after in-process message publication.
 func (h *Handler) NotifyOutboxReady() {
 	if h.relay != nil {

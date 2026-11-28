@@ -244,12 +244,12 @@ func TestDuplicateContentVerification_Ordinary_PendingCommit_And_DeletedInbox(t 
 	origAcceptedAt := *committedMsg.AcceptedAt
 	origReceipt := committedMsg.AckReceipt
 
-	rawAcceptedJSON, err := os.ReadFile(filepath.Join(absTmpDir, "accepted.json"))
+	rawAcceptedJSON, err := os.ReadFile(filepath.Join(absTmpDir, "accepted.ndjson"))
 	if err != nil {
-		t.Fatalf("ReadFile accepted.json: %v", err)
+		t.Fatalf("ReadFile accepted.ndjson: %v", err)
 	}
 	if !strings.Contains(string(rawAcceptedJSON), `"accepted_at":`) || !strings.Contains(string(rawAcceptedJSON), `Z"`) {
-		t.Fatalf("Expected UTC RFC3339 accepted_at in accepted.json, got:\n%s", string(rawAcceptedJSON))
+		t.Fatalf("Expected UTC RFC3339 accepted_at in accepted.ndjson, got:\n%s", string(rawAcceptedJSON))
 	}
 	recOnDisk, ok := store.GetAcceptedRecord(msgID)
 	if !ok || len(recOnDisk.DescriptorRef) != 64 || !recOnDisk.AcceptedAt.Equal(origAcceptedAt) || recOnDisk.AckReceipt != origReceipt {

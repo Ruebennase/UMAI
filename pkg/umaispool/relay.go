@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +37,14 @@ const (
 
 	// DefaultMaxActiveRelayPaths bounds simultaneous live mTLS relay connections per Handler.
 	DefaultMaxActiveRelayPaths = 64
+
+	// DefaultMaxPathsPerSubject bounds simultaneous live relay paths held by a single authenticated user
+	// so one user cannot exhaust the global relay path pool.
+	DefaultMaxPathsPerSubject = 8
+
+	// DefaultMinRelayIdleTimeout is the floor for automatic reaping of abandoned browser relay paths.
+	DefaultMinRelayIdleTimeout = 45 * time.Second
+
 	// BlindCourierScope ("*") authorizes a relay session to carry all scopes for the authenticated peer
 	// (blind-courier mode: the browser carries encrypted mTLS bytes only, while endpoints enforce
 	// admission policies and local recipient routing).
@@ -115,8 +124,10 @@ type RelayConfig struct {
 	MaxRelayFrameBytes     int
 	MaxBufferedBytesPerDir int
 	PollTimeout            time.Duration
+	IdleTimeout            time.Duration // Closes abandoned relay paths with no HTTP activity; defaults to max(2*PollTimeout+15s, 45s)
 	OutboxScanInterval     time.Duration
 	MaxActivePaths         int
+	MaxPathsPerSubject     int // Per-subject cap (defaults to DefaultMaxPathsPerSubject)
 	OnAccepted             func(ScopedKey, [32]byte)
 	OnRetired              func(ScopedKey, [32]byte)
 	OnRefusal              func(RefusalEvent)
@@ -179,11 +190,21 @@ func newRelayManager(cfg RelayConfig, defaultStorage *Storage) (*RelayManager, e
 	if cfg.PollTimeout <= 0 {
 		cfg.PollTimeout = DefaultRelayPollTimeout
 	}
+	if cfg.IdleTimeout <= 0 {
+		idle := 2*cfg.PollTimeout + 15*time.Second
+		if idle < DefaultMinRelayIdleTimeout {
+			idle = DefaultMinRelayIdleTimeout
+		}
+		cfg.IdleTimeout = idle
+	}
 	if cfg.OutboxScanInterval <= 0 {
 		cfg.OutboxScanInterval = DefaultOutboxScanInterval
 	}
 	if cfg.MaxActivePaths <= 0 {
 		cfg.MaxActivePaths = DefaultMaxActiveRelayPaths
+	}
+	if cfg.MaxPathsPerSubject <= 0 {
+		cfg.MaxPathsPerSubject = DefaultMaxPathsPerSubject
 	}
 
 	coord := cfg.Coordinator
@@ -270,6 +291,64 @@ func (rm *RelayManager) ActivePathCount() int {
 	return len(rm.paths)
 }
 
+// CloseSessionPaths immediately closes every active relay path bound to sessionKey (e.g. on logout).
+func (rm *RelayManager) CloseSessionPaths(sessionKey string) int {
+	if strings.TrimSpace(sessionKey) == "" {
+		return 0
+	}
+	rm.mu.Lock()
+	var victims []*relayPath
+	for _, p := range rm.paths {
+		if p.ownerSessionKey == sessionKey {
+			victims = append(victims, p)
+		}
+	}
+	rm.mu.Unlock()
+	for _, p := range victims {
+		p.close()
+	}
+	return len(victims)
+}
+
+// CloseSubjectPaths immediately closes every active relay path bound to subject.
+func (rm *RelayManager) CloseSubjectPaths(subject string) int {
+	if strings.TrimSpace(subject) == "" {
+		return 0
+	}
+	rm.mu.Lock()
+	var victims []*relayPath
+	for _, p := range rm.paths {
+		if p.ownerSubject == subject {
+			victims = append(victims, p)
+		}
+	}
+	rm.mu.Unlock()
+	for _, p := range victims {
+		p.close()
+	}
+	return len(victims)
+}
+
+// reapIdlePaths closes any relay path whose last HTTP activity is older than rm.cfg.IdleTimeout.
+func (rm *RelayManager) reapIdlePaths() int {
+	if rm.cfg.IdleTimeout <= 0 {
+		return 0
+	}
+	cutoff := time.Now().Add(-rm.cfg.IdleTimeout).UnixNano()
+	rm.mu.Lock()
+	var stale []*relayPath
+	for _, p := range rm.paths {
+		if p.lastActivity.Load() <= cutoff {
+			stale = append(stale, p)
+		}
+	}
+	rm.mu.Unlock()
+	for _, p := range stale {
+		p.close()
+	}
+	return len(stale)
+}
+
 func (rm *RelayManager) recordPeak(cur int64) {
 	for {
 		old := rm.peakBufferedBytes.Load()
@@ -302,17 +381,17 @@ func (rm *RelayManager) resolveScopesForPrincipal(p Principal) ([]string, error)
 // Browser GET /read requests never invoke this scanner.
 func (rm *RelayManager) runSharedOutboxScanner() {
 	defer close(rm.scanDoneCh)
-	if rm.cfg.Source == nil {
-		<-rm.stopScanCh
-		return
-	}
 
 	ticker := time.NewTicker(rm.cfg.OutboxScanInterval)
 	defer ticker.Stop()
 
 	scanOnce := func() {
+		rm.reapIdlePaths()
 		if rm.coord != nil {
 			rm.coord.SweepExpired()
+		}
+		if rm.cfg.Source == nil {
+			return
 		}
 		rm.mu.Lock()
 		if len(rm.paths) == 0 {
@@ -564,21 +643,28 @@ func (s *sharedDiscoverySource) Retire(ack AckConfirmation) error {
 // -----------------------------------------------------------------------------
 
 type relayPath struct {
-	id               string
-	rm               *RelayManager
-	role             TLSRole
-	ownerSubject     string
-	ownerSessionKey  string
-	permittedScopes  []string
-	agreedScopesMu   sync.RWMutex
-	agreedScopes     []string
-	inbound          *boundedBytePipe // Browser POST /write -> tlsConn.Read
-	outbound         *boundedBytePipe // tlsConn.Write -> Browser GET /read
-	wakeCh           chan struct{}
-	ctx              context.Context
-	cancel           context.CancelFunc
-	doneCh           chan struct{}
-	closeOnce        sync.Once
+	id              string
+	rm              *RelayManager
+	role            TLSRole
+	ownerSubject    string
+	ownerSessionKey string
+	permittedScopes []string
+	agreedScopesMu  sync.RWMutex
+	agreedScopes    []string
+	inbound         *boundedBytePipe // Browser POST /write -> tlsConn.Read
+	outbound        *boundedBytePipe // tlsConn.Write -> Browser GET /read
+	wakeCh          chan struct{}
+	ctx             context.Context
+	cancel          context.CancelFunc
+	doneCh          chan struct{}
+	closeOnce       sync.Once
+	createdAt       time.Time
+	lastActivity    atomic.Int64 // UnixNano of most recent HTTP activity (/open, /read, /write, /wake)
+	writeInFlight   atomic.Bool  // Rejects concurrent /write requests on the same path before reading body
+}
+
+func (p *relayPath) touch() {
+	p.lastActivity.Store(time.Now().UnixNano())
 }
 
 func (p *relayPath) setAgreedScopes(scopes []string) {
@@ -649,8 +735,10 @@ type relayDuplexStream struct {
 	w *boundedBytePipe
 }
 
-func (s *relayDuplexStream) Read(b []byte) (int, error)  { return s.r.Read(b) }
-func (s *relayDuplexStream) Write(b []byte) (int, error) { return s.w.Write(b) }
+func (s *relayDuplexStream) Read(b []byte) (int, error)            { return s.r.Read(b) }
+func (s *relayDuplexStream) Write(b []byte) (int, error)           { return s.w.Write(b) }
+func (s *relayDuplexStream) SetReadDeadline(t time.Time) error     { return s.r.SetReadDeadline(t) }
+func (s *relayDuplexStream) SetWriteDeadline(t time.Time) error    { return s.w.SetWriteDeadline(t) }
 func (s *relayDuplexStream) Close() error {
 	_ = s.w.CloseWrite()
 	_ = s.r.Close()
@@ -708,6 +796,7 @@ func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*re
 	}
 	pathID := hex.EncodeToString(rawID[:])
 
+	now := time.Now()
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &relayPath{
 		id:              pathID,
@@ -722,21 +811,54 @@ func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*re
 		ctx:             ctx,
 		cancel:          cancel,
 		doneCh:          make(chan struct{}),
+		createdAt:       now,
 	}
+	p.lastActivity.Store(now.UnixNano())
 
+	rm.reapIdlePaths()
+
+	var evictVictim *relayPath
 	rm.mu.Lock()
 	if rm.closed {
 		rm.mu.Unlock()
 		cancel()
 		return nil, ErrRelayClosed
 	}
+	subjectCount := 0
+	var oldestSameSession *relayPath
+	for _, existing := range rm.paths {
+		if existing.ownerSubject == principal.Subject {
+			subjectCount++
+			if principal.SessionKey != "" && existing.ownerSessionKey == principal.SessionKey {
+				if oldestSameSession == nil || existing.createdAt.Before(oldestSameSession.createdAt) {
+					oldestSameSession = existing
+				}
+			}
+		}
+	}
+	if subjectCount >= rm.cfg.MaxPathsPerSubject {
+		if oldestSameSession != nil {
+			delete(rm.paths, oldestSameSession.id)
+			evictVictim = oldestSameSession
+		} else {
+			rm.mu.Unlock()
+			cancel()
+			return nil, ErrRelayPathCapReached
+		}
+	}
 	if len(rm.paths) >= rm.cfg.MaxActivePaths {
 		rm.mu.Unlock()
 		cancel()
+		if evictVictim != nil {
+			evictVictim.close()
+		}
 		return nil, ErrRelayPathCapReached
 	}
 	rm.paths[pathID] = p
 	rm.mu.Unlock()
+	if evictVictim != nil {
+		evictVictim.close()
+	}
 
 	go func() {
 		defer close(p.doneCh)
@@ -759,7 +881,15 @@ func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*re
 			rm.handshakeFailures.Add(1)
 			return
 		}
-		defer tlsConn.Close()
+		defer func() {
+			// Bound TLS close_notify so a disappeared browser with a full outbound pipe can never deadlock teardown.
+			if ctx.Err() != nil {
+				_ = p.outbound.Close()
+			} else {
+				_ = tlsConn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+			}
+			_ = tlsConn.Close()
+		}()
 
 		_, sessErr := ep.RunLiveSession(ctx, tlsConn, p.wakeCh, func(agreed []string) {
 			p.setAgreedScopes(agreed)
@@ -860,6 +990,8 @@ func (h *Handler) handleRelayRead(w http.ResponseWriter, r *http.Request, princi
 	if !ok {
 		return
 	}
+	p.touch()
+	defer p.touch()
 
 	maxRead := h.relay.cfg.MaxRelayFrameBytes
 	if qMax := strings.TrimSpace(r.URL.Query().Get("max_bytes")); qMax != "" {
@@ -903,12 +1035,32 @@ func (h *Handler) handleRelayWrite(w http.ResponseWriter, r *http.Request, princ
 	if !ok {
 		return
 	}
+	p.touch()
+	defer p.touch()
 
 	seqRaw := strings.TrimSpace(r.Header.Get("X-UMAI-Seq"))
 	seq, err := strconv.ParseUint(seqRaw, 10, 64)
 	if err != nil || seq == 0 {
 		p.close()
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing or invalid X-UMAI-Seq header"})
+		return
+	}
+
+	// Guard against concurrent /write amplification and out-of-sequence frames BEFORE reading up to 2 MiB of body.
+	if !p.writeInFlight.CompareAndSwap(false, true) {
+		p.close()
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "concurrent relay write on same path"})
+		return
+	}
+	defer p.writeInFlight.Store(false)
+
+	if expectedSeq, open := p.inbound.ExpectedSeq(); !open {
+		p.close()
+		writeJSON(w, http.StatusGone, map[string]string{"error": "relay path closed"})
+		return
+	} else if seq != expectedSeq {
+		p.close()
+		writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("%v: got %d, want %d", ErrRelaySequence, seq, expectedSeq)})
 		return
 	}
 
@@ -948,6 +1100,7 @@ func (h *Handler) handleRelayWake(w http.ResponseWriter, r *http.Request, princi
 	if !ok {
 		return
 	}
+	p.touch()
 	p.triggerWake()
 	writeJSON(w, http.StatusOK, map[string]bool{"woken": true})
 }
@@ -977,15 +1130,26 @@ func (h *Handler) handleRelayClose(w http.ResponseWriter, r *http.Request, princ
 // Bounded Byte Pipe (Enforces Monotonic Inbound Seq & Backpressured Outbound)
 // -----------------------------------------------------------------------------
 
+type pipeTimeoutError struct{}
+
+func (pipeTimeoutError) Error() string   { return "i/o timeout" }
+func (pipeTimeoutError) Timeout() bool   { return true }
+func (pipeTimeoutError) Temporary() bool { return true }
+func (pipeTimeoutError) Unwrap() error   { return os.ErrDeadlineExceeded }
+
 type boundedBytePipe struct {
-	mu           sync.Mutex
-	cond         *sync.Cond
-	buf          []byte
-	maxCap       int
-	nextWriteSeq uint64
-	writeClosed  bool
-	hardClosed   bool
-	onPeak       func(int64)
+	mu            sync.Mutex
+	cond          *sync.Cond
+	buf           []byte
+	maxCap        int
+	nextWriteSeq  uint64
+	writeClosed   bool
+	hardClosed    bool
+	readDeadline  time.Time
+	writeDeadline time.Time
+	readTimer     *time.Timer
+	writeTimer    *time.Timer
+	onPeak        func(int64)
 }
 
 func newBoundedBytePipe(maxCap int, onPeak func(int64)) *boundedBytePipe {
@@ -996,6 +1160,65 @@ func newBoundedBytePipe(maxCap int, onPeak func(int64)) *boundedBytePipe {
 	}
 	bp.cond = sync.NewCond(&bp.mu)
 	return bp
+}
+
+func (bp *boundedBytePipe) ExpectedSeq() (uint64, bool) {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	if bp.writeClosed || bp.hardClosed {
+		return 0, false
+	}
+	return bp.nextWriteSeq, true
+}
+
+func (bp *boundedBytePipe) SetReadDeadline(t time.Time) error {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	bp.readDeadline = t
+	if bp.readTimer != nil {
+		bp.readTimer.Stop()
+		bp.readTimer = nil
+	}
+	if !t.IsZero() {
+		d := time.Until(t)
+		if d <= 0 {
+			bp.cond.Broadcast()
+		} else {
+			bp.readTimer = time.AfterFunc(d, func() {
+				bp.mu.Lock()
+				bp.cond.Broadcast()
+				bp.mu.Unlock()
+			})
+		}
+	}
+	return nil
+}
+
+func (bp *boundedBytePipe) SetWriteDeadline(t time.Time) error {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	bp.writeDeadline = t
+	if bp.writeTimer != nil {
+		bp.writeTimer.Stop()
+		bp.writeTimer = nil
+	}
+	if !t.IsZero() {
+		d := time.Until(t)
+		if d <= 0 {
+			bp.cond.Broadcast()
+		} else {
+			bp.writeTimer = time.AfterFunc(d, func() {
+				bp.mu.Lock()
+				bp.cond.Broadcast()
+				bp.mu.Unlock()
+			})
+		}
+	}
+	return nil
+}
+
+func (bp *boundedBytePipe) deadlinePassedLocked(dl time.Time) bool {
+	return !dl.IsZero() && !time.Now().Before(dl)
 }
 
 func (bp *boundedBytePipe) WriteSequenced(ctx context.Context, seq uint64, data []byte) error {
@@ -1058,11 +1281,14 @@ func (bp *boundedBytePipe) Write(p []byte) (int, error) {
 
 	written := 0
 	for len(p) > 0 {
-		for len(bp.buf) >= bp.maxCap && !bp.writeClosed && !bp.hardClosed {
+		for len(bp.buf) >= bp.maxCap && !bp.writeClosed && !bp.hardClosed && !bp.deadlinePassedLocked(bp.writeDeadline) {
 			bp.cond.Wait()
 		}
 		if bp.writeClosed || bp.hardClosed {
 			return written, io.ErrClosedPipe
+		}
+		if bp.deadlinePassedLocked(bp.writeDeadline) {
+			return written, pipeTimeoutError{}
 		}
 		space := bp.maxCap - len(bp.buf)
 		take := len(p)
@@ -1087,7 +1313,7 @@ func (bp *boundedBytePipe) Read(p []byte) (int, error) {
 	bp.mu.Lock()
 	defer bp.mu.Unlock()
 
-	for len(bp.buf) == 0 && !bp.writeClosed && !bp.hardClosed {
+	for len(bp.buf) == 0 && !bp.writeClosed && !bp.hardClosed && !bp.deadlinePassedLocked(bp.readDeadline) {
 		bp.cond.Wait()
 	}
 	if bp.hardClosed && len(bp.buf) == 0 {
@@ -1095,6 +1321,9 @@ func (bp *boundedBytePipe) Read(p []byte) (int, error) {
 	}
 	if len(bp.buf) == 0 && bp.writeClosed {
 		return 0, io.EOF
+	}
+	if len(bp.buf) == 0 && bp.deadlinePassedLocked(bp.readDeadline) {
+		return 0, pipeTimeoutError{}
 	}
 	n := copy(p, bp.buf)
 	bp.drainLocked(n)
@@ -1174,6 +1403,14 @@ func (bp *boundedBytePipe) Close() error {
 	bp.writeClosed = true
 	bp.hardClosed = true
 	bp.buf = nil
+	if bp.readTimer != nil {
+		bp.readTimer.Stop()
+		bp.readTimer = nil
+	}
+	if bp.writeTimer != nil {
+		bp.writeTimer.Stop()
+		bp.writeTimer = nil
+	}
 	bp.cond.Broadcast()
 	bp.mu.Unlock()
 	return nil

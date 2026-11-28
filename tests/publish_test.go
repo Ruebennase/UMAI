@@ -75,7 +75,7 @@ func TestPublish_StatelessProducerOwnership_And_EndToEndTransfer(t *testing.T) {
 
 	// Verify producer initialized format.json (v2), NEVER created server-owned .staging, .committing, inbox, or accepted.json,
 	// and left prepare/ completely clean after atomic rename.
-	for _, serverOwned := range []string{".staging", ".committing", "inbox", "accepted.json"} {
+	for _, serverOwned := range []string{".staging", ".committing", "inbox", "accepted.json", "accepted.ndjson"} {
 		if _, err := os.Stat(filepath.Join(dirA, serverOwned)); !os.IsNotExist(err) {
 			t.Fatalf("Stateless Publish must not create server-owned %s, stat err=%v", serverOwned, err)
 		}
