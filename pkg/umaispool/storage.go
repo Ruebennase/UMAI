@@ -1489,8 +1489,8 @@ func (s *Storage) AcknowledgeOutbox(acks []AckConfirmation, requireSignedReceipt
 		}
 
 		if requireSignedReceipt {
-			if strings.TrimSpace(outMsg.Signature) == "" {
-				return fmt.Errorf("unsigned outbox message %s cannot be verified: %w", ack.Key.MessageID, ErrInvalidSignature)
+			if outMsg.ReceiverID != s.peerIdentity {
+				return fmt.Errorf("ACK receipt peer mismatch for %s (receiver=%q, configured peer=%q): %w", ack.Key.MessageID, outMsg.ReceiverID, s.peerIdentity, ErrInvalidReceipt)
 			}
 			if err := VerifyDescriptorReceipt(s.peerPubKey, outRef, ack.AckReceipt); err != nil {
 				return fmt.Errorf("ACK receipt verification failed for %s: %w", ack.Key.MessageID, err)
@@ -1566,10 +1566,6 @@ func (s *Storage) AcknowledgeMessagesVerified(ids []string, receipts map[string]
 			}
 			s.mu.RUnlock()
 			return resolveErr
-		}
-		if strings.TrimSpace(outMsg.Signature) == "" {
-			s.mu.RUnlock()
-			return fmt.Errorf("unsigned outbox message %s cannot be verified: %w", cleanID, ErrInvalidSignature)
 		}
 		refBytes, err := outMsg.DescriptorRefBytes()
 		if err != nil {
@@ -2429,39 +2425,50 @@ func (s *Storage) loadAcceptedRecords() error {
 		}
 	}
 
-	if commEntries, err := os.ReadDir(s.committingDir); err == nil {
+	commEntries, commReadErr := os.ReadDir(s.committingDir)
+	if commReadErr != nil && !os.IsNotExist(commReadErr) {
+		return fmt.Errorf("reading committing directory during crash recovery: %w", commReadErr)
+	}
+	if commReadErr == nil {
 		commChanged := false
 		inboxChanged := false
 		for _, entry := range commEntries {
 			commPath := filepath.Join(s.committingDir, entry.Name())
 			if !entry.IsDir() {
-				_ = os.RemoveAll(commPath)
-				commChanged = true
 				continue
 			}
 			msg, readErr := readMessageSnapshot(commPath)
-			if readErr == nil && entry.Name() == scopedStorageDirKeyUnchecked(msg.ScopedKey()) {
-				canon := msg.ScopedKey().CanonicalString()
-				if rec, ok := s.acceptedRecords[canon]; ok && strings.EqualFold(rec.DescriptorRef, msg.DescriptorRef) {
-					if msg.AckReceipt != "" && rec.AckReceipt == "" {
-						rec.AckReceipt = msg.AckReceipt
-						s.acceptedRecords[canon] = rec
-						needsPersist = true
-					}
-					dstInbox := filepath.Join(s.inboxDir, entry.Name())
-					if _, statErr := os.Stat(dstInbox); os.IsNotExist(statErr) {
-						if renErr := os.Rename(commPath, dstInbox); renErr != nil {
-							return renErr
-						}
-						commChanged = true
-						inboxChanged = true
-					} else if statErr == nil {
-						_ = os.RemoveAll(commPath)
-						commChanged = true
-					}
-					continue
-				}
+			if readErr != nil {
+				// Preserve files on any read/I/O/permission error so accepted content is never lost.
+				return fmt.Errorf("recovering committing snapshot %s: %w", entry.Name(), readErr)
 			}
+			expectedDir := scopedStorageDirKeyUnchecked(msg.ScopedKey())
+			if entry.Name() != expectedDir {
+				return fmt.Errorf("recovering committing snapshot %s: unexpected directory key (expected %s)", entry.Name(), expectedDir)
+			}
+			canon := msg.ScopedKey().CanonicalString()
+			if rec, ok := s.acceptedRecords[canon]; ok && strings.EqualFold(rec.DescriptorRef, msg.DescriptorRef) {
+				if msg.AckReceipt != "" && rec.AckReceipt == "" {
+					rec.AckReceipt = msg.AckReceipt
+					s.acceptedRecords[canon] = rec
+					needsPersist = true
+				}
+				dstInbox := filepath.Join(s.inboxDir, entry.Name())
+				if _, statErr := os.Stat(dstInbox); os.IsNotExist(statErr) {
+					if renErr := os.Rename(commPath, dstInbox); renErr != nil {
+						return renErr
+					}
+					commChanged = true
+					inboxChanged = true
+				} else if statErr == nil {
+					_ = os.RemoveAll(commPath)
+					commChanged = true
+				} else {
+					return fmt.Errorf("checking inbox destination %s during recovery: %w", entry.Name(), statErr)
+				}
+				continue
+			}
+			// Snapshot was parsed cleanly and is definitively NOT in acceptedRecords (crash before durable acceptance).
 			_ = os.RemoveAll(commPath)
 			commChanged = true
 		}

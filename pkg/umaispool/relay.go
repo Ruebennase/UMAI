@@ -2,6 +2,7 @@ package umaispool
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -99,6 +100,8 @@ type RelayConfig struct {
 	AttemptTTL             time.Duration
 	AdmissionPolicy        AdmissionPolicyFunc
 	RequireSignedMessages  bool
+	PeerSigningPublicKey   ed25519.PublicKey
+	VerifyObjectSignature  func(desc Descriptor, canonicalDescBytes []byte, sigHex string) error
 	ScopeResolver          ScopeResolverFunc    // Defaults to DefaultUserScopeResolver
 	Pools                  map[string]PoolGrant // Explicit pool principal subject -> PoolGrant
 	MaxRelayFrameBytes     int
@@ -411,6 +414,29 @@ func (p *relayPath) matchesOwner(caller Principal) bool {
 	return true
 }
 
+// stillAuthorizedForScopes checks that every scope bound to this live path (both permittedScopes
+// and any negotiated agreedScopes) is still present in currentScopes. Partial revocation returns false.
+func (p *relayPath) stillAuthorizedForScopes(currentScopes []string) bool {
+	if len(currentScopes) == 0 {
+		return false
+	}
+	curSet := make(map[string]struct{}, len(currentScopes))
+	for _, sc := range currentScopes {
+		curSet[sc] = struct{}{}
+	}
+	for _, bound := range p.permittedScopes {
+		if _, ok := curSet[bound]; !ok {
+			return false
+		}
+	}
+	for _, agreed := range p.getAgreedScopes() {
+		if _, ok := curSet[agreed]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *relayPath) close() {
 	p.closeOnce.Do(func() {
 		p.cancel()
@@ -464,7 +490,9 @@ func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*re
 		Coordinator:           rm.coord,
 		AdmissionPolicy:       rm.cfg.AdmissionPolicy,
 		RequireSignedMessages: rm.cfg.RequireSignedMessages,
-		OnAccepted:             rm.cfg.OnAccepted,
+		PeerSigningPublicKey:  rm.cfg.PeerSigningPublicKey,
+		VerifyObjectSignature: rm.cfg.VerifyObjectSignature,
+		OnAccepted:            rm.cfg.OnAccepted,
 		OnRetired:              rm.cfg.OnRetired,
 		OnRefusal:              rm.cfg.OnRefusal,
 	})
@@ -615,8 +643,9 @@ func (h *Handler) lookupOwnedRelayPath(w http.ResponseWriter, r *http.Request, p
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden: relay path owned by another session"})
 		return nil, false
 	}
-	// Re-verify principal's scope authorization on every request so revoked permissions take effect immediately.
-	if _, err := h.relay.resolveScopesForPrincipal(principal); err != nil {
+	// Re-verify principal's complete scope grant on every request so partial or full revocation closes the path immediately.
+	curScopes, err := h.relay.resolveScopesForPrincipal(principal)
+	if err != nil || !p.stillAuthorizedForScopes(curScopes) {
 		p.close()
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return nil, false

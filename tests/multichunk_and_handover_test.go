@@ -481,7 +481,7 @@ func TestMultiChunk_OutOfOrderCompletion_DuplicateWork_And_RepeatableACKs(t *tes
 	if err != nil || grant == nil || grant.ChunkCount != 4 {
 		t.Fatalf("AcquireOrJoinOffer: grant=%+v err=%v", grant, err)
 	}
-	if _, err := coord.RecordPut(ma, umaispool.PutFrame{DescriptorRef: ref, AttemptID: grant.AttemptID, TotalChunks: 4}, nil, false); err != nil {
+	if _, _, _, err := coord.RecordPut(ma, sess1, umaispool.PutFrame{DescriptorRef: ref, AttemptID: grant.AttemptID, TotalChunks: 4}, nil, false); err != nil {
 		t.Fatalf("RecordPut: %v", err)
 	}
 

@@ -21,10 +21,10 @@ const (
 
 // CoordinatorConfig configures bounded work leases and uncommitted attempt lifetimes.
 type CoordinatorConfig struct {
-	Sink               MessageSink
-	LeaseDuration      time.Duration
-	AttemptTTL         time.Duration
-	RequireSignatures  bool
+	Sink              MessageSink
+	LeaseDuration     time.Duration
+	AttemptTTL        time.Duration
+	RequireSignatures bool
 }
 
 type chunkLease struct {
@@ -45,31 +45,64 @@ type RangeGrant struct {
 }
 
 type managedAttempt struct {
-	mu                sync.Mutex
-	coord             *AttemptCoordinator
-	key               ScopedKey
-	canonKey          string
-	desc              Descriptor
-	descBytes         []byte
-	descRef           [32]byte
-	attemptID         [16]byte
-	chunkSize         uint64
-	totalChunks       uint64
-	orderedOnly       bool
-	orderedOwnerSess  uint64
-	sinkAttempt       SinkAttempt
-	gotPut            bool
-	putSigBytes       []byte
-	progressBits      []uint64 // Compact bitset: ceil(totalChunks / 64) * 8 bytes
-	completedCount    uint64
-	leases            map[uint64]chunkLease
-	lastActivity      time.Time
-	committing        bool
-	committed         bool
-	aborted           bool
-	commitRes         CommitResult
-	commitErr         error
-	doneCh            chan struct{}
+	mu                 sync.Mutex
+	coord              *AttemptCoordinator
+	key                ScopedKey
+	canonKey           string
+	desc               Descriptor
+	descBytes          []byte
+	descRef            [32]byte
+	attemptID          [16]byte
+	chunkSize          uint64
+	totalChunks        uint64
+	orderedOnly        bool
+	orderedOwnerSess   uint64
+	sinkAttempt        SinkAttempt
+	admittedSessions   map[uint64]bool
+	sessionGrants      map[uint64]map[uint64]bool // sessionID -> set of chunk indices ever granted via GET
+	activeWriters      map[uint64]uint64          // chunkIndex -> sessionID currently inside SinkAttempt.WriteChunk
+	writerLastProgress map[uint64]time.Time       // chunkIndex -> last observed byte read timestamp
+	gotPut             bool
+	sigVerified        bool
+	putSigBytes        []byte
+	progressBits       []uint64 // Compact bitset: ceil(totalChunks / 64) * 8 bytes
+	completedCount     uint64
+	leases             map[uint64]chunkLease
+	lastActivity       time.Time
+	committing         bool
+	finalizerRunning   bool
+	committed          bool
+	aborted            bool
+	commitRes          CommitResult
+	commitErr          error
+	doneCh             chan struct{}
+	doneClosed         bool
+}
+
+func (ma *managedAttempt) closeDoneLocked() {
+	if !ma.doneClosed {
+		ma.doneClosed = true
+		close(ma.doneCh)
+	}
+}
+
+func (ma *managedAttempt) recordGrantLocked(sessionID uint64, chunkIdx uint64) {
+	if ma.sessionGrants == nil {
+		ma.sessionGrants = make(map[uint64]map[uint64]bool)
+	}
+	set := ma.sessionGrants[sessionID]
+	if set == nil {
+		set = make(map[uint64]bool)
+		ma.sessionGrants[sessionID] = set
+	}
+	set[chunkIdx] = true
+}
+
+func (ma *managedAttempt) wasGrantedToLocked(sessionID uint64, chunkIdx uint64) bool {
+	if ma.sessionGrants == nil {
+		return false
+	}
+	return ma.sessionGrants[sessionID][chunkIdx]
 }
 
 func (ma *managedAttempt) hasBitLocked(idx uint64) bool {
@@ -100,14 +133,15 @@ func (ma *managedAttempt) progressIndexBytesLocked() int {
 // AttemptCoordinator coordinates active incoming transfer attempts, compact progress bitsets,
 // bounded per-chunk work leases, mid-chunk disconnect release, and idle expiry across paths.
 type AttemptCoordinator struct {
-	cfg                CoordinatorConfig
-	mu                 sync.Mutex
-	byKey              map[string]*managedAttempt   // ScopedKey.CanonicalString() -> active attempt
-	byID               map[[16]byte]*managedAttempt // AttemptID -> active attempt
-	nextSessID         atomic.Uint64
-	expiredCount       atomic.Uint64
-	reassignedChunks   atomic.Uint64
-	peakProgressBytes  atomic.Int64
+	cfg               CoordinatorConfig
+	mu                sync.Mutex
+	byKey             map[string]*managedAttempt   // ScopedKey.CanonicalString() -> active attempt
+	byID              map[[16]byte]*managedAttempt // AttemptID -> active attempt
+	sessionClosers    map[uint64]func()            // sessionID -> connection closer for stalled writers
+	nextSessID        atomic.Uint64
+	expiredCount      atomic.Uint64
+	reassignedChunks  atomic.Uint64
+	peakProgressBytes atomic.Int64
 }
 
 // NewAttemptCoordinator constructs a receiver AttemptCoordinator for cfg.Sink.
@@ -119,15 +153,61 @@ func NewAttemptCoordinator(cfg CoordinatorConfig) *AttemptCoordinator {
 		cfg.AttemptTTL = DefaultAttemptTTL
 	}
 	return &AttemptCoordinator{
-		cfg:   cfg,
-		byKey: make(map[string]*managedAttempt),
-		byID:  make(map[[16]byte]*managedAttempt),
+		cfg:            cfg,
+		byKey:          make(map[string]*managedAttempt),
+		byID:           make(map[[16]byte]*managedAttempt),
+		sessionClosers: make(map[uint64]func()),
 	}
 }
 
 // AllocateSessionID returns a unique monotonic session identifier for lease ownership tracking.
 func (ac *AttemptCoordinator) AllocateSessionID() uint64 {
 	return ac.nextSessID.Add(1)
+}
+
+// RegisterSessionCloser associates a connection teardown hook with sessionID so stalled writers
+// that exceed LeaseDuration without progress can be evicted before another path writes the same chunk.
+func (ac *AttemptCoordinator) RegisterSessionCloser(sessionID uint64, closeFn func()) {
+	if closeFn == nil {
+		return
+	}
+	ac.mu.Lock()
+	ac.sessionClosers[sessionID] = closeFn
+	ac.mu.Unlock()
+}
+
+// UnregisterSession removes a session's teardown hook on exit.
+func (ac *AttemptCoordinator) UnregisterSession(sessionID uint64) {
+	ac.mu.Lock()
+	delete(ac.sessionClosers, sessionID)
+	ac.mu.Unlock()
+}
+
+func (ac *AttemptCoordinator) closeSessions(sessionIDs []uint64) {
+	if len(sessionIDs) == 0 {
+		return
+	}
+	var fns []func()
+	ac.mu.Lock()
+	for _, sid := range sessionIDs {
+		if fn, ok := ac.sessionClosers[sid]; ok && fn != nil {
+			fns = append(fns, fn)
+		}
+	}
+	ac.mu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+
+// IsSessionAdmitted reports whether sessionID was explicitly admitted to ma via AcquireOrJoinOffer.
+func (ac *AttemptCoordinator) IsSessionAdmitted(ma *managedAttempt, sessionID uint64) bool {
+	if ma == nil || sessionID == 0 {
+		return false
+	}
+	ma.mu.Lock()
+	defer ma.mu.Unlock()
+	return ma.admittedSessions[sessionID]
 }
 
 // ExpiredAttemptCount returns the number of uncommitted attempts cleaned up due to AttemptTTL expiry.
@@ -183,24 +263,20 @@ func (ac *AttemptCoordinator) recordProgressBytes(n int64) {
 	}
 }
 
-// SweepExpired aborts and cleans up any uncommitted attempts that have exceeded AttemptTTL with no active leases.
+// SweepExpired aborts and cleans up any uncommitted attempts that have exceeded AttemptTTL with no active leases or writers.
 func (ac *AttemptCoordinator) SweepExpired() int {
 	now := time.Now()
 	ac.mu.Lock()
 	var expired []*managedAttempt
+	var stalledSessions []uint64
 	for _, ma := range ac.byID {
 		ma.mu.Lock()
-		// Reclaim expired individual chunk leases first.
-		for idx, ls := range ma.leases {
-			if !now.Before(ls.expiresAt) {
-				delete(ma.leases, idx)
-				if ma.orderedOwnerSess == ls.sessionID {
-					ma.orderedOwnerSess = 0
-				}
-			}
-		}
-		if !ma.committing && !ma.committed && !ma.aborted && len(ma.leases) == 0 && now.Sub(ma.lastActivity) >= ac.cfg.AttemptTTL {
+		stalledSessions = append(stalledSessions, ac.reclaimExpiredLeasesLocked(ma, now)...)
+		if !ma.committing && !ma.finalizerRunning && !ma.committed && !ma.aborted &&
+			len(ma.leases) == 0 && len(ma.activeWriters) == 0 && now.Sub(ma.lastActivity) >= ac.cfg.AttemptTTL {
 			ma.aborted = true
+			ma.commitErr = ErrRelayClosed
+			ma.closeDoneLocked()
 			delete(ac.byID, ma.attemptID)
 			delete(ac.byKey, ma.canonKey)
 			expired = append(expired, ma)
@@ -209,12 +285,40 @@ func (ac *AttemptCoordinator) SweepExpired() int {
 	}
 	ac.mu.Unlock()
 
+	ac.closeSessions(stalledSessions)
 	for _, ma := range expired {
 		_ = ma.sinkAttempt.Abort()
-		close(ma.doneCh)
 		ac.expiredCount.Add(1)
 	}
 	return len(expired)
+}
+
+func (ac *AttemptCoordinator) reclaimExpiredLeasesLocked(ma *managedAttempt, now time.Time) []uint64 {
+	var evict []uint64
+	for idx, ls := range ma.leases {
+		if now.Before(ls.expiresAt) {
+			continue
+		}
+		if writerSess, writing := ma.activeWriters[idx]; writing && writerSess == ls.sessionID {
+			if lastProg, ok := ma.writerLastProgress[idx]; ok && now.Sub(lastProg) < ac.cfg.LeaseDuration {
+				// Healthy slow writer actively receiving bytes: renew lease safely rather than creating a concurrent writer.
+				ma.leases[idx] = chunkLease{
+					sessionID: ls.sessionID,
+					expiresAt: now.Add(ac.cfg.LeaseDuration),
+				}
+				continue
+			}
+			// Stalled writer made zero progress for >= LeaseDuration: evict its stream and keep chunk locked until WriteChunk exits.
+			evict = append(evict, ls.sessionID)
+			continue
+		}
+		delete(ma.leases, idx)
+		if ma.orderedOwnerSess == ls.sessionID {
+			ma.orderedOwnerSess = 0
+		}
+		ac.reassignedChunks.Add(1)
+	}
+	return evict
 }
 
 // AcquireOrJoinOffer either joins an existing uncommitted attempt for (key, descRef) (when peerMaxChunk >= C)
@@ -252,14 +356,14 @@ func (ac *AttemptCoordinator) AcquireOrJoinOffer(
 			return existing, nil, &res, nil
 		}
 		if !existing.aborted && peerMaxChunkBytes >= existing.chunkSize {
-			g, ok := ac.leaseNextWindowLocked(existing, sessionID, maxWindow, true)
+			existing.admittedSessions[sessionID] = true
+			g, ok, evict := ac.leaseNextWindowLocked(existing, sessionID, maxWindow, true)
 			existing.mu.Unlock()
 			ac.mu.Unlock()
+			ac.closeSessions(evict)
 			if ok {
 				return existing, &g, nil, nil
 			}
-			// Attempt is still active with all remaining chunks currently leased to another live session;
-			// caller attaches to existing.doneCh so it receives the commit result or picks up expired leases.
 			return existing, nil, nil, nil
 		}
 		existing.mu.Unlock()
@@ -283,32 +387,37 @@ func (ac *AttemptCoordinator) AcquireOrJoinOffer(
 	copy(rawCopy, rawDesc)
 
 	created := &managedAttempt{
-		coord:        ac,
-		key:          key,
-		canonKey:     canon,
-		desc:         desc,
-		descBytes:    rawCopy,
-		descRef:      descRef,
-		attemptID:    attemptID,
-		chunkSize:    admittedChunkSize,
-		totalChunks:  totalChunks,
-		orderedOnly:  ordered,
-		sinkAttempt:  sinkAtt,
-		progressBits: make([]uint64, words),
-		leases:       make(map[uint64]chunkLease),
-		lastActivity: time.Now(),
-		doneCh:       make(chan struct{}),
+		coord:              ac,
+		key:                key,
+		canonKey:           canon,
+		desc:               desc,
+		descBytes:          rawCopy,
+		descRef:            descRef,
+		attemptID:          attemptID,
+		chunkSize:          admittedChunkSize,
+		totalChunks:        totalChunks,
+		orderedOnly:        ordered,
+		sinkAttempt:        sinkAtt,
+		admittedSessions:   map[uint64]bool{sessionID: true},
+		sessionGrants:      make(map[uint64]map[uint64]bool),
+		activeWriters:      make(map[uint64]uint64),
+		writerLastProgress: make(map[uint64]time.Time),
+		progressBits:       make([]uint64, words),
+		leases:             make(map[uint64]chunkLease),
+		lastActivity:       time.Now(),
+		doneCh:             make(chan struct{}),
 	}
 	ac.recordProgressBytes(int64(created.progressIndexBytesLocked()))
 
 	ac.mu.Lock()
-	// Re-check race if another connection created an attempt while BeginAttempt was running.
 	if winner, raced := ac.byKey[canon]; raced {
 		winner.mu.Lock()
 		if !winner.aborted && winner.descRef == descRef && peerMaxChunkBytes >= winner.chunkSize {
-			g, ok := ac.leaseNextWindowLocked(winner, sessionID, maxWindow, true)
+			winner.admittedSessions[sessionID] = true
+			g, ok, evict := ac.leaseNextWindowLocked(winner, sessionID, maxWindow, true)
 			winner.mu.Unlock()
 			ac.mu.Unlock()
+			ac.closeSessions(evict)
 			_ = sinkAtt.Abort()
 			if ok {
 				return winner, &g, nil, nil
@@ -318,7 +427,7 @@ func (ac *AttemptCoordinator) AcquireOrJoinOffer(
 		winner.mu.Unlock()
 	}
 
-	g, _ := ac.leaseNextWindowLocked(created, sessionID, maxWindow, false)
+	g, _, _ := ac.leaseNextWindowLocked(created, sessionID, maxWindow, false)
 	ac.byKey[canon] = created
 	ac.byID[attemptID] = created
 	ac.mu.Unlock()
@@ -326,17 +435,9 @@ func (ac *AttemptCoordinator) AcquireOrJoinOffer(
 	return created, &g, nil, nil
 }
 
-func (ac *AttemptCoordinator) leaseNextWindowLocked(ma *managedAttempt, sessionID uint64, maxWindow uint64, isHandoverOrJoin bool) (RangeGrant, bool) {
+func (ac *AttemptCoordinator) leaseNextWindowLocked(ma *managedAttempt, sessionID uint64, maxWindow uint64, isHandoverOrJoin bool) (RangeGrant, bool, []uint64) {
 	now := time.Now()
-	for idx, ls := range ma.leases {
-		if !now.Before(ls.expiresAt) {
-			delete(ma.leases, idx)
-			if ma.orderedOwnerSess == ls.sessionID {
-				ma.orderedOwnerSess = 0
-			}
-			ac.reassignedChunks.Add(1)
-		}
-	}
+	evict := ac.reclaimExpiredLeasesLocked(ma, now)
 
 	if ma.totalChunks == 0 {
 		ma.lastActivity = now
@@ -348,29 +449,32 @@ func (ac *AttemptCoordinator) leaseNextWindowLocked(ma *managedAttempt, sessionI
 			StartChunkIdx:      0,
 			ChunkCount:         0,
 			HasMoreRemaining:   false,
-		}, true
+		}, true, evict
 	}
 
 	if ma.orderedOnly {
 		if ma.orderedOwnerSess != 0 && ma.orderedOwnerSess != sessionID {
-			return RangeGrant{}, false
+			return RangeGrant{}, false, evict
 		}
-		// Ordered sinks require strictly sequential contiguous chunk delivery (1 chunk at a time).
 		nextMissing := uint64(0)
 		for nextMissing < ma.totalChunks && ma.hasBitLocked(nextMissing) {
 			nextMissing++
 		}
 		if nextMissing >= ma.totalChunks {
-			return RangeGrant{}, false
+			return RangeGrant{}, false, evict
 		}
 		if _, leased := ma.leases[nextMissing]; leased {
-			return RangeGrant{}, false
+			return RangeGrant{}, false, evict
+		}
+		if _, writing := ma.activeWriters[nextMissing]; writing {
+			return RangeGrant{}, false, evict
 		}
 		ma.orderedOwnerSess = sessionID
 		ma.leases[nextMissing] = chunkLease{
 			sessionID: sessionID,
 			expiresAt: now.Add(ac.cfg.LeaseDuration),
 		}
+		ma.recordGrantLocked(sessionID, nextMissing)
 		if isHandoverOrJoin {
 			ac.reassignedChunks.Add(1)
 		}
@@ -383,10 +487,9 @@ func (ac *AttemptCoordinator) leaseNextWindowLocked(ma *managedAttempt, sessionI
 			StartChunkIdx:      nextMissing,
 			ChunkCount:         1,
 			HasMoreRemaining:   ma.completedCount+1 < ma.totalChunks,
-		}, true
+		}, true, evict
 	}
 
-	// Random-access sink: find first uncompleted & unleased contiguous run up to maxWindow.
 	inFlightBySession := uint64(0)
 	for _, ls := range ma.leases {
 		if ls.sessionID == sessionID {
@@ -394,7 +497,7 @@ func (ac *AttemptCoordinator) leaseNextWindowLocked(ma *managedAttempt, sessionI
 		}
 	}
 	if inFlightBySession >= maxWindow {
-		return RangeGrant{}, false
+		return RangeGrant{}, false, evict
 	}
 	budget := maxWindow - inFlightBySession
 
@@ -414,6 +517,12 @@ func (ac *AttemptCoordinator) leaseNextWindowLocked(ma *managedAttempt, sessionI
 			}
 			continue
 		}
+		if _, writing := ma.activeWriters[i]; writing {
+			if foundStart {
+				break
+			}
+			continue
+		}
 		if !foundStart {
 			startIdx = i
 			foundStart = true
@@ -422,6 +531,7 @@ func (ac *AttemptCoordinator) leaseNextWindowLocked(ma *managedAttempt, sessionI
 			sessionID: sessionID,
 			expiresAt: now.Add(ac.cfg.LeaseDuration),
 		}
+		ma.recordGrantLocked(sessionID, i)
 		if isHandoverOrJoin {
 			ac.reassignedChunks.Add(1)
 		}
@@ -432,7 +542,7 @@ func (ac *AttemptCoordinator) leaseNextWindowLocked(ma *managedAttempt, sessionI
 	}
 
 	if !foundStart || count == 0 {
-		return RangeGrant{}, false
+		return RangeGrant{}, false, evict
 	}
 	ma.lastActivity = now
 	return RangeGrant{
@@ -443,11 +553,11 @@ func (ac *AttemptCoordinator) leaseNextWindowLocked(ma *managedAttempt, sessionI
 		StartChunkIdx:      startIdx,
 		ChunkCount:         count,
 		HasMoreRemaining:   ma.completedCount+count < ma.totalChunks,
-	}, true
+	}, true, evict
 }
 
 // ReleaseSessionLeases releases all uncommitted chunk leases owned by sessionID when a connection
-// drops, preserving completed chunks on active attempts so a replacement connection can finish them!
+// drops, preserving completed chunks on active attempts so a replacement connection can finish them.
 func (ac *AttemptCoordinator) ReleaseSessionLeases(sessionID uint64) {
 	ac.mu.Lock()
 	var list []*managedAttempt
@@ -466,6 +576,8 @@ func (ac *AttemptCoordinator) ReleaseSessionLeases(sessionID uint64) {
 		if ma.orderedOwnerSess == sessionID {
 			ma.orderedOwnerSess = 0
 		}
+		delete(ma.admittedSessions, sessionID)
+		delete(ma.sessionGrants, sessionID)
 		ma.mu.Unlock()
 	}
 }
@@ -478,34 +590,70 @@ func (ac *AttemptCoordinator) LookupByAttemptID(attemptID [16]byte) (*managedAtt
 	return ma, ok
 }
 
-// RecordPut validates PUT metadata idempotently across multiple windows or handover connections.
+// SnapshotSessionGrants returns a copy of chunk indices granted to sessionID on ma.
+func (ac *AttemptCoordinator) SnapshotSessionGrants(ma *managedAttempt, sessionID uint64) map[uint64]bool {
+	ma.mu.Lock()
+	defer ma.mu.Unlock()
+	src := ma.sessionGrants[sessionID]
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[uint64]bool, len(src))
+	for idx, ok := range src {
+		if ok {
+			out[idx] = true
+		}
+	}
+	return out
+}
+
+// RecordPut validates PUT membership and metadata idempotently across windows/handovers,
+// assigning at most one finalizer when totalChunks == 0.
 func (ac *AttemptCoordinator) RecordPut(
 	ma *managedAttempt,
+	sessionID uint64,
 	f PutFrame,
 	verifySig func(SinkAttempt, string) error,
 	requireSig bool,
-) (readyToCommitEmpty bool, err error) {
+) (shouldFinalizeEmpty bool, alreadyCommitted *CommitResult, waitForFinalizer bool, err error) {
 	if f.DescriptorRef != ma.descRef {
-		return false, fmt.Errorf("%w: PUT descriptorRef mismatch", ErrWireProtocol)
+		return false, nil, false, fmt.Errorf("%w: PUT descriptorRef mismatch", ErrWireProtocol)
 	}
 	if f.TotalChunks != ma.totalChunks {
-		return false, fmt.Errorf("%w: PUT totalChunks=%d != expected %d", ErrWireProtocol, f.TotalChunks, ma.totalChunks)
+		return false, nil, false, fmt.Errorf("%w: PUT totalChunks=%d != expected %d", ErrWireProtocol, f.TotalChunks, ma.totalChunks)
 	}
 
 	ma.mu.Lock()
+	if !ma.admittedSessions[sessionID] {
+		ma.mu.Unlock()
+		return false, nil, false, fmt.Errorf("%w: session %d not admitted to attempt", ErrWireProtocol, sessionID)
+	}
+	if ma.committed {
+		res := ma.commitRes
+		ma.mu.Unlock()
+		return false, &res, false, nil
+	}
 	if ma.aborted {
 		ma.mu.Unlock()
-		return false, ErrRelayClosed
+		return false, nil, false, ErrRelayClosed
 	}
 	if ma.gotPut {
 		if !bytes.Equal(ma.putSigBytes, f.ObjectSignature) {
 			ma.mu.Unlock()
-			return false, ErrConflictingDuplicate
+			return false, nil, false, ErrConflictingDuplicate
 		}
 		ma.lastActivity = time.Now()
-		isEmpty := ma.totalChunks == 0 && !ma.committed && !ma.committing
+		if ma.totalChunks == 0 {
+			if ma.committing || ma.finalizerRunning {
+				ma.mu.Unlock()
+				return false, nil, true, nil
+			}
+			ma.committing = true
+			ma.mu.Unlock()
+			return true, nil, false, nil
+		}
 		ma.mu.Unlock()
-		return isEmpty, nil
+		return false, nil, false, nil
 	}
 	ma.mu.Unlock()
 
@@ -514,28 +662,49 @@ func (ac *AttemptCoordinator) RecordPut(
 		sigHex = fmt.Sprintf("%x", f.ObjectSignature)
 	}
 	if requireSig && sigHex == "" {
-		return false, ErrInvalidSignature
+		return false, nil, false, ErrInvalidSignature
 	}
 	if sigHex != "" || requireSig {
+		if verifySig == nil {
+			return false, nil, false, ErrSigningNotConfigured
+		}
 		if err := verifySig(ma.sinkAttempt, sigHex); err != nil {
-			return false, err
+			return false, nil, false, err
 		}
 	}
 
 	ma.mu.Lock()
 	defer ma.mu.Unlock()
+	if !ma.admittedSessions[sessionID] {
+		return false, nil, false, fmt.Errorf("%w: session %d not admitted to attempt", ErrWireProtocol, sessionID)
+	}
+	if ma.committed {
+		res := ma.commitRes
+		return false, &res, false, nil
+	}
+	if ma.aborted {
+		return false, nil, false, ErrRelayClosed
+	}
 	if ma.gotPut && !bytes.Equal(ma.putSigBytes, f.ObjectSignature) {
-		return false, ErrConflictingDuplicate
+		return false, nil, false, ErrConflictingDuplicate
 	}
 	ma.gotPut = true
+	ma.sigVerified = true
 	ma.putSigBytes = append([]byte(nil), f.ObjectSignature...)
 	ma.lastActivity = time.Now()
-	return ma.totalChunks == 0 && !ma.committed && !ma.committing, nil
+	if ma.totalChunks == 0 {
+		if ma.committing || ma.finalizerRunning {
+			return false, nil, true, nil
+		}
+		ma.committing = true
+		return true, nil, false, nil
+	}
+	return false, nil, false, nil
 }
 
-// WriteAndAdvanceChunk streams chunkIndex into ma.sinkAttempt, updates the compact progress bitset,
-// releases the chunk lease, and returns either the next RangeGrant for sessionID or shouldCommit=true
-// if this chunk completed the entire message.
+// WriteAndAdvanceChunk verifies attempt membership and chunk grant ownership BEFORE reading body bytes,
+// streams chunkIndex safely into ma.sinkAttempt with progress-based lease renewal, updates the compact
+// progress bitset, and assigns at most one finalizer on completion.
 func (ac *AttemptCoordinator) WriteAndAdvanceChunk(
 	ma *managedAttempt,
 	sessionID uint64,
@@ -555,14 +724,21 @@ func (ac *AttemptCoordinator) WriteAndAdvanceChunk(
 	}
 
 	ma.mu.Lock()
+	if !ma.admittedSessions[sessionID] {
+		ma.mu.Unlock()
+		return nil, false, nil, fmt.Errorf("%w: session %d not admitted to attempt", ErrWireProtocol, sessionID)
+	}
 	if !ma.gotPut {
 		ma.mu.Unlock()
 		return nil, false, nil, fmt.Errorf("%w: CHUNK received before PUT", ErrWireProtocol)
 	}
+	if ac.cfg.RequireSignatures && !ma.sigVerified {
+		ma.mu.Unlock()
+		return nil, false, nil, ErrInvalidSignature
+	}
 	if ma.committed {
 		res := ma.commitRes
 		ma.mu.Unlock()
-		// Drain late duplicate chunk bytes cleanly from stream and report alreadyCommitted!
 		if _, dErr := io.CopyN(io.Discard, body, int64(expectedLen)); dErr != nil {
 			return nil, false, nil, dErr
 		}
@@ -572,24 +748,108 @@ func (ac *AttemptCoordinator) WriteAndAdvanceChunk(
 		ma.mu.Unlock()
 		return nil, false, nil, ErrRelayClosed
 	}
+
+	// Strictly verify that THIS session was granted this chunk index before reading body or touching sink!
+	ls, hasLease := ma.leases[ch.ChunkIndex]
+	ownsActiveLease := hasLease && ls.sessionID == sessionID
+	wasGranted := ma.wasGrantedToLocked(sessionID, ch.ChunkIndex)
+	if !ownsActiveLease && !wasGranted {
+		ma.mu.Unlock()
+		return nil, false, nil, fmt.Errorf("%w: session %d does not own grant for chunk %d", ErrWireProtocol, sessionID, ch.ChunkIndex)
+	}
+
+	// If another session legitimately reclaimed the expired lease, is actively writing this chunk,
+	// or the attempt is already finalizing/committing, drain late bytes safely without racing SinkAttempt.
+	// If the chunk is already complete and idle (e.g. duplicate delivery before commit), pass through
+	// under activeWriters serialization so SinkAttempt can detect conflicting duplicate bytes.
+	_, otherWriting := ma.activeWriters[ch.ChunkIndex]
+	if (hasLease && ls.sessionID != sessionID) || otherWriting || ma.committing || ma.finalizerRunning {
+		ma.mu.Unlock()
+		if _, dErr := io.CopyN(io.Discard, body, int64(expectedLen)); dErr != nil {
+			if errors.Is(dErr, io.EOF) {
+				return nil, false, nil, io.ErrUnexpectedEOF
+			}
+			return nil, false, nil, dErr
+		}
+		ma.mu.Lock()
+		if ma.committed {
+			res := ma.commitRes
+			ma.mu.Unlock()
+			return nil, false, &res, nil
+		}
+		if ma.aborted {
+			ma.mu.Unlock()
+			return nil, false, nil, ErrRelayClosed
+		}
+		g, ok, evict := ac.leaseNextWindowLocked(ma, sessionID, maxWindow, false)
+		ma.mu.Unlock()
+		ac.closeSessions(evict)
+		if ok {
+			return &g, false, nil, nil
+		}
+		return nil, false, nil, nil
+	}
+
+	// Claim active write ownership for this chunkIndex (preventing any second concurrent writer).
+	now := time.Now()
+	ma.leases[ch.ChunkIndex] = chunkLease{
+		sessionID: sessionID,
+		expiresAt: now.Add(ac.cfg.LeaseDuration),
+	}
+	ma.activeWriters[ch.ChunkIndex] = sessionID
+	ma.writerLastProgress[ch.ChunkIndex] = now
+	ma.lastActivity = now
 	ma.mu.Unlock()
 
-	tracker := &exactReadTracker{r: io.LimitReader(body, int64(expectedLen))}
+	refreshInterval := ac.cfg.LeaseDuration / 4
+	if refreshInterval <= 0 {
+		refreshInterval = 10 * time.Millisecond
+	}
+	lastRefresh := now
+
+	tracker := &exactReadTracker{
+		r: io.LimitReader(body, int64(expectedLen)),
+		onProgress: func() {
+			t := time.Now()
+			if t.Sub(lastRefresh) < refreshInterval {
+				return
+			}
+			lastRefresh = t
+			ma.mu.Lock()
+			if ma.activeWriters[ch.ChunkIndex] == sessionID {
+				ma.writerLastProgress[ch.ChunkIndex] = t
+				ma.leases[ch.ChunkIndex] = chunkLease{
+					sessionID: sessionID,
+					expiresAt: t.Add(ac.cfg.LeaseDuration),
+				}
+				ma.lastActivity = t
+			}
+			ma.mu.Unlock()
+		},
+	}
+
 	writeErr := ma.sinkAttempt.WriteChunk(ch.ChunkIndex, tracker)
+
+	ma.mu.Lock()
+	if ma.activeWriters[ch.ChunkIndex] == sessionID {
+		delete(ma.activeWriters, ch.ChunkIndex)
+		delete(ma.writerLastProgress, ch.ChunkIndex)
+	}
 	if writeErr != nil {
+		ma.mu.Unlock()
 		return nil, false, nil, writeErr
 	}
 	if tracker.n != int64(expectedLen) {
+		ma.mu.Unlock()
 		return nil, false, nil, io.ErrUnexpectedEOF
 	}
-
-	ma.mu.Lock()
-	defer ma.mu.Unlock()
 	if ma.committed {
 		res := ma.commitRes
+		ma.mu.Unlock()
 		return nil, false, &res, nil
 	}
 	if ma.aborted {
+		ma.mu.Unlock()
 		return nil, false, nil, ErrRelayClosed
 	}
 
@@ -597,18 +857,23 @@ func (ac *AttemptCoordinator) WriteAndAdvanceChunk(
 	ma.setBitLocked(ch.ChunkIndex)
 	ma.lastActivity = time.Now()
 
-	if ma.completedCount == ma.totalChunks && !ma.committing && !ma.committed {
+	if ma.completedCount == ma.totalChunks && !ma.committing && !ma.finalizerRunning && !ma.committed {
 		ma.committing = true
+		ma.mu.Unlock()
 		return nil, true, nil, nil
 	}
 
-	if g, ok := ac.leaseNextWindowLocked(ma, sessionID, maxWindow, false); ok {
+	g, ok, evict := ac.leaseNextWindowLocked(ma, sessionID, maxWindow, false)
+	ma.mu.Unlock()
+	ac.closeSessions(evict)
+	if ok {
 		return &g, false, nil, nil
 	}
 	return nil, false, nil, nil
 }
 
-// FinalizeCommit executes SinkAttempt.Commit() once for ma and broadcasts the outcome to any co-participating sessions.
+// FinalizeCommit guarantees that SinkAttempt.Commit() executes at most once for ma,
+// letting any concurrent caller or late participant observe the identical terminal result without panicking.
 func (ac *AttemptCoordinator) FinalizeCommit(ma *managedAttempt) (CommitResult, error) {
 	ma.mu.Lock()
 	if ma.committed {
@@ -616,9 +881,34 @@ func (ac *AttemptCoordinator) FinalizeCommit(ma *managedAttempt) (CommitResult, 
 		ma.mu.Unlock()
 		return res, nil
 	}
-	if !ma.committing {
-		ma.committing = true
+	if ma.aborted {
+		err := ma.commitErr
+		ma.mu.Unlock()
+		return CommitResult{}, err
 	}
+	if ma.finalizerRunning {
+		ma.mu.Unlock()
+		<-ma.doneCh
+		ma.mu.Lock()
+		res := ma.commitRes
+		err := ma.commitErr
+		ma.mu.Unlock()
+		return res, err
+	}
+	if ac.cfg.RequireSignatures && !ma.sigVerified {
+		ma.aborted = true
+		ma.commitErr = ErrInvalidSignature
+		ma.closeDoneLocked()
+		ma.mu.Unlock()
+		ac.mu.Lock()
+		delete(ac.byID, ma.attemptID)
+		delete(ac.byKey, ma.canonKey)
+		ac.mu.Unlock()
+		_ = ma.sinkAttempt.Abort()
+		return CommitResult{}, ErrInvalidSignature
+	}
+	ma.committing = true
+	ma.finalizerRunning = true
 	ma.mu.Unlock()
 
 	res, err := ma.sinkAttempt.Commit()
@@ -630,9 +920,11 @@ func (ac *AttemptCoordinator) FinalizeCommit(ma *managedAttempt) (CommitResult, 
 
 	ma.mu.Lock()
 	ma.committing = false
+	ma.finalizerRunning = false
 	if err == nil {
 		ma.committed = true
 		ma.commitRes = res
+		ma.commitErr = nil
 	} else {
 		ma.aborted = true
 		ma.commitErr = err
@@ -640,13 +932,15 @@ func (ac *AttemptCoordinator) FinalizeCommit(ma *managedAttempt) (CommitResult, 
 			_ = ma.sinkAttempt.Abort()
 		}
 	}
-	close(ma.doneCh)
+	ma.closeDoneLocked()
 	ma.mu.Unlock()
 
 	return res, err
 }
 
 // AbortAttempt permanently aborts ma on non-retryable data/signature/conflict violations.
+// If FinalizeCommit is already running on ma, AbortAttempt defers to the active finalizer
+// so Commit() and close(doneCh) are never raced or doubled.
 func (ac *AttemptCoordinator) AbortAttempt(ma *managedAttempt, reason error) {
 	ac.mu.Lock()
 	delete(ac.byID, ma.attemptID)
@@ -654,12 +948,13 @@ func (ac *AttemptCoordinator) AbortAttempt(ma *managedAttempt, reason error) {
 	ac.mu.Unlock()
 
 	ma.mu.Lock()
-	alreadyClosed := ma.aborted || ma.committed
+	if ma.finalizerRunning || ma.committed || ma.aborted {
+		ma.mu.Unlock()
+		return
+	}
 	ma.aborted = true
 	ma.commitErr = reason
-	if !alreadyClosed {
-		close(ma.doneCh)
-	}
+	ma.closeDoneLocked()
 	ma.mu.Unlock()
 	_ = ma.sinkAttempt.Abort()
 }
@@ -677,14 +972,14 @@ func (ac *AttemptCoordinator) AbortAll() {
 
 	for _, ma := range all {
 		ma.mu.Lock()
-		alreadyClosed := ma.aborted || ma.committed
+		if ma.finalizerRunning || ma.committed || ma.aborted {
+			ma.mu.Unlock()
+			continue
+		}
 		ma.aborted = true
 		ma.commitErr = ErrRelayClosed
-		if !alreadyClosed {
-			close(ma.doneCh)
-		}
+		ma.closeDoneLocked()
 		ma.mu.Unlock()
 		_ = ma.sinkAttempt.Abort()
 	}
 }
-
