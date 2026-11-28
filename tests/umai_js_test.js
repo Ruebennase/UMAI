@@ -730,11 +730,13 @@ async function runTests() {
             json: async () => ({ path_id: 'p-123', role: 'host', max_frame_bytes: 32768, poll_timeout_ms: 5000 })
           };
         }
-        if (url === '/api/relay/p-123/read') {
-          if (seenCalls.filter(c => c.url.endsWith('/read')).length === 1) {
+        if (url === '/api/relay/p-123/read' || url.startsWith('/api/relay/p-123/read?')) {
+          const readCalls = seenCalls.filter(c => c.url === '/api/relay/p-123/read' || c.url.startsWith('/api/relay/p-123/read?')).length;
+          if (readCalls === 1) {
             return { ok: true, status: 204, redirected: false };
           }
-          if (seenCalls.filter(c => c.url.endsWith('/read')).length === 2) {
+          if (readCalls === 2) {
+            assert.equal(url, '/api/relay/p-123/read?max_bytes=32768');
             return { ok: true, status: 200, redirected: false, arrayBuffer: async () => makeBytes(16, 7) };
           }
           return { ok: false, status: 410, redirected: false };

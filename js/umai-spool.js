@@ -192,8 +192,12 @@
           throw new Error('Invalid pathId for readChunk');
         }
         const p = params || {};
+        let readPath = '/relay/' + encodeURIComponent(pathId) + '/read';
+        if (typeof p.maxBytes === 'number' && Number.isSafeInteger(p.maxBytes) && p.maxBytes > 0) {
+          readPath += '?max_bytes=' + p.maxBytes;
+        }
         const res = await request(
-          '/relay/' + encodeURIComponent(pathId) + '/read',
+          readPath,
           {
             method: 'GET',
             signal: p.signal

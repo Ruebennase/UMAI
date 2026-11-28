@@ -630,8 +630,20 @@ func (h *Handler) handleRelayRead(w http.ResponseWriter, r *http.Request, princi
 		return
 	}
 
+	maxRead := h.relay.cfg.MaxRelayFrameBytes
+	if qMax := strings.TrimSpace(r.URL.Query().Get("max_bytes")); qMax != "" {
+		n, err := strconv.Atoi(qMax)
+		if err != nil || n <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid max_bytes query parameter"})
+			return
+		}
+		if n < maxRead {
+			maxRead = n
+		}
+	}
+
 	// NOTE: Browser reads NEVER trigger an outbox filesystem scan; they read strictly from p.outbound!
-	chunk, eof, err := p.outbound.PollRead(r.Context(), h.relay.cfg.MaxRelayFrameBytes, h.relay.cfg.PollTimeout)
+	chunk, eof, err := p.outbound.PollRead(r.Context(), maxRead, h.relay.cfg.PollTimeout)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return

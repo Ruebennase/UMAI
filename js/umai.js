@@ -481,7 +481,8 @@
             version: PROTOCOL_VERSION,
             type: 'INIT',
             generation,
-            nonce: msg.nonce
+            nonce: msg.nonce,
+            maxFrameBytes: this.maxRelayFrameBytes
           },
           this.peerOrigin,
           [channel.port2]
@@ -512,6 +513,9 @@
 
       const port = ports[0];
       const conn = this._createConnState(msg.generation, port);
+      if (isPositiveSafeInt(msg.maxFrameBytes)) {
+        conn.effectiveMaxFrameBytes = Math.min(conn.effectiveMaxFrameBytes, msg.maxFrameBytes);
+      }
       conn.ackConfirmed = true;
       this._activeConn = conn;
 
@@ -525,7 +529,8 @@
           protocol: PROTOCOL_NAME,
           version: PROTOCOL_VERSION,
           type: 'INIT_ACK',
-          generation: conn.generation
+          generation: conn.generation,
+          maxFrameBytes: this.maxRelayFrameBytes
         });
       } catch (err) {
         this._teardownAndScheduleReconnect(conn, 'INIT_ACK post failed: ' + err.message, false);
@@ -554,7 +559,7 @@
         }
         conn.pathId = info.pathId;
         if (isPositiveSafeInt(info.maxFrameBytes)) {
-          conn.effectiveMaxFrameBytes = Math.min(this.maxRelayFrameBytes, info.maxFrameBytes);
+          conn.effectiveMaxFrameBytes = Math.min(conn.effectiveMaxFrameBytes, info.maxFrameBytes);
         }
         conn.openingBackend = false;
         this._reconnectAttempts = 0;
@@ -596,6 +601,9 @@
             this._emitError('Unexpected INIT_ACK on port', 'PROTOCOL_ERROR');
             this._teardownAndScheduleReconnect(conn, 'unexpected INIT_ACK', true);
             return;
+          }
+          if (isPositiveSafeInt(msg.maxFrameBytes)) {
+            conn.effectiveMaxFrameBytes = Math.min(conn.effectiveMaxFrameBytes, msg.maxFrameBytes);
           }
           conn.ackConfirmed = true;
           this._openBackendPath(conn);
