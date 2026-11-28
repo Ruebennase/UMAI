@@ -182,7 +182,7 @@
         return {
           pathId: data.path_id,
           role: typeof data.role === 'string' ? data.role : role,
-          maxFrameBytes: typeof data.max_frame_bytes === 'number' ? data.max_frame_bytes : 65536,
+          maxFrameBytes: typeof data.max_frame_bytes === 'number' ? data.max_frame_bytes : 2 * 1024 * 1024,
           pollTimeoutMs: typeof data.poll_timeout_ms === 'number' ? data.poll_timeout_ms : 15000
         };
       },

@@ -292,7 +292,7 @@ All browser control and port messages carry `protocol: "UMAI"` and `version: 2`:
    - Embedded/companion context binds `port2` and replies on the port with `{ protocol: "UMAI", version: 2, type: "INIT_ACK", generation }`.
 2. **Independent Per-Direction `FRAME_CREDIT` on `MessagePort`:**
    - Each browser context maintains **1** initial frame credit in its outbound relay direction (`outboundCredit = 1`) and tracks monotonic sequence numbers `outSeq = 1, 2, ...` and `expectedInSeq = 1, 2, ...` bound to `generation`.
-   - **Outbound (`own backend -> MessagePort`):** Only while `outboundCredit === 1` may the browser read the next bounded slice (`1..maxRelayFrameBytes`, default `65,536` bytes) of encrypted TLS bytes from its own backend. On receiving bytes, it sets `outboundCredit = 0` and transfers the `ArrayBuffer` zero-copy on the port:
+   - **Outbound (`own backend -> MessagePort`):** Only while `outboundCredit === 1` may the browser read the next bounded slice (`1..maxRelayFrameBytes`, default `2,097,152` bytes / `2 MiB`) of encrypted TLS bytes from its own backend. On receiving bytes, it sets `outboundCredit = 0` and transfers the `ArrayBuffer` zero-copy on the port:
      `{ protocol: "UMAI", version: 2, type: "RELAY_FRAME", generation, seq: outSeq, data: arrayBuffer }`.
      It MUST NOT pull the next backend slice in that direction until it receives matching `FRAME_CREDIT`.
    - **Inbound (`MessagePort -> own backend`):** Completely independent of `outboundCredit` (allowing both directions to progress concurrently during the TLS 1.3 handshake and bidirectional transfers). Upon receiving `RELAY_FRAME`, the browser checks `generation`, `!inboundBusy`, `seq === expectedInSeq`, `data instanceof ArrayBuffer`, and `1 <= data.byteLength <= maxRelayFrameBytes`, then writes `data` sequentially to its own backend.
@@ -308,7 +308,7 @@ The reference browser-to-own-backend adapter uses ordinary same-origin HTTP(S) r
 |---|---|---|
 | `/relay/open` | `POST` | Authenticates caller (`OpRelay`), resolves TLS role (`"host"` or `"embedded"`) and authorized `exchangeScope`s, starts one backend mTLS + `Endpoint` stream instance, and returns `{ path_id, role, max_frame_bytes, poll_timeout_ms }`. |
 | `/relay/{path_id}/read` | `GET` | Verifies the same authenticated owner, long-polls up to `poll_timeout_ms` for outbound TLS bytes: returns `200 OK` (`application/octet-stream`, `1..max_frame_bytes` bytes) immediately when available, `204 No Content` on normal idle timeout (browser renews while open), or `410 Gone` when the stream has closed. **Never triggers an outbox filesystem scan.** |
-| `/relay/{path_id}/write` | `POST` | Verifies the same authenticated owner and `X-UMAI-Seq` (`1, 2, ...`), enforces `max_frame_bytes` before buffering, copies raw TLS bytes into the path's bounded input buffer (`<= 256 KiB`), and returns `200 OK` (`{"accepted_seq": seq}`). Sequence mismatch or overflow closes the path (`409`/`410`). |
+| `/relay/{path_id}/write` | `POST` | Verifies the same authenticated owner and `X-UMAI-Seq` (`1, 2, ...`), enforces `max_frame_bytes` before buffering, copies raw TLS bytes into the path's bounded input buffer (`<= 4 MiB` default), and returns `200 OK` (`{"accepted_seq": seq}`). Sequence mismatch or overflow closes the path (`409`/`410`). |
 | `/relay/{path_id}/wake` | `POST` | Optional authenticated hint after local UI message creation to wake eligible paths without expanding scope grants. |
 | `/relay/{path_id}/close` | `POST` | Verifies owner and idempotently closes `path_id` and its mTLS instance. |
 
@@ -420,7 +420,7 @@ Machine-readable RFC 8032 vectors over Section 3 Fixture 2 (`DescriptorRef = 80b
 | `MaxOfferPageBytes` | Packed descriptor bytes | `49,152` (`48 KiB`) | Sender `OFFER` pagination |
 | `MaxSignatureWireBytes` | Raw signature/receipt bytes | `512` (`64` for Ed25519) | `PUT` & `ACK` decode |
 | `MaxLimitNameBytes` | ASCII bytes | `64` | `REFUSE` encode/decode |
-| `MaxRelayFrameBytesCap` | Outer TLS ciphertext bytes | `262,144` (`256 KiB`) | Browser `MessagePort` & HTTP `/relay/*/write` |
+| `MaxRelayFrameBytesCap` | Outer TLS ciphertext bytes | `8,388,608` (`8 MiB`) | Browser `MessagePort` & HTTP `/relay/*/write` |
 
 ### 10.2 Configurable Endpoint Limits, Attempt Selection & Timeouts
 
@@ -432,8 +432,8 @@ Machine-readable RFC 8032 vectors over Section 3 Fixture 2 (`DescriptorRef = 80b
 | `maxInFlightChunks` | Chunks per live connection (`W`) | Both endpoints + sink | `1` (`4` in bulk profile) | $W = \min(W_S, W_R)$, clamped to `1` if `SinkCapabilities.RequiresOrderedRanges == true`. |
 | `maxActiveAttempts` | Uncommitted receiver attempts | Receiver sink | `16` | Refuses with `QUOTA_UNAVAILABLE` (`BACKOFF`) when full. |
 | `maxStagingBytes` | Reserved uncommitted content bytes | Receiver sink | `256 MiB` (`268,435,456` B) | Refuses with `QUOTA_UNAVAILABLE` (`BACKOFF`) when exceeded. |
-| `maxRelayFrameBytes` | Outer TLS ciphertext bytes | Browser + own HTTP relay | `64 KiB` (`65,536` B) | Independent of `C`; `1` outstanding frame per direction (`FRAME_CREDIT = 1`). |
-| `maxBufferedBytesPerDir` | Per-path backend TLS queue bytes | Own HTTP relay | `256 KiB` (`262,144` B) | Bounds in-memory TLS ciphertext per relay direction; overflow closes path (`410`). |
+| `maxRelayFrameBytes` | Outer TLS ciphertext bytes | Browser + own HTTP relay | `2 MiB` (`2,097,152` B) | Independent of `C`; `1` outstanding frame per direction (`FRAME_CREDIT = 1`). |
+| `maxBufferedBytesPerDir` | Per-path backend TLS queue bytes | Own HTTP relay | `4 MiB` (`4,194,304` B) | Bounds in-memory TLS ciphertext per relay direction; overflow closes path (`410`). |
 | `maxActivePaths` | Concurrent live relay paths | Own HTTP relay | `64` | Rejects excess `/relay/open` requests (`503`) without disturbing active paths. |
 | `chunkLeaseDuration` | Monotonic duration | Receiver coordinator | `30 s` | Unfinished chunk lease becomes available to replacement paths after expiry or disconnect. |
 | `attemptTTL` | Monotonic idle duration | Receiver coordinator | `2 min` | Uncommitted idle attempt aborts and releases `.staging/` quota after expiry. |

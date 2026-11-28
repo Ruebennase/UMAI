@@ -17,14 +17,14 @@ import (
 )
 
 const (
-	// DefaultRelayMaxFrameBytes (64 KiB) is the default per-frame TLS byte slice carried across MessagePort.
-	DefaultRelayMaxFrameBytes = 64 * 1024
+	// DefaultRelayMaxFrameBytes (2 MiB) is the default per-frame TLS byte slice carried across MessagePort.
+	DefaultRelayMaxFrameBytes = 2 * 1024 * 1024
 
-	// MaxRelayFrameBytesCap (256 KiB) is the hard ceiling on outer relay frame sizes.
-	MaxRelayFrameBytesCap = 256 * 1024
+	// MaxRelayFrameBytesCap (8 MiB) is the hard ceiling on outer relay frame sizes.
+	MaxRelayFrameBytesCap = 8 * 1024 * 1024
 
-	// DefaultRelayBufferBytes (256 KiB) bounds each direction's per-path TLS byte queue in Go.
-	DefaultRelayBufferBytes = 256 * 1024
+	// DefaultRelayBufferBytes (4 MiB) bounds each direction's per-path TLS byte queue in Go.
+	DefaultRelayBufferBytes = 4 * 1024 * 1024
 
 	// DefaultRelayPollTimeout is the default HTTP long-poll read timeout before returning 204 No Content.
 	DefaultRelayPollTimeout = 15 * time.Second
