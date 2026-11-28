@@ -2468,6 +2468,10 @@ func (s *Storage) loadAcceptedRecords() error {
 					commChanged = true
 					inboxChanged = true
 				} else if statErr == nil {
+					if verifyErr := verifyPublishedSnapshotMatches(dstInbox, commPath, msg, rec); verifyErr != nil {
+						// Existing inbox destination is incomplete, corrupt, or unreadable: preserve .committing intact!
+						return fmt.Errorf("recovering committing snapshot %s: existing inbox copy failed verification: %w", entry.Name(), verifyErr)
+					}
 					_ = os.RemoveAll(commPath)
 					commChanged = true
 				} else {
@@ -2538,6 +2542,69 @@ func (s *Storage) loadAcceptedRecords() error {
 		}
 	}
 	return nil
+}
+
+// verifyPublishedSnapshotMatches verifies that an already-present inbox snapshot directory matches
+// the accepted descriptor and contains every expected part file with exact length and SHA-256 content
+// before crash recovery is allowed to remove the intact .committing copy.
+func verifyPublishedSnapshotMatches(dstInbox, commPath string, commMsg *Message, rec AcceptedRecord) error {
+	inboxMsg, err := readMessageSnapshot(dstInbox)
+	if err != nil {
+		return fmt.Errorf("reading inbox snapshot: %w", err)
+	}
+	if inboxMsg.ScopedKey() != commMsg.ScopedKey() {
+		return fmt.Errorf("inbox scoped key mismatch")
+	}
+	if !strings.EqualFold(inboxMsg.DescriptorRef, rec.DescriptorRef) || !bytes.Equal(inboxMsg.DescriptorBytes, commMsg.DescriptorBytes) {
+		return fmt.Errorf("inbox descriptor does not match accepted descriptor_ref %s", rec.DescriptorRef)
+	}
+	for i, part := range inboxMsg.Descriptor.Parts {
+		inPartPath := filepath.Join(dstInbox, partsSubdirName, partFileName(i))
+		fi, err := os.Lstat(inPartPath)
+		if err != nil {
+			return fmt.Errorf("stat inbox part %d: %w", i, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("inbox part %d is not a regular file", i)
+		}
+		if fi.Size() != int64(part.ByteLength) {
+			return fmt.Errorf("inbox part %d size=%d != expected %d", i, fi.Size(), part.ByteLength)
+		}
+		gotSum, err := hashRegularFileSHA256(inPartPath)
+		if err != nil {
+			return fmt.Errorf("hashing inbox part %d: %w", i, err)
+		}
+		if part.SHA256 != nil {
+			if gotSum != *part.SHA256 {
+				return fmt.Errorf("inbox part %d sha256 mismatch", i)
+			}
+		} else {
+			commPartPath := filepath.Join(commPath, partsSubdirName, partFileName(i))
+			wantSum, err := hashRegularFileSHA256(commPartPath)
+			if err != nil {
+				return fmt.Errorf("hashing committing part %d for comparison: %w", i, err)
+			}
+			if gotSum != wantSum {
+				return fmt.Errorf("inbox part %d content differs from committing snapshot", i)
+			}
+		}
+	}
+	return nil
+}
+
+func hashRegularFileSHA256(path string) ([32]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return [32]byte{}, err
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
 }
 
 func (s *Storage) persistAcceptedRecordsWithCandidateLocked(candidateCanon string, candidate *AcceptedRecord) (bool, error) {

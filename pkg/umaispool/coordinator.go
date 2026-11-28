@@ -277,8 +277,7 @@ func (ac *AttemptCoordinator) SweepExpired() int {
 			ma.aborted = true
 			ma.commitErr = ErrRelayClosed
 			ma.closeDoneLocked()
-			delete(ac.byID, ma.attemptID)
-			delete(ac.byKey, ma.canonKey)
+			ac.unregisterLocked(ma)
 			expired = append(expired, ma)
 		}
 		ma.mu.Unlock()
@@ -291,6 +290,15 @@ func (ac *AttemptCoordinator) SweepExpired() int {
 		ac.expiredCount.Add(1)
 	}
 	return len(expired)
+}
+
+func (ac *AttemptCoordinator) unregisterLocked(ma *managedAttempt) {
+	if cur, ok := ac.byID[ma.attemptID]; ok && cur == ma {
+		delete(ac.byID, ma.attemptID)
+	}
+	if cur, ok := ac.byKey[ma.canonKey]; ok && cur == ma {
+		delete(ac.byKey, ma.canonKey)
+	}
 }
 
 func (ac *AttemptCoordinator) reclaimExpiredLeasesLocked(ma *managedAttempt, now time.Time) []uint64 {
@@ -313,6 +321,9 @@ func (ac *AttemptCoordinator) reclaimExpiredLeasesLocked(ma *managedAttempt, now
 			continue
 		}
 		delete(ma.leases, idx)
+		if g := ma.sessionGrants[ls.sessionID]; g != nil {
+			delete(g, idx)
+		}
 		if ma.orderedOwnerSess == ls.sessionID {
 			ma.orderedOwnerSess = 0
 		}
@@ -354,6 +365,13 @@ func (ac *AttemptCoordinator) AcquireOrJoinOffer(
 			existing.mu.Unlock()
 			ac.mu.Unlock()
 			return existing, nil, &res, nil
+		}
+		if existing.committing || existing.finalizerRunning {
+			// A finalizer is already committing this attempt: attach as an observer rather than opening a second attempt.
+			existing.admittedSessions[sessionID] = true
+			existing.mu.Unlock()
+			ac.mu.Unlock()
+			return existing, nil, nil, nil
 		}
 		if !existing.aborted && peerMaxChunkBytes >= existing.chunkSize {
 			existing.admittedSessions[sessionID] = true
@@ -412,7 +430,27 @@ func (ac *AttemptCoordinator) AcquireOrJoinOffer(
 	ac.mu.Lock()
 	if winner, raced := ac.byKey[canon]; raced {
 		winner.mu.Lock()
-		if !winner.aborted && winner.descRef == descRef && peerMaxChunkBytes >= winner.chunkSize {
+		if winner.descRef != descRef {
+			winner.mu.Unlock()
+			ac.mu.Unlock()
+			_ = sinkAtt.Abort()
+			return nil, nil, nil, ErrConflictingDuplicate
+		}
+		if winner.committed {
+			res := winner.commitRes
+			winner.mu.Unlock()
+			ac.mu.Unlock()
+			_ = sinkAtt.Abort()
+			return winner, nil, &res, nil
+		}
+		if winner.committing || winner.finalizerRunning {
+			winner.admittedSessions[sessionID] = true
+			winner.mu.Unlock()
+			ac.mu.Unlock()
+			_ = sinkAtt.Abort()
+			return winner, nil, nil, nil
+		}
+		if !winner.aborted && peerMaxChunkBytes >= winner.chunkSize {
 			winner.admittedSessions[sessionID] = true
 			g, ok, evict := ac.leaseNextWindowLocked(winner, sessionID, maxWindow, true)
 			winner.mu.Unlock()
@@ -438,6 +476,9 @@ func (ac *AttemptCoordinator) AcquireOrJoinOffer(
 func (ac *AttemptCoordinator) leaseNextWindowLocked(ma *managedAttempt, sessionID uint64, maxWindow uint64, isHandoverOrJoin bool) (RangeGrant, bool, []uint64) {
 	now := time.Now()
 	evict := ac.reclaimExpiredLeasesLocked(ma, now)
+	if ma.committing || ma.finalizerRunning || ma.committed || ma.aborted {
+		return RangeGrant{}, false, evict
+	}
 
 	if ma.totalChunks == 0 {
 		ma.lastActivity = now
@@ -749,21 +790,43 @@ func (ac *AttemptCoordinator) WriteAndAdvanceChunk(
 		return nil, false, nil, ErrRelayClosed
 	}
 
-	// Strictly verify that THIS session was granted this chunk index before reading body or touching sink!
+	// Strictly verify active lease ownership BEFORE reading body or touching sink!
+	// Per SPEC §8.4, an uncompleted chunk arriving after its lease expired (or without an active lease
+	// held by this session) MUST fail closed with ErrWireProtocol; a fresh GET is required.
+	// Healthy slow writers that already began streaming before expiry keep renewing via activeWriters.
+	now := time.Now()
+	alreadyDone := ma.hasBitLocked(ch.ChunkIndex)
 	ls, hasLease := ma.leases[ch.ChunkIndex]
-	ownsActiveLease := hasLease && ls.sessionID == sessionID
+	ownsLiveLease := hasLease && ls.sessionID == sessionID && now.Before(ls.expiresAt)
 	wasGranted := ma.wasGrantedToLocked(sessionID, ch.ChunkIndex)
-	if !ownsActiveLease && !wasGranted {
-		ma.mu.Unlock()
-		return nil, false, nil, fmt.Errorf("%w: session %d does not own grant for chunk %d", ErrWireProtocol, sessionID, ch.ChunkIndex)
+
+	if alreadyDone {
+		if !ownsLiveLease && !wasGranted {
+			ma.mu.Unlock()
+			return nil, false, nil, fmt.Errorf("%w: session %d does not own grant for chunk %d", ErrWireProtocol, sessionID, ch.ChunkIndex)
+		}
+	} else {
+		if !ownsLiveLease {
+			if hasLease && ls.sessionID == sessionID && !now.Before(ls.expiresAt) {
+				delete(ma.leases, ch.ChunkIndex)
+				if g := ma.sessionGrants[sessionID]; g != nil {
+					delete(g, ch.ChunkIndex)
+				}
+				if ma.orderedOwnerSess == sessionID {
+					ma.orderedOwnerSess = 0
+				}
+			}
+			ma.mu.Unlock()
+			return nil, false, nil, fmt.Errorf("%w: session %d does not hold an active non-expired lease for chunk %d", ErrWireProtocol, sessionID, ch.ChunkIndex)
+		}
 	}
 
-	// If another session legitimately reclaimed the expired lease, is actively writing this chunk,
-	// or the attempt is already finalizing/committing, drain late bytes safely without racing SinkAttempt.
+	// If another goroutine is actively writing this chunk or the attempt is already finalizing/committing,
+	// drain late bytes safely without racing SinkAttempt.
 	// If the chunk is already complete and idle (e.g. duplicate delivery before commit), pass through
 	// under activeWriters serialization so SinkAttempt can detect conflicting duplicate bytes.
 	_, otherWriting := ma.activeWriters[ch.ChunkIndex]
-	if (hasLease && ls.sessionID != sessionID) || otherWriting || ma.committing || ma.finalizerRunning {
+	if otherWriting || ma.committing || ma.finalizerRunning {
 		ma.mu.Unlock()
 		if _, dErr := io.CopyN(io.Discard, body, int64(expectedLen)); dErr != nil {
 			if errors.Is(dErr, io.EOF) {
@@ -791,10 +854,11 @@ func (ac *AttemptCoordinator) WriteAndAdvanceChunk(
 	}
 
 	// Claim active write ownership for this chunkIndex (preventing any second concurrent writer).
-	now := time.Now()
-	ma.leases[ch.ChunkIndex] = chunkLease{
-		sessionID: sessionID,
-		expiresAt: now.Add(ac.cfg.LeaseDuration),
+	if !alreadyDone {
+		ma.leases[ch.ChunkIndex] = chunkLease{
+			sessionID: sessionID,
+			expiresAt: now.Add(ac.cfg.LeaseDuration),
+		}
 	}
 	ma.activeWriters[ch.ChunkIndex] = sessionID
 	ma.writerLastProgress[ch.ChunkIndex] = now
@@ -896,13 +960,16 @@ func (ac *AttemptCoordinator) FinalizeCommit(ma *managedAttempt) (CommitResult, 
 		return res, err
 	}
 	if ac.cfg.RequireSignatures && !ma.sigVerified {
-		ma.aborted = true
-		ma.commitErr = ErrInvalidSignature
-		ma.closeDoneLocked()
 		ma.mu.Unlock()
 		ac.mu.Lock()
-		delete(ac.byID, ma.attemptID)
-		delete(ac.byKey, ma.canonKey)
+		ma.mu.Lock()
+		if !ma.committed && !ma.aborted {
+			ma.aborted = true
+			ma.commitErr = ErrInvalidSignature
+			ma.closeDoneLocked()
+			ac.unregisterLocked(ma)
+		}
+		ma.mu.Unlock()
 		ac.mu.Unlock()
 		_ = ma.sinkAttempt.Abort()
 		return CommitResult{}, ErrInvalidSignature
@@ -913,11 +980,9 @@ func (ac *AttemptCoordinator) FinalizeCommit(ma *managedAttempt) (CommitResult, 
 
 	res, err := ma.sinkAttempt.Commit()
 
+	// Hold attempt registered in byID/byKey until Commit finishes, then atomically record terminal state
+	// and unregister ONLY entries that still point to this exact attempt instance.
 	ac.mu.Lock()
-	delete(ac.byID, ma.attemptID)
-	delete(ac.byKey, ma.canonKey)
-	ac.mu.Unlock()
-
 	ma.mu.Lock()
 	ma.committing = false
 	ma.finalizerRunning = false
@@ -928,49 +993,45 @@ func (ac *AttemptCoordinator) FinalizeCommit(ma *managedAttempt) (CommitResult, 
 	} else {
 		ma.aborted = true
 		ma.commitErr = err
-		if !errors.Is(err, ErrAcceptanceUnknown) {
-			_ = ma.sinkAttempt.Abort()
-		}
 	}
 	ma.closeDoneLocked()
+	ac.unregisterLocked(ma)
 	ma.mu.Unlock()
+	ac.mu.Unlock()
+
+	if err != nil && !errors.Is(err, ErrAcceptanceUnknown) {
+		_ = ma.sinkAttempt.Abort()
+	}
 
 	return res, err
 }
 
 // AbortAttempt permanently aborts ma on non-retryable data/signature/conflict violations.
-// If FinalizeCommit is already running on ma, AbortAttempt defers to the active finalizer
-// so Commit() and close(doneCh) are never raced or doubled.
+// If FinalizeCommit is already running on ma, AbortAttempt leaves ma registered and defers to
+// the active finalizer so no re-offer can start a duplicate attempt while Commit is in flight.
 func (ac *AttemptCoordinator) AbortAttempt(ma *managedAttempt, reason error) {
 	ac.mu.Lock()
-	delete(ac.byID, ma.attemptID)
-	delete(ac.byKey, ma.canonKey)
-	ac.mu.Unlock()
-
 	ma.mu.Lock()
 	if ma.finalizerRunning || ma.committed || ma.aborted {
 		ma.mu.Unlock()
+		ac.mu.Unlock()
 		return
 	}
 	ma.aborted = true
 	ma.commitErr = reason
 	ma.closeDoneLocked()
+	ac.unregisterLocked(ma)
 	ma.mu.Unlock()
+	ac.mu.Unlock()
 	_ = ma.sinkAttempt.Abort()
 }
 
 // AbortAll aborts and cleans up all currently active uncommitted attempts (called on server shutdown).
+// Attempts whose finalizer is currently running stay registered until FinalizeCommit completes.
 func (ac *AttemptCoordinator) AbortAll() {
 	ac.mu.Lock()
-	all := make([]*managedAttempt, 0, len(ac.byID))
+	var toAbort []*managedAttempt
 	for _, ma := range ac.byID {
-		all = append(all, ma)
-	}
-	ac.byID = make(map[[16]byte]*managedAttempt)
-	ac.byKey = make(map[string]*managedAttempt)
-	ac.mu.Unlock()
-
-	for _, ma := range all {
 		ma.mu.Lock()
 		if ma.finalizerRunning || ma.committed || ma.aborted {
 			ma.mu.Unlock()
@@ -979,7 +1040,13 @@ func (ac *AttemptCoordinator) AbortAll() {
 		ma.aborted = true
 		ma.commitErr = ErrRelayClosed
 		ma.closeDoneLocked()
+		ac.unregisterLocked(ma)
 		ma.mu.Unlock()
+		toAbort = append(toAbort, ma)
+	}
+	ac.mu.Unlock()
+
+	for _, ma := range toAbort {
 		_ = ma.sinkAttempt.Abort()
 	}
 }

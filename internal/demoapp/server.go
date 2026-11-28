@@ -28,6 +28,7 @@ func init() {
 
 // OutboxRefusalInfo summarizes a peer's authenticated REFUSE outcome for a local outbox message.
 type OutboxRefusalInfo struct {
+	ExchangeScope  string  `json:"exchange_scope,omitempty"`
 	MessageID      string  `json:"message_id"`
 	DescriptorRef  string  `json:"descriptor_ref"`
 	Outcome        string  `json:"outcome"`
@@ -195,7 +196,7 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 				log.Printf("[%s] Accepted incoming message %s from %s", cfg.AppName, key.MessageID, key.SenderID)
 			},
 			OnRetired: func(key umaispool.ScopedKey, _ [32]byte) {
-				s.clearRefusal(key.MessageID)
+				s.clearRefusal(key)
 				log.Printf("[%s] Delivered & retired outbox message %s (ACK verified)", cfg.AppName, key.MessageID)
 			},
 		},
@@ -839,6 +840,7 @@ func (s *Server) recordRefusal(ev umaispool.RefusalEvent) {
 		permCopy = &v
 	}
 	info := OutboxRefusalInfo{
+		ExchangeScope:  ev.Key.ExchangeScope,
 		MessageID:      ev.Key.MessageID,
 		DescriptorRef:  fmt.Sprintf("%x", ev.DescriptorRef),
 		Outcome:        ev.Outcome.String(),
@@ -848,17 +850,19 @@ func (s *Server) recordRefusal(ev umaispool.RefusalEvent) {
 		Reason:         reason,
 		RefusedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
+	canon := ev.Key.CanonicalString()
 	s.refusalsMu.Lock()
-	s.refusals[ev.Key.MessageID] = info
+	s.refusals[canon] = info
 	s.refusalsMu.Unlock()
 
 	log.Printf("[%s] Peer %s REFUSED outbox message %s: %s (retry=%s)",
 		s.cfg.AppName, ev.Key.ReceiverID, ev.Key.MessageID, reason, ev.Retry)
 }
 
-func (s *Server) clearRefusal(msgID string) {
+func (s *Server) clearRefusal(key umaispool.ScopedKey) {
+	canon := key.CanonicalString()
 	s.refusalsMu.Lock()
-	delete(s.refusals, msgID)
+	delete(s.refusals, canon)
 	s.refusalsMu.Unlock()
 }
 
@@ -868,23 +872,25 @@ func (s *Server) handleListOutboxRefusals(w http.ResponseWriter, r *http.Request
 	scopeSet := s.authorizedScopesForSession(sessionID, sess)
 
 	outboxMsgs, _ := s.storage.ListOutbox()
-	allPresent := make(map[string]struct{}, len(outboxMsgs))
-	scopedPresent := make(map[string]struct{}, len(outboxMsgs))
+	allPresent := make(map[string]string, len(outboxMsgs))
+	scopedPresent := make(map[string]*umaispool.Message, len(outboxMsgs))
 	for _, m := range outboxMsgs {
-		allPresent[m.ID] = struct{}{}
+		canon := m.ScopedKey().CanonicalString()
+		allPresent[canon] = m.DescriptorRef
 		if _, ok := scopeSet[m.ExchangeScope]; ok {
-			scopedPresent[m.ID] = struct{}{}
+			scopedPresent[canon] = m
 		}
 	}
 	s.refusalsMu.Lock()
 	out := make(map[string]OutboxRefusalInfo)
-	for id, info := range s.refusals {
-		if _, ok := allPresent[id]; !ok {
-			delete(s.refusals, id)
+	for canon, info := range s.refusals {
+		curRef, ok := allPresent[canon]
+		if !ok || !strings.EqualFold(curRef, info.DescriptorRef) {
+			delete(s.refusals, canon)
 			continue
 		}
-		if _, ok := scopedPresent[id]; ok {
-			out[id] = info
+		if m, allowed := scopedPresent[canon]; allowed && strings.EqualFold(m.DescriptorRef, info.DescriptorRef) {
+			out[m.ID] = info
 		}
 	}
 	s.refusalsMu.Unlock()
@@ -925,7 +931,7 @@ func (s *Server) handleDeleteOutbox(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to remove outbox message"})
 		return
 	}
-	s.clearRefusal(cleanID)
+	s.clearRefusal(matched.ScopedKey())
 	log.Printf("[%s] Removed outbox message %s via local UI", s.cfg.AppName, cleanID)
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
