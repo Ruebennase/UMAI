@@ -43,11 +43,10 @@ func TestBlock2_A2_FullOutboundBuffer_TeardownDoesNotDeadlock(t *testing.T) {
 
 	// Queue a 512 KiB message on A — far larger than the 32 KiB outbound pipe buffer!
 	if _, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "deadlock-fill-001",
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "user:alice",
-		Payload:       umaispool.BytesPayload(bytes.Repeat([]byte("D"), 512*1024)),
+		ID:         "deadlock-fill-001",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		Payload:    umaispool.BytesPayload(bytes.Repeat([]byte("D"), 512*1024)),
 	}); err != nil {
 		t.Fatalf("CreateOutbox: %v", err)
 	}
@@ -64,7 +63,6 @@ func TestBlock2_A2_FullOutboundBuffer_TeardownDoesNotDeadlock(t *testing.T) {
 		Relay: &umaispool.RelayConfig{
 			MTLS:                   mtlsA,
 			FixedTLSRole:           umaispool.TLSRoleEmbedded,
-			ScopeResolver:          umaispool.SharedSubjectScopeResolver,
 			MaxRelayFrameBytes:     16 * 1024,
 			MaxBufferedBytesPerDir: 32 * 1024,
 			PollTimeout:            30 * time.Millisecond,
@@ -82,7 +80,6 @@ func TestBlock2_A2_FullOutboundBuffer_TeardownDoesNotDeadlock(t *testing.T) {
 		Relay: &umaispool.RelayConfig{
 			MTLS:                   mtlsB,
 			FixedTLSRole:           umaispool.TLSRoleHost,
-			ScopeResolver:          umaispool.SharedSubjectScopeResolver,
 			MaxRelayFrameBytes:     16 * 1024,
 			MaxBufferedBytesPerDir: 32 * 1024,
 			PollTimeout:            30 * time.Millisecond,
@@ -154,7 +151,6 @@ func TestBlock2_A2_IdleReaper_PerSubjectCap_And_LogoutRevocation(t *testing.T) {
 		Relay: &umaispool.RelayConfig{
 			MTLS:               mtlsA,
 			FixedTLSRole:       umaispool.TLSRoleEmbedded,
-			ScopeResolver:      umaispool.SharedSubjectScopeResolver,
 			MaxActivePaths:     10,
 			MaxPathsPerSubject: 2,
 			IdleTimeout:        150 * time.Millisecond,
@@ -262,19 +258,17 @@ func TestBlock2_A5_AppendOnlyNDJSONLedger_And_TornTailRecovery(t *testing.T) {
 	_ = st1.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-b",
 		PeerIdentity:  "app-a",
-		ExchangeScope: "ndjson",
 		PrivateKey:    privB,
 		PeerPublicKey: pubA,
 	})
 
-	acceptOne := func(id string) umaispool.ScopedKey {
+	acceptOne := func(id string) umaispool.MessageKey {
 		payload := []byte("payload-" + id)
 		sha := sha256.Sum256(payload)
 		desc := umaispool.Descriptor{
 			Version:           1,
 			SenderID:          "app-a",
 			ReceiverID:        "app-b",
-			ExchangeScope:     "ndjson",
 			MessageID:         id,
 			TotalContentBytes: uint64(len(payload)),
 			Parts:             []umaispool.PartDescriptor{{ByteLength: uint64(len(payload)), SHA256: &sha}},
@@ -284,7 +278,7 @@ func TestBlock2_A5_AppendOnlyNDJSONLedger_And_TornTailRecovery(t *testing.T) {
 		if _, err := st1.AcceptDescriptorMessage(raw, []io.Reader{bytes.NewReader(payload)}, sig); err != nil {
 			t.Fatalf("AcceptDescriptorMessage(%s): %v", id, err)
 		}
-		return desc.ScopedKey()
+		return desc.MessageKey()
 	}
 
 	k1 := acceptOne("ndjson-001")
@@ -313,7 +307,7 @@ func TestBlock2_A5_AppendOnlyNDJSONLedger_And_TornTailRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStorage after torn tail should recover cleanly, got: %v", err)
 	}
-	if !st2.IsAcceptedScoped(k1) || !st2.IsAcceptedScoped(k2) {
+	if !st2.IsAcceptedKey(k1) || !st2.IsAcceptedKey(k2) {
 		t.Fatalf("valid records before torn tail were lost")
 	}
 	rawAfterTrunc, _ := os.ReadFile(ledgerPath)
@@ -357,9 +351,8 @@ func TestBlock2_A6_RelayWrite_RejectsBadSeqBeforeReadingBody(t *testing.T) {
 			return umaispool.Principal{Subject: "alice", SessionKey: "s1"}, nil
 		},
 		Relay: &umaispool.RelayConfig{
-			MTLS:          mtlsA,
-			FixedTLSRole:  umaispool.TLSRoleEmbedded,
-			ScopeResolver: umaispool.SharedSubjectScopeResolver,
+			MTLS:         mtlsA,
+			FixedTLSRole: umaispool.TLSRoleEmbedded,
 		},
 	})
 	if err != nil {

@@ -242,6 +242,9 @@
           },
           true
         );
+        if (res.status === 410 || res.status === 404) {
+          return { accepted: false, closed: true };
+        }
         if (!res.ok) {
           const err = new Error('Relay write rejected (' + res.status + ')');
           err.status = res.status;

@@ -43,7 +43,7 @@ type Config struct {
 	FixedTLSRole       umaispool.TLSRole
 	TransferLimits     umaispool.TransferLimits
 	RelayOnlySubjects  map[string]bool
-	ScopeResolver      umaispool.ScopeResolverFunc
+	OfferPolicy        umaispool.OfferPolicyFunc
 	AdmissionPolicy    umaispool.AdmissionPolicyFunc
 	OutboxScanInterval time.Duration
 	RelayPollTimeout   time.Duration

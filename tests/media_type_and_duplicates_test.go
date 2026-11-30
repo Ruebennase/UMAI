@@ -100,9 +100,6 @@ func TestMediaTypeValidation_Signing_And_SandboxedDownload(t *testing.T) {
 		Storage:              storeRecv,
 		RoutePrefix:          "/api",
 		AllowedServerOrigins: []string{"https://receiver.example.org"},
-		AppScopeResolver: func(_ umaispool.Principal, _ string) ([]string, error) {
-			return []string{umaispool.DefaultExchangeScope}, nil
-		},
 		Authorizer: func(_ *http.Request, _ umaispool.Operation) (umaispool.Principal, error) {
 			return umaispool.Principal{Subject: "tester"}, nil
 		},
@@ -200,11 +197,11 @@ func TestDuplicateContentVerification_Ordinary_PendingCommit_And_DeletedInbox(t 
 	msgID := "dup-check-1"
 	origPrin := []byte(`{"version":1}`)
 	origBytes := []byte("authentic-contract-v1")
-	_, origSig := signTestDescriptor(t, privSender, "send-app", "recv-app", umaispool.DefaultExchangeScope, msgID, origPrin, "", "contract.pdf", origBytes, "application/pdf")
+	_, origSig := signTestDescriptor(t, privSender, "send-app", "recv-app", msgID, origPrin, "", "contract.pdf", origBytes, "application/pdf")
 
 	conflictPrin := []byte(`{"version":2}`)
 	conflictBytes := []byte("conflicting-contract-v2")
-	_, conflictSig := signTestDescriptor(t, privSender, "send-app", "recv-app", umaispool.DefaultExchangeScope, msgID, conflictPrin, "", "contract.pdf", conflictBytes, "application/pdf")
+	_, conflictSig := signTestDescriptor(t, privSender, "send-app", "recv-app", msgID, conflictPrin, "", "contract.pdf", conflictBytes, "application/pdf")
 
 	// Phase 1: Pending Commit Duplicate Verification
 	store.SetSyncDirForTesting(func(dirPath string) error {

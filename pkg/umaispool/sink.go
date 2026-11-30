@@ -55,20 +55,23 @@ func (c OutcomeCode) String() string {
 	}
 }
 
-// RetryClass classifies whether a refusal or failure is permanent or retryable after backoff.
+// RetryClass classifies whether a refusal is permanent, deferred to another session, or retryable after N seconds.
 type RetryClass uint8
 
 const (
 	RetryNever        RetryClass = 1
-	RetryAfterBackoff RetryClass = 2
+	RetryOtherSession RetryClass = 2
+	RetryAfter        RetryClass = 3
 )
 
 func (r RetryClass) String() string {
 	switch r {
 	case RetryNever:
 		return "NEVER"
-	case RetryAfterBackoff:
-		return "BACKOFF"
+	case RetryOtherSession:
+		return "OTHER_SESSION"
+	case RetryAfter:
+		return "AFTER"
 	default:
 		return fmt.Sprintf("RETRY_%d", uint8(r))
 	}
@@ -78,10 +81,22 @@ func (r RetryClass) String() string {
 func DefaultRetryClass(code OutcomeCode) RetryClass {
 	switch code {
 	case OutcomeQuotaUnavailable, OutcomeAttemptExpired, OutcomeStorageFailure, OutcomeAcceptanceUnknown:
-		return RetryAfterBackoff
+		return RetryAfter
 	default:
 		return RetryNever
 	}
+}
+
+// DefaultRefusalRetry returns the normative default (RetryClass, retryAfterSecondsOrNil) for built-in refusals.
+// Transient outcomes (attempt busy, quota unavailable, expired attempt, storage/durability faults) default to
+// RetryAfter with DefaultTransientRetrySeconds (5 s) so a live session recovers automatically without reconnecting.
+func DefaultRefusalRetry(code OutcomeCode) (RetryClass, *uint64) {
+	rc := DefaultRetryClass(code)
+	if rc == RetryAfter {
+		secs := DefaultTransientRetrySeconds
+		return RetryAfter, &secs
+	}
+	return RetryNever, nil
 }
 
 var (
@@ -106,6 +121,7 @@ func ClassifyOutcome(err error) OutcomeCode {
 		return OutcomeLimitExceeded
 	case errors.Is(err, ErrInvalidDescriptor),
 		errors.Is(err, ErrUnsupportedDescVersion),
+		errors.Is(err, ErrInvalidAppData),
 		errors.Is(err, ErrDigestMismatch),
 		errors.Is(err, ErrLengthMismatch),
 		errors.Is(err, ErrInvalidSignature),
@@ -113,7 +129,6 @@ func ClassifyOutcome(err error) OutcomeCode {
 		errors.Is(err, ErrInvalidMediaType),
 		errors.Is(err, ErrInvalidPartName),
 		errors.Is(err, ErrInvalidID),
-		errors.Is(err, ErrInvalidScope),
 		errors.Is(err, ErrTraversal),
 		errors.Is(err, ErrDuplicateAttachment):
 		return OutcomeInvalidData
@@ -176,13 +191,13 @@ func (l TransferLimits) Normalize() TransferLimits {
 
 // AdmissionResult holds either the admitted chunk layout or a typed refusal detail.
 type AdmissionResult struct {
-	Admitted           bool
-	WorkingChunkBytes  uint64
-	RequiredChunks     uint64
-	Outcome            OutcomeCode
-	Retry              RetryClass
-	LimitName          string
-	PermittedValue     *uint64
+	Admitted          bool
+	WorkingChunkBytes uint64
+	RequiredChunks    uint64
+	Outcome           OutcomeCode
+	Retry             RetryClass
+	LimitName         string
+	PermittedValue    *uint64
 }
 
 // AdmitTransfer evaluates whether a Descriptor with totalContentBytes L fits within
@@ -283,6 +298,140 @@ func minUint64(a, b uint64) uint64 {
 }
 
 // -----------------------------------------------------------------------------
+// Carriage Gates & Typed Decisions
+// -----------------------------------------------------------------------------
+
+// OfferFacts carries the UMAI-validated descriptor facts passed to OfferPolicy and AdmissionPolicy.
+// It deliberately omits sender wall-clock timestamps; applications that care about creation times
+// encode them inside descriptor.appData.
+type OfferFacts struct {
+	Key        MessageKey
+	Ref        [32]byte
+	TotalBytes uint64
+	Parts      int
+}
+
+func clampRetryAfterDuration(d time.Duration) time.Duration {
+	const minD = 1 * time.Second
+	const maxD = 24 * time.Hour
+	if d < minD {
+		return minD
+	}
+	if d > maxD {
+		return maxD
+	}
+	return d
+}
+
+func durationToWireRetrySeconds(d time.Duration) uint64 {
+	clamped := clampRetryAfterDuration(d)
+	secs := uint64((clamped + time.Second - 1) / time.Second)
+	if secs < MinRetryAfterSeconds {
+		return MinRetryAfterSeconds
+	}
+	if secs > MaxRetryAfterSeconds {
+		return MaxRetryAfterSeconds
+	}
+	return secs
+}
+
+type offerDecisionKind uint8
+
+const (
+	offerKindCarry offerDecisionKind = iota
+	offerKindNotThisSession
+	offerKindRetryAfter
+)
+
+// OfferDecision is the sender-side gate decision returned by OfferPolicyFunc.
+// Distinct from AdmissionDecision so a sender gate cannot return receiver-only Refuse.
+// The zero value is OfferCarry().
+type OfferDecision struct {
+	kind       offerDecisionKind
+	retryAfter time.Duration
+}
+
+// OfferCarry instructs the sender to offer the message now.
+func OfferCarry() OfferDecision {
+	return OfferDecision{kind: offerKindCarry}
+}
+
+// OfferNotThisSession skips offering the message for the remainder of this live session;
+// other or later sessions may still carry it.
+func OfferNotThisSession() OfferDecision {
+	return OfferDecision{kind: offerKindNotThisSession}
+}
+
+// OfferRetryAfter skips offering the message now and asks OfferPolicy again on this session after d
+// (clamped to [1 s, 24 h]).
+func OfferRetryAfter(d time.Duration) OfferDecision {
+	return OfferDecision{kind: offerKindRetryAfter, retryAfter: clampRetryAfterDuration(d)}
+}
+
+type admissionDecisionKind uint8
+
+const (
+	admissionKindCarry admissionDecisionKind = iota
+	admissionKindNotThisSession
+	admissionKindRetryAfter
+	admissionKindRefuse
+)
+
+// AdmissionDecision is the receiver-side gate decision returned by AdmissionPolicyFunc.
+// The zero value is AdmissionCarry().
+type AdmissionDecision struct {
+	kind       admissionDecisionKind
+	retryAfter time.Duration
+	outcome    OutcomeCode
+}
+
+// AdmissionCarry admits the offered message (subject to negotiated size/staging limits and signature verification).
+func AdmissionCarry() AdmissionDecision {
+	return AdmissionDecision{kind: admissionKindCarry}
+}
+
+// AdmissionNotThisSession sends REFUSE{RetryOtherSession} so the sender skips this message for the
+// rest of this live session while allowing other or later sessions to carry it.
+func AdmissionNotThisSession() AdmissionDecision {
+	return AdmissionDecision{kind: admissionKindNotThisSession}
+}
+
+// AdmissionRetryAfter sends REFUSE{RetryAfter, retryAfterSeconds} (clamped to [1 s, 24 h]) without
+// keeping receiver-side timer state; the sender re-offers after the deadline and consults both gates afresh.
+func AdmissionRetryAfter(d time.Duration) AdmissionDecision {
+	return AdmissionDecision{kind: admissionKindRetryAfter, retryAfter: clampRetryAfterDuration(d)}
+}
+
+// AdmissionRefuse permanently refuses the offered message with code (defaulting OutcomeOK to OutcomePolicyRefused).
+func AdmissionRefuse(code OutcomeCode) AdmissionDecision {
+	if code == OutcomeOK {
+		code = OutcomePolicyRefused
+	}
+	return AdmissionDecision{kind: admissionKindRefuse, outcome: code}
+}
+
+// OfferPolicyFunc decides on the sender before each OFFER whether to carry a message on this session.
+// A nil OfferPolicyFunc means OfferCarry.
+type OfferPolicyFunc func(local Principal, peerHelloAppData []byte, f OfferFacts, msgAppData []byte) OfferDecision
+
+// AdmissionPolicyFunc decides on the receiver before issuing GET whether to admit an offered descriptor.
+// At OFFER time, peerHelloAppData and msgAppData are authenticated by mTLS 1.3; SIG-V2 is verified at PUT.
+// A nil AdmissionPolicyFunc means AdmissionCarry.
+type AdmissionPolicyFunc func(local Principal, peerHelloAppData []byte, f OfferFacts, msgAppData []byte) AdmissionDecision
+
+// RefusalEvent reports a peer's or local admission refusal to callers / UI hooks.
+type RefusalEvent struct {
+	Key               MessageKey
+	DescriptorRef     [32]byte
+	AttemptID         *[16]byte
+	Outcome           OutcomeCode
+	Retry             RetryClass
+	RetryAfterSeconds *uint64
+	LimitName         string
+	PermittedValue    *uint64
+}
+
+// -----------------------------------------------------------------------------
 // Uniform Source & Sink Behavioural Interfaces
 // -----------------------------------------------------------------------------
 
@@ -293,7 +442,7 @@ type SourceCapabilities struct {
 
 // OfferedMessage represents an eligible immutable outbox descriptor returned by MessageSource.
 type OfferedMessage struct {
-	Key             ScopedKey
+	Key             MessageKey
 	Descriptor      Descriptor
 	DescriptorBytes []byte
 	DescriptorRef   [32]byte
@@ -303,8 +452,8 @@ type OfferedMessage struct {
 // MessageSource is the behavioural contract for publishing/serving outgoing UMAI messages.
 type MessageSource interface {
 	SourceCapabilities() SourceCapabilities
-	ListEligible(allowedScopes []string, cursor string, maxCount int, maxBytes int) (items []OfferedMessage, nextCursor string, err error)
-	StreamRange(key ScopedKey, expectedRef [32]byte, offset uint64, length uint64, w io.Writer) error
+	ListEligible(cursor string, maxCount int, maxBytes int) (items []OfferedMessage, nextCursor string, err error)
+	StreamRange(key MessageKey, expectedRef [32]byte, offset uint64, length uint64, w io.Writer) error
 	Retire(ack AckConfirmation) error
 }
 
@@ -337,33 +486,8 @@ type SinkAttempt interface {
 // MessageSink is the uniform receiver contract shared by Storage (filesystem spool) and custom application sinks.
 type MessageSink interface {
 	SinkCapabilities() SinkCapabilities
-	LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupResult, error)
+	LookupAcceptance(keys []MessageKey) (map[MessageKey]LookupResult, error)
 	BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, sigHex string) (SinkAttempt, error)
-}
-
-// AdmissionPolicyDecision expresses an application-level pre-transfer admission decision.
-// When Admit is false, setting Retry to RetryAfterBackoff instructs the peer's current session
-// to stop re-offering this descriptor while allowing a later or different session to retry it.
-type AdmissionPolicyDecision struct {
-	Admit           bool
-	Outcome         OutcomeCode
-	Retry           RetryClass // Optional; defaults to DefaultRetryClass(Outcome) when 0
-	MaxMessageBytes uint64     // Optional tighter ceiling (> 0)
-}
-
-// AdmissionPolicyFunc allows an endpoint's owner to inspect the local session Principal and offered
-// Descriptor before admitting body bytes (e.g. time-of-day caps, per-user filters, or temporary deferrals).
-type AdmissionPolicyFunc func(principal Principal, desc Descriptor, descRef [32]byte) AdmissionPolicyDecision
-
-// RefusalEvent reports a peer's or local admission refusal to callers / UI hooks.
-type RefusalEvent struct {
-	Key            ScopedKey
-	DescriptorRef  [32]byte
-	AttemptID      *[16]byte
-	Outcome        OutcomeCode
-	Retry          RetryClass
-	LimitName      string
-	PermittedValue *uint64
 }
 
 // -----------------------------------------------------------------------------
@@ -379,7 +503,7 @@ type DeliveredPart struct {
 
 // DeliveredMessage holds a complete committed message in MemorySink.
 type DeliveredMessage struct {
-	Key           ScopedKey
+	Key           MessageKey
 	Descriptor    Descriptor
 	DescriptorRef [32]byte
 	AcceptedAt    time.Time
@@ -397,7 +521,7 @@ type MemorySinkConfig struct {
 	AdditionalPeerPublicKeys []ed25519.PublicKey // Optional extra peer public keys during Ed25519 rotation
 	MaxActiveAttempts        int
 	MaxStagingBytes          uint64
-	CommitFaultFn            func(key ScopedKey) error // Optional fault-injection hook returning e.g. ErrAcceptanceUnknown
+	CommitFaultFn            func(key MessageKey) error // Optional fault-injection hook returning e.g. ErrAcceptanceUnknown
 }
 
 func (c MemorySinkConfig) allPeerPublicKeys() []ed25519.PublicKey {
@@ -446,14 +570,14 @@ func (m *MemorySink) SinkCapabilities() SinkCapabilities {
 }
 
 // SetCommitFaultForTesting sets or clears an optional fault hook invoked during Commit().
-func (m *MemorySink) SetCommitFaultForTesting(fn func(key ScopedKey) error) {
+func (m *MemorySink) SetCommitFaultForTesting(fn func(key MessageKey) error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cfg.CommitFaultFn = fn
 }
 
 // GetMessage retrieves a committed message body if still retained (not deleted by application).
-func (m *MemorySink) GetMessage(key ScopedKey) (DeliveredMessage, bool) {
+func (m *MemorySink) GetMessage(key MessageKey) (DeliveredMessage, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	msg, ok := m.messages[key.CanonicalString()]
@@ -461,7 +585,7 @@ func (m *MemorySink) GetMessage(key ScopedKey) (DeliveredMessage, bool) {
 }
 
 // DeleteMessageContent discards the stored payload/attachments while keeping acceptance history intact for Rule 5.
-func (m *MemorySink) DeleteMessageContent(key ScopedKey) bool {
+func (m *MemorySink) DeleteMessageContent(key MessageKey) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	canon := key.CanonicalString()
@@ -472,14 +596,14 @@ func (m *MemorySink) DeleteMessageContent(key ScopedKey) bool {
 	return true
 }
 
-// AcceptedCount returns the number of durably accepted ScopedKeys.
+// AcceptedCount returns the number of durably accepted MessageKeys.
 func (m *MemorySink) AcceptedCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.accepted)
 }
 
-func (m *MemorySink) LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupResult, error) {
+func (m *MemorySink) LookupAcceptance(keys []MessageKey) (map[MessageKey]LookupResult, error) {
 	if len(keys) > MaxBatchIDs {
 		return nil, ErrTooManyIDs
 	}
@@ -503,7 +627,6 @@ func (m *MemorySink) LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupRes
 			m.accepted[canon] = AcceptedRecord{
 				SenderID:      k.SenderID,
 				ReceiverID:    k.ReceiverID,
-				ExchangeScope: k.ExchangeScope,
 				MessageID:     k.MessageID,
 				DescriptorRef: hex.EncodeToString(pending.DescriptorRef[:]),
 				AcceptedAt:    pending.AcceptedAt,
@@ -514,7 +637,7 @@ func (m *MemorySink) LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupRes
 		}
 	}
 
-	res := make(map[ScopedKey]LookupResult, len(keys))
+	res := make(map[MessageKey]LookupResult, len(keys))
 	for _, k := range keys {
 		rec, ok := m.accepted[k.CanonicalString()]
 		if !ok {
@@ -593,18 +716,18 @@ func (m *MemorySink) BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte,
 }
 
 type memorySinkAttempt struct {
-	mu          sync.Mutex
-	sink        *MemorySink
-	attemptID   [16]byte
-	desc        Descriptor
-	descBytes   []byte
-	descRef     [32]byte
-	chunkSize   uint64
-	totalChunks uint64
+	mu           sync.Mutex
+	sink         *MemorySink
+	attemptID    [16]byte
+	desc         Descriptor
+	descBytes    []byte
+	descRef      [32]byte
+	chunkSize    uint64
+	totalChunks  uint64
 	nextExpected uint64
-	buf         []byte
-	received    []bool
-	released    bool
+	buf          []byte
+	received     []bool
+	released     bool
 }
 
 func (a *memorySinkAttempt) AttemptID() [16]byte     { return a.attemptID }
@@ -713,7 +836,7 @@ func (a *memorySinkAttempt) Commit() (CommitResult, error) {
 			sum := sha256.Sum256(slice)
 			if sum != *p.SHA256 {
 				a.mu.Unlock()
-				a.Abort()
+				_ = a.Abort()
 				return CommitResult{}, ErrDigestMismatch
 			}
 		}
@@ -733,7 +856,7 @@ func (a *memorySinkAttempt) Commit() (CommitResult, error) {
 	a.mu.Unlock()
 	defer a.releaseQuotaOnce()
 
-	key := a.desc.ScopedKey()
+	key := a.desc.MessageKey()
 	canon := key.CanonicalString()
 	refHex := hex.EncodeToString(a.descRef[:])
 
@@ -761,7 +884,6 @@ func (a *memorySinkAttempt) Commit() (CommitResult, error) {
 		a.sink.accepted[canon] = AcceptedRecord{
 			SenderID:      key.SenderID,
 			ReceiverID:    key.ReceiverID,
-			ExchangeScope: key.ExchangeScope,
 			MessageID:     key.MessageID,
 			DescriptorRef: refHex,
 			AcceptedAt:    pending.AcceptedAt,
@@ -803,7 +925,6 @@ func (a *memorySinkAttempt) Commit() (CommitResult, error) {
 	a.sink.accepted[canon] = AcceptedRecord{
 		SenderID:      key.SenderID,
 		ReceiverID:    key.ReceiverID,
-		ExchangeScope: key.ExchangeScope,
 		MessageID:     key.MessageID,
 		DescriptorRef: refHex,
 		AcceptedAt:    now,

@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -16,15 +17,12 @@ import (
 
 // -----------------------------------------------------------------------------
 // Block 1 Regression Tests:
-//   1. Fail-closed defaults (missing ScopeResolver, empty AllowedScopes, missing AppScopeResolver)
-//   2. Blind-Courier ("*") across independent usernames + temporary session deferral (RetryAfterBackoff)
+//   1. Fail-closed bounds & Authorizer operation gating (257-byte appData rejected, OpOutboxList / OpOutboxRead / OpInboxRead)
+//   2. Cross-username carriage across independent orgs + session-level NotThisSession deferral
 //   3. Ed25519 multi-key rotation end-to-end across Endpoint sync (UMAI-SIG-V2 + UMAI-ACK-V2)
 // -----------------------------------------------------------------------------
 
-func TestBlock1_FailClosedDefaults_ScopeResolver_EndpointScopes_And_AppFilter(t *testing.T) {
-	fx := loadTLSFixtures(t)
-	mtlsA, _ := umaispool.ParseMTLSConfigFromPEM("app-a", "app-b", []byte(fx.Endpoints["app-a"].CertPEM), []byte(fx.Endpoints["app-a"].KeyPEM), []byte(fx.CACertPEM))
-
+func TestBlock1_AppDataBounds_And_AuthorizerOperationGating(t *testing.T) {
 	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
 	pubB, _, _ := ed25519.GenerateKey(rand.Reader)
 	st, _ := umaispool.NewStorage(t.TempDir(), 16<<20)
@@ -34,61 +32,71 @@ func TestBlock1_FailClosedDefaults_ScopeResolver_EndpointScopes_And_AppFilter(t 
 		PrivateKey:    privA,
 		PeerPublicKey: pubB,
 	})
-	_, _ = st.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "fc-msg-001",
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "user:alice",
-		Payload:       umaispool.BytesPayload([]byte("secret-payload")),
-	})
 
-	// 1. RelayConfig without explicit ScopeResolver MUST fail closed with ErrMissingScopeResolver!
-	_, err := umaispool.NewHandler(umaispool.HandlerConfig{
-		Storage: st,
-		Authorizer: func(_ *http.Request, _ umaispool.Operation) (umaispool.Principal, error) {
-			return umaispool.Principal{Subject: "alice", SessionKey: "s1"}, nil
-		},
-		Relay: &umaispool.RelayConfig{
-			MTLS:         mtlsA,
-			FixedTLSRole: umaispool.TLSRoleEmbedded,
-		},
-	})
-	if !errors.Is(err, umaispool.ErrMissingScopeResolver) {
-		t.Fatalf("expected ErrMissingScopeResolver when RelayConfig.ScopeResolver is nil, got %v", err)
+	// 1. Outbox creation with >256 bytes of AppData MUST fail closed with ErrInvalidAppData!
+	if _, err := st.CreateOutbox(umaispool.OutboxRequest{
+		ID:         "fc-msg-bad-appdata",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		AppData:    bytes.Repeat([]byte{0x42}, umaispool.MaxAppDataBytes+1),
+		Payload:    umaispool.BytesPayload([]byte("secret-payload")),
+	}); !errors.Is(err, umaispool.ErrInvalidAppData) {
+		t.Fatalf("expected ErrInvalidAppData on 257-byte OutboxRequest.AppData, got %v", err)
 	}
 
-	// 2. NewEndpoint with empty AllowedScopes MUST fail closed with ErrInvalidScope!
-	_, err = umaispool.NewEndpoint(umaispool.EndpointConfig{
+	// 2. NewEndpoint with >256 bytes of HelloAppData MUST fail closed with ErrInvalidAppData!
+	if _, err := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity:        "app-a",
 		PeerIdentity:         "app-b",
-		AllowedScopes:        nil,
+		HelloAppData:         bytes.Repeat([]byte{0x11}, umaispool.MaxAppDataBytes+1),
 		Source:               st,
 		PeerSigningPublicKey: pubA,
-	})
-	if !errors.Is(err, umaispool.ErrInvalidScope) {
-		t.Fatalf("expected ErrInvalidScope when EndpointConfig.AllowedScopes is empty, got %v", err)
+	}); !errors.Is(err, umaispool.ErrInvalidAppData) {
+		t.Fatalf("expected ErrInvalidAppData on 257-byte EndpointConfig.HelloAppData, got %v", err)
 	}
 
-	// 3. Handler without Relay, AllowedScopes, or AppScopeResolver MUST fail closed (403) on /api/outbox!
-	hNoScopes, err := umaispool.NewHandler(umaispool.HandlerConfig{
+	_, _ = st.CreateOutbox(umaispool.OutboxRequest{
+		ID:         "fc-msg-001",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		AppData:    []byte("dept:finance"),
+		Payload:    umaispool.BytesPayload([]byte("secret-payload")),
+	})
+
+	// 3. Spool read routes are governed strictly by Authorizer operations (OpOutboxList, OpOutboxRead, OpInboxRead).
+	hGated, err := umaispool.NewHandler(umaispool.HandlerConfig{
 		Storage:     st,
 		RoutePrefix: "/api",
-		Authorizer: func(_ *http.Request, _ umaispool.Operation) (umaispool.Principal, error) {
-			return umaispool.Principal{Subject: "alice", SessionKey: "s1"}, nil
+		Authorizer: func(r *http.Request, op umaispool.Operation) (umaispool.Principal, error) {
+			role := r.Header.Get("X-Role")
+			if role != "auditor" && (op == umaispool.OpOutboxList || op == umaispool.OpOutboxRead || op == umaispool.OpInboxRead) {
+				return umaispool.Principal{}, umaispool.ErrForbidden
+			}
+			return umaispool.Principal{Subject: role, SessionKey: "s-" + role}, nil
 		},
 	})
 	if err != nil {
-		t.Fatalf("NewHandler without relay: %v", err)
+		t.Fatalf("NewHandler: %v", err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/outbox", nil)
-	rec := httptest.NewRecorder()
-	hNoScopes.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden when Handler has no scope filter configured, got %d (%s)", rec.Code, rec.Body.String())
+
+	reqDenied := httptest.NewRequest(http.MethodGet, "/api/outbox", nil)
+	reqDenied.Header.Set("X-Role", "courier")
+	recDenied := httptest.NewRecorder()
+	hGated.ServeHTTP(recDenied, reqDenied)
+	if recDenied.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden when Authorizer denies OpOutboxList, got %d (%s)", recDenied.Code, recDenied.Body.String())
+	}
+
+	reqAllowed := httptest.NewRequest(http.MethodGet, "/api/outbox", nil)
+	reqAllowed.Header.Set("X-Role", "auditor")
+	recAllowed := httptest.NewRecorder()
+	hGated.ServeHTTP(recAllowed, reqAllowed)
+	if recAllowed.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK when Authorizer permits OpOutboxList, got %d (%s)", recAllowed.Code, recAllowed.Body.String())
 	}
 }
 
-func TestBlock1_BlindCourier_CrossUsername_And_TemporarySessionDeferral(t *testing.T) {
+func TestBlock1_CrossUsername_CarriageGates_And_NotThisSessionDeferral(t *testing.T) {
 	fx := loadTLSFixtures(t)
 	mtlsA, _ := umaispool.ParseMTLSConfigFromPEM("app-a", "app-b", []byte(fx.Endpoints["app-a"].CertPEM), []byte(fx.Endpoints["app-a"].KeyPEM), []byte(fx.CACertPEM))
 	mtlsB, _ := umaispool.ParseMTLSConfigFromPEM("app-b", "app-a", []byte(fx.Endpoints["app-b"].CertPEM), []byte(fx.Endpoints["app-b"].KeyPEM), []byte(fx.CACertPEM))
@@ -101,23 +109,23 @@ func TestBlock1_BlindCourier_CrossUsername_And_TemporarySessionDeferral(t *testi
 	storeB, _ := umaispool.NewStorage(t.TempDir(), 16<<20)
 	_ = storeB.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: "app-b", PeerIdentity: "app-a", PrivateKey: privB, PeerPublicKey: pubA})
 
-	// Two messages queued on Org A under distinct application-defined scopes
+	// Two messages queued on Org A carrying opaque application-defined appData bytes
 	msgImmediate, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "bc-immediate-001",
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "group:fools",
-		Payload:       umaispool.BytesPayload([]byte("deliver-now-for-group-fools")),
+		ID:         "bc-immediate-001",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		AppData:    []byte("group:fools"),
+		Payload:    umaispool.BytesPayload([]byte("deliver-now-for-group-fools")),
 	})
 	if err != nil {
 		t.Fatalf("CreateOutbox immediate: %v", err)
 	}
 	msgDeferred, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "bc-deferred-002",
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "batch:night-window",
-		Payload:       umaispool.BytesPayload([]byte("defer-in-session-1-deliver-in-session-2")),
+		ID:         "bc-deferred-002",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		AppData:    []byte("batch:night-window"),
+		Payload:    umaispool.BytesPayload([]byte("defer-in-session-1-deliver-in-session-2")),
 	})
 	if err != nil {
 		t.Fatalf("CreateOutbox deferred: %v", err)
@@ -131,11 +139,14 @@ func TestBlock1_BlindCourier_CrossUsername_And_TemporarySessionDeferral(t *testi
 		if u == "" {
 			return umaispool.Principal{}, umaispool.ErrUnauthorized
 		}
-		return umaispool.Principal{Subject: u, SessionKey: "sess-" + u}, nil
+		return umaispool.Principal{
+			Subject:      u,
+			SessionKey:   "sess-" + u,
+			Context:      map[string]string{"localUser": u},
+			HelloAppData: []byte("hello:" + u),
+		}, nil
 	}
 
-	// Org A uses BlindCourierScopeResolver ("*"); Org B ALSO uses BlindCourierScopeResolver ("*")
-	// plus an AdmissionPolicy that temporarily defers "batch:night-window" until allowBatch is true.
 	hA, err := umaispool.NewHandler(umaispool.HandlerConfig{
 		Storage:     storeA,
 		RoutePrefix: "/umai",
@@ -143,7 +154,6 @@ func TestBlock1_BlindCourier_CrossUsername_And_TemporarySessionDeferral(t *testi
 		Relay: &umaispool.RelayConfig{
 			MTLS:               mtlsA,
 			FixedTLSRole:       umaispool.TLSRoleEmbedded,
-			ScopeResolver:      umaispool.BlindCourierScopeResolver,
 			OutboxScanInterval: 30 * time.Millisecond,
 			PollTimeout:        30 * time.Millisecond,
 		},
@@ -154,6 +164,7 @@ func TestBlock1_BlindCourier_CrossUsername_And_TemporarySessionDeferral(t *testi
 	t.Cleanup(func() { _ = hA.Close() })
 
 	var sawPrincipal atomic.Value
+	var sawPeerHello atomic.Value
 	hB, err := umaispool.NewHandler(umaispool.HandlerConfig{
 		Storage:     storeB,
 		RoutePrefix: "/umai",
@@ -161,20 +172,16 @@ func TestBlock1_BlindCourier_CrossUsername_And_TemporarySessionDeferral(t *testi
 		Relay: &umaispool.RelayConfig{
 			MTLS:               mtlsB,
 			FixedTLSRole:       umaispool.TLSRoleHost,
-			ScopeResolver:      umaispool.BlindCourierScopeResolver,
 			OutboxScanInterval: 30 * time.Millisecond,
 			PollTimeout:        30 * time.Millisecond,
-			AdmissionPolicy: func(p umaispool.Principal, desc umaispool.Descriptor, _ [32]byte) umaispool.AdmissionPolicyDecision {
-				sawPrincipal.Store(p.Subject)
-				if desc.ExchangeScope == "batch:night-window" && !allowBatch.Load() {
+			AdmissionPolicy: func(local umaispool.Principal, peerHelloAppData []byte, _ umaispool.OfferFacts, msgAppData []byte) umaispool.AdmissionDecision {
+				sawPrincipal.Store(local.Subject)
+				sawPeerHello.Store(string(peerHelloAppData))
+				if bytes.Equal(msgAppData, []byte("batch:night-window")) && !allowBatch.Load() {
 					deferredPolicyHits.Add(1)
-					return umaispool.AdmissionPolicyDecision{
-						Admit:   false,
-						Outcome: umaispool.OutcomePolicyRefused,
-						Retry:   umaispool.RetryAfterBackoff,
-					}
+					return umaispool.AdmissionNotThisSession()
 				}
-				return umaispool.AdmissionPolicyDecision{Admit: true}
+				return umaispool.AdmissionCarry()
 			},
 		},
 	})
@@ -186,17 +193,19 @@ func TestBlock1_BlindCourier_CrossUsername_And_TemporarySessionDeferral(t *testi
 	// Session 1: User is logged in as "marcy" on Org A and "mprintz" on Org B (completely different usernames!).
 	// Expect:
 	//   - msgImmediate ("group:fools") is delivered and retired immediately!
-	//   - msgDeferred ("batch:night-window") is refused ONCE with RetryAfterBackoff and muted for the rest of Session 1!
+	//   - msgDeferred ("batch:night-window") is refused ONCE with RetryOtherSession and muted for the rest of Session 1!
 	hdrA := map[string]string{"X-User": "marcy"}
 	hdrB := map[string]string{"X-User": "mprintz"}
 	pumpHTTPByteBridge(t, hB, hA, hdrB, hdrA, 5*time.Second, func() bool {
-		return storeB.IsAcceptedScoped(msgImmediate.ScopedKey()) && deferredPolicyHits.Load() >= 1
+		return storeB.IsAcceptedKey(msgImmediate.MessageKey()) && deferredPolicyHits.Load() >= 1
 	})
-	// Verify AdmissionPolicy saw Org B's authenticated principal ("mprintz"), NOT Org A's username.
 	if got := sawPrincipal.Load(); got != "mprintz" {
-		t.Fatalf("expected receiver AdmissionPolicy to receive principal 'mprintz', got %v", got)
+		t.Fatalf("expected receiver AdmissionPolicy to receive local principal 'mprintz', got %v", got)
 	}
-	if storeB.IsAcceptedScoped(msgDeferred.ScopedKey()) {
+	if got := sawPeerHello.Load(); got != "hello:marcy" {
+		t.Fatalf("expected receiver AdmissionPolicy to receive peerHelloAppData 'hello:marcy', got %v", got)
+	}
+	if storeB.IsAcceptedKey(msgDeferred.MessageKey()) {
 		t.Fatalf("deferred message must not have been accepted in Session 1")
 	}
 
@@ -205,16 +214,11 @@ func TestBlock1_BlindCourier_CrossUsername_And_TemporarySessionDeferral(t *testi
 	allowBatch.Store(true)
 	pumpHTTPByteBridge(t, hB, hA, map[string]string{"X-User": "operator-b"}, map[string]string{"X-User": "marcy"}, 5*time.Second, func() bool {
 		outA, _ := storeA.ListOutbox()
-		return storeB.IsAcceptedScoped(msgDeferred.ScopedKey()) && len(outA) == 0
+		return storeB.IsAcceptedKey(msgDeferred.MessageKey()) && len(outA) == 0
 	})
 }
 
 func TestBlock1_Ed25519KeyRotation_EndToEnd(t *testing.T) {
-	// App A rotates from key A1 -> key A2; App B rotates from key B1 -> key B2.
-	// Verify:
-	//   - A signs with A2 while B trusts primary=A1 + additional=[A2]
-	//   - B signs receipts with B2 while A trusts primary=B1 + additional=[B2]
-	//   - Full SyncPair delivers, verifies UMAI-SIG-V2, issues UMAI-ACK-V2, verifies receipt, and retires!
 	pubA1, _, _ := ed25519.GenerateKey(rand.Reader)
 	pubA2, privA2, _ := ed25519.GenerateKey(rand.Reader)
 	pubB1, _, _ := ed25519.GenerateKey(rand.Reader)
@@ -224,7 +228,6 @@ func TestBlock1_Ed25519KeyRotation_EndToEnd(t *testing.T) {
 	_ = storeA.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity:            "app-a",
 		PeerIdentity:             "app-b",
-		ExchangeScope:            "rot",
 		PrivateKey:               privA2,
 		PeerPublicKey:            pubB1,
 		AdditionalPeerPublicKeys: []ed25519.PublicKey{pubB2},
@@ -233,18 +236,17 @@ func TestBlock1_Ed25519KeyRotation_EndToEnd(t *testing.T) {
 	_ = storeB.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity:            "app-b",
 		PeerIdentity:             "app-a",
-		ExchangeScope:            "rot",
 		PrivateKey:               privB2,
 		PeerPublicKey:            pubA1,
 		AdditionalPeerPublicKeys: []ed25519.PublicKey{pubA2},
 	})
 
 	msg, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "rot-e2e-001",
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "rot",
-		Payload:       umaispool.BytesPayload([]byte("rotated-ed25519-payload")),
+		ID:         "rot-e2e-001",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		AppData:    []byte("rot-appdata"),
+		Payload:    umaispool.BytesPayload([]byte("rotated-ed25519-payload")),
 	})
 	if err != nil {
 		t.Fatalf("CreateOutbox: %v", err)
@@ -254,14 +256,12 @@ func TestBlock1_Ed25519KeyRotation_EndToEnd(t *testing.T) {
 	epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: "app-a",
 		PeerIdentity:  "app-b",
-		AllowedScopes: []string{"rot"},
 		Limits:        lim,
 		Source:        storeA,
 	})
 	epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: "app-b",
 		PeerIdentity:  "app-a",
-		AllowedScopes: []string{"rot"},
 		Limits:        lim,
 		Sink:          storeB,
 	})
@@ -269,7 +269,7 @@ func TestBlock1_Ed25519KeyRotation_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncPair with rotated keys: %v", err)
 	}
-	if len(stA.Retired) != 1 || len(stB.Accepted) != 1 || !storeB.IsAcceptedScoped(msg.ScopedKey()) {
+	if len(stA.Retired) != 1 || len(stB.Accepted) != 1 || !storeB.IsAcceptedKey(msg.MessageKey()) {
 		t.Fatalf("expected 1 accepted & retired message with rotated keys, got A=%+v B=%+v", stA, stB)
 	}
 }

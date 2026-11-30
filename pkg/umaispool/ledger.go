@@ -84,11 +84,11 @@ func (s *Storage) loadAcceptedRecords() error {
 				// Preserve files on any read/I/O/permission error so accepted content is never lost.
 				return fmt.Errorf("recovering committing snapshot %s: %w", entry.Name(), readErr)
 			}
-			expectedDir := scopedStorageDirKeyUnchecked(msg.ScopedKey())
+			expectedDir := messageStorageDirKeyUnchecked(msg.MessageKey())
 			if entry.Name() != expectedDir {
 				return fmt.Errorf("recovering committing snapshot %s: unexpected directory key (expected %s)", entry.Name(), expectedDir)
 			}
-			canon := msg.ScopedKey().CanonicalString()
+			canon := msg.MessageKey().CanonicalString()
 			if rec, ok := s.acceptedRecords[canon]; ok && strings.EqualFold(rec.DescriptorRef, msg.DescriptorRef) {
 				if msg.AckReceipt != "" && rec.AckReceipt == "" {
 					rec.AckReceipt = msg.AckReceipt
@@ -140,8 +140,8 @@ func (s *Storage) loadAcceptedRecords() error {
 			if readErr != nil {
 				continue
 			}
-			key := msg.ScopedKey()
-			if dirName != scopedStorageDirKeyUnchecked(key) {
+			key := msg.MessageKey()
+			if dirName != messageStorageDirKeyUnchecked(key) {
 				continue
 			}
 			canon := key.CanonicalString()
@@ -154,7 +154,6 @@ func (s *Storage) loadAcceptedRecords() error {
 				rec = AcceptedRecord{
 					SenderID:      key.SenderID,
 					ReceiverID:    key.ReceiverID,
-					ExchangeScope: key.ExchangeScope,
 					MessageID:     key.MessageID,
 					DescriptorRef: msg.DescriptorRef,
 					AcceptedAt:    acceptedAt,
@@ -217,7 +216,7 @@ func (s *Storage) replayLedgerBytesLocked(data []byte) (int64, error) {
 			return 0, fmt.Errorf("%s line %d: %w", acceptedLedgerFileName, lineNum, err)
 		}
 
-		s.acceptedRecords[rec.ScopedKey().CanonicalString()] = rec
+		s.acceptedRecords[rec.MessageKey().CanonicalString()] = rec
 		pos = nextPos
 	}
 	return int64(len(data)), nil
@@ -228,7 +227,7 @@ func parseValidatedAcceptedRecord(raw []byte) (AcceptedRecord, error) {
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return AcceptedRecord{}, fmt.Errorf("invalid JSON record: %w", err)
 	}
-	k := rec.ScopedKey()
+	k := rec.MessageKey()
 	if err := k.Validate(); err != nil {
 		return AcceptedRecord{}, ErrInvalidDescriptor
 	}
@@ -300,8 +299,8 @@ func verifyPublishedSnapshotMatches(dstInbox, commPath string, commMsg *Message,
 	if err != nil {
 		return fmt.Errorf("reading inbox snapshot: %w", err)
 	}
-	if inboxMsg.ScopedKey() != commMsg.ScopedKey() {
-		return fmt.Errorf("inbox scoped key mismatch")
+	if inboxMsg.MessageKey() != commMsg.MessageKey() {
+		return fmt.Errorf("inbox message key mismatch")
 	}
 	if !strings.EqualFold(inboxMsg.DescriptorRef, rec.DescriptorRef) || !bytes.Equal(inboxMsg.DescriptorBytes, commMsg.DescriptorBytes) {
 		return fmt.Errorf("inbox descriptor does not match accepted descriptor_ref %s", rec.DescriptorRef)

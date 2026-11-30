@@ -1,6 +1,7 @@
 package umaispool
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -44,11 +45,6 @@ const (
 
 	// DefaultMinRelayIdleTimeout is the floor for automatic reaping of abandoned browser relay paths.
 	DefaultMinRelayIdleTimeout = 45 * time.Second
-
-	// BlindCourierScope ("*") authorizes a relay session to carry all scopes for the authenticated peer
-	// (blind-courier mode: the browser carries encrypted mTLS bytes only, while endpoints enforce
-	// admission policies and local recipient routing).
-	BlindCourierScope = "*"
 )
 
 var (
@@ -56,55 +52,7 @@ var (
 	ErrRelaySequence       = errors.New("relay write sequence mismatch")
 	ErrRelayBufferFull     = errors.New("relay input buffer exceeded capacity")
 	ErrRelayPathCapReached = errors.New("maximum active relay paths reached")
-	ErrMissingScopeResolver = errors.New("relay requires an explicit ScopeResolver (e.g. BlindCourierScopeResolver or SharedSubjectScopeResolver)")
 )
-
-// ScopeResolverFunc maps an authenticated local Principal to the exchangeScope(s) permitted for peerIdentity
-// on a live path. Returning an empty slice or error fails closed.
-type ScopeResolverFunc func(principal Principal, peerIdentity string) ([]string, error)
-
-// UserScopeForSubject formats a canonical user-scoped exchange label ("user:<subject>").
-func UserScopeForSubject(subject string) (string, error) {
-	trimmed := strings.TrimSpace(subject)
-	if trimmed == "" {
-		return "", ErrForbidden
-	}
-	sc := "user:" + trimmed
-	if err := ValidateExchangeScope(sc); err != nil {
-		return "", ErrForbidden
-	}
-	return sc, nil
-}
-
-// BlindCourierScopeResolver authorizes any authenticated caller to carry encrypted peer-to-peer
-// mTLS traffic across all scopes ("*") without coupling cross-organization usernames.
-// Endpoints may still filter or defer individual messages via AdmissionPolicyFunc.
-func BlindCourierScopeResolver(principal Principal, _ string) ([]string, error) {
-	if strings.TrimSpace(principal.Subject) == "" {
-		return nil, ErrForbidden
-	}
-	return []string{BlindCourierScope}, nil
-}
-
-// SharedSubjectScopeResolver maps each authenticated principal to "user:<subject>" (or principal.AllowedScopes).
-// ONLY use this when both applications share a federated identity provider (identical subject IDs for the same person).
-func SharedSubjectScopeResolver(principal Principal, _ string) ([]string, error) {
-	if len(principal.AllowedScopes) > 0 {
-		out := make([]string, 0, len(principal.AllowedScopes))
-		for _, sc := range principal.AllowedScopes {
-			if err := ValidateExchangeScope(sc); err != nil {
-				return nil, ErrForbidden
-			}
-			out = append(out, sc)
-		}
-		return out, nil
-	}
-	sc, err := UserScopeForSubject(principal.Subject)
-	if err != nil {
-		return nil, err
-	}
-	return []string{sc}, nil
-}
 
 // RelayConfig configures the live mTLS 1.3 HTTP byte-stream relay mounted on Handler.
 type RelayConfig struct {
@@ -116,11 +64,11 @@ type RelayConfig struct {
 	Coordinator            *AttemptCoordinator // Shared across paths; created automatically when nil and Sink != nil
 	OwnerIdleTimeout       time.Duration       // Idle timeout before evicting a stalled single-owner attempt
 	AttemptTTL             time.Duration
-	AdmissionPolicy        AdmissionPolicyFunc
+	OfferPolicy            OfferPolicyFunc     // Optional sender gate before each OFFER (nil = OfferCarry)
+	AdmissionPolicy        AdmissionPolicyFunc // Optional receiver gate before GET (nil = AdmissionCarry)
 	PeerSigningPublicKey   ed25519.PublicKey
 	PeerSigningPublicKeys  []ed25519.PublicKey
 	VerifyObjectSignature  func(desc Descriptor, canonicalDescBytes []byte, sigHex string) error
-	ScopeResolver          ScopeResolverFunc // Mandatory (fails closed if nil); e.g. BlindCourierScopeResolver or custom policy
 	MaxRelayFrameBytes     int
 	MaxBufferedBytesPerDir int
 	PollTimeout            time.Duration
@@ -128,8 +76,8 @@ type RelayConfig struct {
 	OutboxScanInterval     time.Duration
 	MaxActivePaths         int
 	MaxPathsPerSubject     int // Per-subject cap (defaults to DefaultMaxPathsPerSubject)
-	OnAccepted             func(ScopedKey, [32]byte)
-	OnRetired              func(ScopedKey, [32]byte)
+	OnAccepted             func(MessageKey, [32]byte)
+	OnRetired              func(MessageKey, [32]byte)
 	OnRefusal              func(RefusalEvent)
 }
 
@@ -147,15 +95,14 @@ type RelayManager struct {
 	handshakeFailures atomic.Uint64
 	peakBufferedBytes atomic.Int64
 
-	// Shared bounded discovery state (advances fairly across pages & scopes; eliminates per-path enumeration).
+	// Shared bounded discovery state (advances fairly across pages; eliminates per-path outbox enumeration).
 	ensureMu        sync.Mutex
 	discMu          sync.RWMutex
+	initialScanDone bool
 	scanCursor      string
 	sweepInProgress bool
-	sweepScopesKey  string
 	sweepAccum      map[string]OfferedMessage
 	liveItems       map[string]OfferedMessage
-	coveredScopes   map[string]bool
 }
 
 func newRelayManager(cfg RelayConfig, defaultStorage *Storage) (*RelayManager, error) {
@@ -170,9 +117,6 @@ func newRelayManager(cfg RelayConfig, defaultStorage *Storage) (*RelayManager, e
 	}
 	if cfg.Sink == nil && defaultStorage != nil {
 		cfg.Sink = defaultStorage
-	}
-	if cfg.ScopeResolver == nil {
-		return nil, ErrMissingScopeResolver
 	}
 	cfg.Limits = cfg.Limits.Normalize()
 	if cfg.MaxRelayFrameBytes <= 0 {
@@ -217,14 +161,13 @@ func newRelayManager(cfg RelayConfig, defaultStorage *Storage) (*RelayManager, e
 	}
 
 	rm := &RelayManager{
-		cfg:           cfg,
-		coord:         coord,
-		paths:         make(map[string]*relayPath),
-		stopScanCh:    make(chan struct{}),
-		scanWakeCh:    make(chan struct{}, 1),
-		scanDoneCh:    make(chan struct{}),
-		liveItems:     make(map[string]OfferedMessage),
-		coveredScopes: make(map[string]bool),
+		cfg:        cfg,
+		coord:      coord,
+		paths:      make(map[string]*relayPath),
+		stopScanCh: make(chan struct{}),
+		scanWakeCh: make(chan struct{}, 1),
+		scanDoneCh: make(chan struct{}),
+		liveItems:  make(map[string]OfferedMessage),
 	}
 	go rm.runSharedOutboxScanner()
 	return rm, nil
@@ -279,7 +222,7 @@ func (rm *RelayManager) PeakBufferedBytes() int64 {
 	return rm.peakBufferedBytes.Load()
 }
 
-// Coordinator returns the shared AttemptCoordinator managing active multi-chunk leases across paths.
+// Coordinator returns the shared AttemptCoordinator managing active multi-chunk attempts across paths.
 func (rm *RelayManager) Coordinator() *AttemptCoordinator {
 	return rm.coord
 }
@@ -318,7 +261,7 @@ func (rm *RelayManager) CloseSubjectPaths(subject string) int {
 	rm.mu.Lock()
 	var victims []*relayPath
 	for _, p := range rm.paths {
-		if p.ownerSubject == subject {
+		if p.snapshotPrincipal.Subject == subject {
 			victims = append(victims, p)
 		}
 	}
@@ -358,26 +301,9 @@ func (rm *RelayManager) recordPeak(cur int64) {
 	}
 }
 
-// resolveScopesForPrincipal invokes the configured ScopeResolver (failing closed on empty/invalid scopes).
-func (rm *RelayManager) resolveScopesForPrincipal(p Principal) ([]string, error) {
-	peerID := rm.cfg.MTLS.ExpectedPeerIdentity
-	scopes, err := rm.cfg.ScopeResolver(p, peerID)
-	if err != nil || len(scopes) == 0 {
-		return nil, ErrForbidden
-	}
-	out := make([]string, 0, len(scopes))
-	for _, sc := range scopes {
-		if err := ValidateExchangeScope(sc); err != nil {
-			return nil, ErrForbidden
-		}
-		out = append(out, sc)
-	}
-	return out, nil
-}
-
 // runSharedOutboxScanner executes ONE configurable periodic scan across all active paths,
-// advancing a bounded cursor fairly across pages and scopes while feeding a shared in-memory
-// snapshot so awakened paths never redundantly enumerate the underlying outbox.
+// advancing a bounded cursor fairly across pages while feeding a shared in-memory snapshot
+// so awakened paths never redundantly enumerate the underlying outbox.
 // Browser GET /read requests never invoke this scanner.
 func (rm *RelayManager) runSharedOutboxScanner() {
 	defer close(rm.scanDoneCh)
@@ -398,49 +324,27 @@ func (rm *RelayManager) runSharedOutboxScanner() {
 			rm.mu.Unlock()
 			return
 		}
-		scopeUnionMap := make(map[string]struct{})
 		snapshot := make([]*relayPath, 0, len(rm.paths))
 		for _, p := range rm.paths {
 			snapshot = append(snapshot, p)
-			for _, sc := range p.getAgreedScopes() {
-				scopeUnionMap[sc] = struct{}{}
-			}
 		}
 		rm.mu.Unlock()
-
-		if len(scopeUnionMap) == 0 {
-			return
-		}
-		unionScopes := make([]string, 0, len(scopeUnionMap))
-		for sc := range scopeUnionMap {
-			unionScopes = append(unionScopes, sc)
-		}
-		sort.Strings(unionScopes)
-		scopesKey := strings.Join(unionScopes, "\x00")
 
 		rm.discMu.RLock()
 		cursor := rm.scanCursor
 		rm.discMu.RUnlock()
 
 		rm.scanCount.Add(1)
-		items, nextCursor, err := rm.cfg.Source.ListEligible(unionScopes, cursor, MaxOfferPageCount, MaxOfferPageBytes)
+		items, nextCursor, err := rm.cfg.Source.ListEligible(cursor, MaxOfferPageCount, MaxOfferPageBytes)
 		if err != nil {
 			return
 		}
 
-		readyScopes := make(map[string]struct{}, len(items))
 		rm.discMu.Lock()
-		for _, sc := range unionScopes {
-			rm.coveredScopes[sc] = true
-		}
+		rm.initialScanDone = true
 		if cursor == "" {
 			rm.sweepInProgress = true
-			rm.sweepScopesKey = scopesKey
 			rm.sweepAccum = make(map[string]OfferedMessage, len(items))
-		} else if rm.sweepInProgress && rm.sweepScopesKey != scopesKey {
-			// Active scope set changed mid-sweep: keep advancing cursor fairly without pruning unscanned scopes.
-			rm.sweepInProgress = false
-			rm.sweepAccum = nil
 		}
 		for _, it := range items {
 			canon := it.Key.CanonicalString()
@@ -448,17 +352,12 @@ func (rm *RelayManager) runSharedOutboxScanner() {
 			if rm.sweepInProgress {
 				rm.sweepAccum[canon] = it
 			}
-			readyScopes[it.Key.ExchangeScope] = struct{}{}
 		}
 		if nextCursor == "" {
-			if rm.sweepInProgress && rm.sweepScopesKey == scopesKey {
-				_, unionHasWild := scopeUnionMap[BlindCourierScope]
-				for canon, existing := range rm.liveItems {
-					_, inUnion := scopeUnionMap[existing.Key.ExchangeScope]
-					if unionHasWild || inUnion {
-						if _, stillPresent := rm.sweepAccum[canon]; !stillPresent {
-							delete(rm.liveItems, canon)
-						}
+			if rm.sweepInProgress {
+				for canon := range rm.liveItems {
+					if _, stillPresent := rm.sweepAccum[canon]; !stillPresent {
+						delete(rm.liveItems, canon)
 					}
 				}
 			}
@@ -470,20 +369,11 @@ func (rm *RelayManager) runSharedOutboxScanner() {
 		}
 		rm.discMu.Unlock()
 
-		if len(readyScopes) == 0 {
+		if len(items) == 0 {
 			return
 		}
 		for _, p := range snapshot {
-			for _, sc := range p.getAgreedScopes() {
-				if sc == BlindCourierScope {
-					p.triggerWake()
-					break
-				}
-				if _, match := readyScopes[sc]; match {
-					p.triggerWake()
-					break
-				}
-			}
+			p.triggerWake()
 		}
 	}
 
@@ -499,59 +389,41 @@ func (rm *RelayManager) runSharedOutboxScanner() {
 	}
 }
 
-// ensureScopesCovered performs a single coalesced bounded scan if any scope in allowedScopes
-// has not yet been scanned by the shared scanner (e.g. first tab opening for a new user).
-func (rm *RelayManager) ensureScopesCovered(allowedScopes []string) error {
-	if rm.cfg.Source == nil || len(allowedScopes) == 0 {
+// ensureInitialScan performs a single coalesced bounded scan when the first path opens before
+// the background scanner has completed its first tick.
+func (rm *RelayManager) ensureInitialScan() error {
+	if rm.cfg.Source == nil {
 		return nil
 	}
-	var missing []string
 	rm.discMu.RLock()
-	if rm.coveredScopes[BlindCourierScope] {
-		rm.discMu.RUnlock()
-		return nil
-	}
-	for _, sc := range allowedScopes {
-		if !rm.coveredScopes[sc] {
-			missing = append(missing, sc)
-		}
-	}
+	done := rm.initialScanDone
 	rm.discMu.RUnlock()
-	if len(missing) == 0 {
+	if done {
 		return nil
 	}
 
 	rm.ensureMu.Lock()
 	defer rm.ensureMu.Unlock()
 
-	missing = missing[:0]
 	rm.discMu.RLock()
-	if rm.coveredScopes[BlindCourierScope] {
-		rm.discMu.RUnlock()
-		return nil
-	}
-	for _, sc := range allowedScopes {
-		if !rm.coveredScopes[sc] {
-			missing = append(missing, sc)
-		}
-	}
+	done = rm.initialScanDone
 	rm.discMu.RUnlock()
-	if len(missing) == 0 {
+	if done {
 		return nil
 	}
 
-	sort.Strings(missing)
 	rm.scanCount.Add(1)
-	items, _, err := rm.cfg.Source.ListEligible(missing, "", MaxOfferPageCount, MaxOfferPageBytes)
+	items, nextCursor, err := rm.cfg.Source.ListEligible("", MaxOfferPageCount, MaxOfferPageBytes)
 	if err != nil {
 		return err
 	}
 	rm.discMu.Lock()
-	for _, sc := range missing {
-		rm.coveredScopes[sc] = true
-	}
+	rm.initialScanDone = true
 	for _, it := range items {
 		rm.liveItems[it.Key.CanonicalString()] = it
+	}
+	if nextCursor != "" && rm.scanCursor == "" {
+		rm.scanCursor = nextCursor
 	}
 	rm.discMu.Unlock()
 	return nil
@@ -567,11 +439,8 @@ func (s *sharedDiscoverySource) SourceCapabilities() SourceCapabilities {
 	return s.rm.cfg.Source.SourceCapabilities()
 }
 
-func (s *sharedDiscoverySource) ListEligible(allowedScopes []string, cursor string, maxCount int, maxBytes int) ([]OfferedMessage, string, error) {
-	if len(allowedScopes) == 0 {
-		return nil, "", nil
-	}
-	if err := s.rm.ensureScopesCovered(allowedScopes); err != nil {
+func (s *sharedDiscoverySource) ListEligible(cursor string, maxCount int, maxBytes int) ([]OfferedMessage, string, error) {
+	if err := s.rm.ensureInitialScan(); err != nil {
 		return nil, "", err
 	}
 	if maxCount <= 0 {
@@ -580,23 +449,10 @@ func (s *sharedDiscoverySource) ListEligible(allowedScopes []string, cursor stri
 	if maxBytes <= 0 {
 		maxBytes = MaxOfferPageBytes
 	}
-	allowAll := false
-	scopeSet := make(map[string]struct{}, len(allowedScopes))
-	for _, sc := range allowedScopes {
-		if sc == BlindCourierScope {
-			allowAll = true
-		}
-		scopeSet[sc] = struct{}{}
-	}
 
 	s.rm.discMu.RLock()
 	candidates := make([]sortableOffered, 0, len(s.rm.liveItems))
 	for canon, it := range s.rm.liveItems {
-		if !allowAll {
-			if _, ok := scopeSet[it.Key.ExchangeScope]; !ok {
-				continue
-			}
-		}
 		if cursor != "" && canon <= cursor {
 			continue
 		}
@@ -621,7 +477,7 @@ func (s *sharedDiscoverySource) ListEligible(allowedScopes []string, cursor stri
 	return page, "", nil
 }
 
-func (s *sharedDiscoverySource) StreamRange(key ScopedKey, descriptorRef [32]byte, offset uint64, length uint64, w io.Writer) error {
+func (s *sharedDiscoverySource) StreamRange(key MessageKey, descriptorRef [32]byte, offset uint64, length uint64, w io.Writer) error {
 	return s.rm.cfg.Source.StreamRange(key, descriptorRef, offset, length, w)
 }
 
@@ -643,40 +499,25 @@ func (s *sharedDiscoverySource) Retire(ack AckConfirmation) error {
 // -----------------------------------------------------------------------------
 
 type relayPath struct {
-	id              string
-	rm              *RelayManager
-	role            TLSRole
-	ownerSubject    string
-	ownerSessionKey string
-	permittedScopes []string
-	agreedScopesMu  sync.RWMutex
-	agreedScopes    []string
-	inbound         *boundedBytePipe // Browser POST /write -> tlsConn.Read
-	outbound        *boundedBytePipe // tlsConn.Write -> Browser GET /read
-	wakeCh          chan struct{}
-	ctx             context.Context
-	cancel          context.CancelFunc
-	doneCh          chan struct{}
-	closeOnce       sync.Once
-	createdAt       time.Time
-	lastActivity    atomic.Int64 // UnixNano of most recent HTTP activity (/open, /read, /write, /wake)
-	writeInFlight   atomic.Bool  // Rejects concurrent /write requests on the same path before reading body
+	id                string
+	rm                *RelayManager
+	role              TLSRole
+	ownerSessionKey   string
+	snapshotPrincipal Principal
+	inbound           *boundedBytePipe // Browser POST /write -> tlsConn.Read
+	outbound          *boundedBytePipe // tlsConn.Write -> Browser GET /read
+	wakeCh            chan struct{}
+	ctx               context.Context
+	cancel            context.CancelFunc
+	doneCh            chan struct{}
+	closeOnce         sync.Once
+	createdAt         time.Time
+	lastActivity      atomic.Int64 // UnixNano of most recent HTTP activity (/open, /read, /write, /wake)
+	writeInFlight     atomic.Bool  // Rejects concurrent /write requests on the same path before reading body
 }
 
 func (p *relayPath) touch() {
 	p.lastActivity.Store(time.Now().UnixNano())
-}
-
-func (p *relayPath) setAgreedScopes(scopes []string) {
-	p.agreedScopesMu.Lock()
-	p.agreedScopes = append([]string(nil), scopes...)
-	p.agreedScopesMu.Unlock()
-}
-
-func (p *relayPath) getAgreedScopes() []string {
-	p.agreedScopesMu.RLock()
-	defer p.agreedScopesMu.RUnlock()
-	return append([]string(nil), p.agreedScopes...)
 }
 
 func (p *relayPath) triggerWake() {
@@ -684,39 +525,6 @@ func (p *relayPath) triggerWake() {
 	case p.wakeCh <- struct{}{}:
 	default:
 	}
-}
-
-func (p *relayPath) matchesOwner(caller Principal) bool {
-	if p.ownerSubject == "" || caller.Subject != p.ownerSubject {
-		return false
-	}
-	if p.ownerSessionKey != "" && caller.SessionKey != p.ownerSessionKey {
-		return false
-	}
-	return true
-}
-
-// stillAuthorizedForScopes checks that every scope bound to this live path (both permittedScopes
-// and any negotiated agreedScopes) is still present in currentScopes. Partial revocation returns false.
-func (p *relayPath) stillAuthorizedForScopes(currentScopes []string) bool {
-	if len(currentScopes) == 0 {
-		return false
-	}
-	curSet := make(map[string]struct{}, len(currentScopes))
-	for _, sc := range currentScopes {
-		curSet[sc] = struct{}{}
-	}
-	for _, bound := range p.permittedScopes {
-		if _, ok := curSet[bound]; !ok {
-			return false
-		}
-	}
-	for _, agreed := range p.getAgreedScopes() {
-		if _, ok := curSet[agreed]; !ok {
-			return false
-		}
-	}
-	return true
 }
 
 func (p *relayPath) close() {
@@ -735,10 +543,10 @@ type relayDuplexStream struct {
 	w *boundedBytePipe
 }
 
-func (s *relayDuplexStream) Read(b []byte) (int, error)            { return s.r.Read(b) }
-func (s *relayDuplexStream) Write(b []byte) (int, error)           { return s.w.Write(b) }
-func (s *relayDuplexStream) SetReadDeadline(t time.Time) error     { return s.r.SetReadDeadline(t) }
-func (s *relayDuplexStream) SetWriteDeadline(t time.Time) error    { return s.w.SetWriteDeadline(t) }
+func (s *relayDuplexStream) Read(b []byte) (int, error)          { return s.r.Read(b) }
+func (s *relayDuplexStream) Write(b []byte) (int, error)         { return s.w.Write(b) }
+func (s *relayDuplexStream) SetReadDeadline(t time.Time) error   { return s.r.SetReadDeadline(t) }
+func (s *relayDuplexStream) SetWriteDeadline(t time.Time) error  { return s.w.SetWriteDeadline(t) }
 func (s *relayDuplexStream) Close() error {
 	_ = s.w.CloseWrite()
 	_ = s.r.Close()
@@ -746,8 +554,7 @@ func (s *relayDuplexStream) Close() error {
 }
 
 func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*relayPath, error) {
-	scopes, err := rm.resolveScopesForPrincipal(principal)
-	if err != nil {
+	if err := ValidateAppData(principal.HelloAppData); err != nil {
 		return nil, err
 	}
 
@@ -764,6 +571,14 @@ func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*re
 		}
 	}
 
+	snapPrincipal := Principal{
+		Subject:      principal.Subject,
+		SessionKey:   principal.SessionKey,
+		RelayOnly:    principal.RelayOnly,
+		Context:      principal.Context,
+		HelloAppData: cloneAppData(principal.HelloAppData),
+	}
+
 	var pathSource MessageSource
 	if rm.cfg.Source != nil {
 		pathSource = &sharedDiscoverySource{rm: rm}
@@ -772,12 +587,13 @@ func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*re
 	ep, err := NewEndpoint(EndpointConfig{
 		LocalIdentity:         rm.cfg.MTLS.LocalIdentity,
 		PeerIdentity:          rm.cfg.MTLS.ExpectedPeerIdentity,
-		AllowedScopes:         scopes,
-		SessionPrincipal:      principal,
+		HelloAppData:          snapPrincipal.HelloAppData,
+		SessionPrincipal:      snapPrincipal,
 		Limits:                rm.cfg.Limits,
 		Source:                pathSource,
 		Sink:                  rm.cfg.Sink,
 		Coordinator:           rm.coord,
+		OfferPolicy:           rm.cfg.OfferPolicy,
 		AdmissionPolicy:       rm.cfg.AdmissionPolicy,
 		PeerSigningPublicKey:  rm.cfg.PeerSigningPublicKey,
 		PeerSigningPublicKeys: rm.cfg.PeerSigningPublicKeys,
@@ -799,19 +615,18 @@ func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*re
 	now := time.Now()
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &relayPath{
-		id:              pathID,
-		rm:              rm,
-		role:            role,
-		ownerSubject:    principal.Subject,
-		ownerSessionKey: principal.SessionKey,
-		permittedScopes: scopes,
-		inbound:         newBoundedBytePipe(rm.cfg.MaxBufferedBytesPerDir, rm.recordPeak),
-		outbound:        newBoundedBytePipe(rm.cfg.MaxBufferedBytesPerDir, rm.recordPeak),
-		wakeCh:          make(chan struct{}, 1),
-		ctx:             ctx,
-		cancel:          cancel,
-		doneCh:          make(chan struct{}),
-		createdAt:       now,
+		id:                pathID,
+		rm:                rm,
+		role:              role,
+		ownerSessionKey:   snapPrincipal.SessionKey,
+		snapshotPrincipal: snapPrincipal,
+		inbound:           newBoundedBytePipe(rm.cfg.MaxBufferedBytesPerDir, rm.recordPeak),
+		outbound:          newBoundedBytePipe(rm.cfg.MaxBufferedBytesPerDir, rm.recordPeak),
+		wakeCh:            make(chan struct{}, 1),
+		ctx:               ctx,
+		cancel:            cancel,
+		doneCh:            make(chan struct{}),
+		createdAt:         now,
 	}
 	p.lastActivity.Store(now.UnixNano())
 
@@ -827,9 +642,9 @@ func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*re
 	subjectCount := 0
 	var oldestSameSession *relayPath
 	for _, existing := range rm.paths {
-		if existing.ownerSubject == principal.Subject {
+		if existing.snapshotPrincipal.Subject == snapPrincipal.Subject {
 			subjectCount++
-			if principal.SessionKey != "" && existing.ownerSessionKey == principal.SessionKey {
+			if snapPrincipal.SessionKey != "" && existing.ownerSessionKey == snapPrincipal.SessionKey {
 				if oldestSameSession == nil || existing.createdAt.Before(oldestSameSession.createdAt) {
 					oldestSameSession = existing
 				}
@@ -891,10 +706,8 @@ func (rm *RelayManager) openPath(principal Principal, requestedRole string) (*re
 			_ = tlsConn.Close()
 		}()
 
-		_, sessErr := ep.RunLiveSession(ctx, tlsConn, p.wakeCh, func(agreed []string) {
-			p.setAgreedScopes(agreed)
-		})
-		if sessErr != nil && (errors.Is(sessErr, ErrNoCommonScope) || errors.Is(sessErr, ErrPeerIdentityMismatch) || errors.Is(sessErr, ErrUnsupportedProfile)) {
+		_, sessErr := ep.RunLiveSession(ctx, tlsConn, p.wakeCh)
+		if sessErr != nil && (errors.Is(sessErr, ErrPeerIdentityMismatch) || errors.Is(sessErr, ErrUnsupportedProfile)) {
 			rm.handshakeFailures.Add(1)
 		}
 	}()
@@ -911,10 +724,10 @@ type relayOpenRequest struct {
 }
 
 type relayOpenResponse struct {
-	PathID         string `json:"path_id"`
-	Role           string `json:"role"`
-	MaxFrameBytes  int    `json:"max_frame_bytes"`
-	PollTimeoutMs  int64  `json:"poll_timeout_ms"`
+	PathID        string `json:"path_id"`
+	Role          string `json:"role"`
+	MaxFrameBytes int    `json:"max_frame_bytes"`
+	PollTimeoutMs int64  `json:"poll_timeout_ms"`
 }
 
 func (h *Handler) handleRelayOpen(w http.ResponseWriter, r *http.Request, principal Principal) {
@@ -936,7 +749,7 @@ func (h *Handler) handleRelayOpen(w http.ResponseWriter, r *http.Request, princi
 		switch {
 		case errors.Is(err, ErrForbidden):
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-		case errors.Is(err, ErrInvalidTLSRole):
+		case errors.Is(err, ErrInvalidTLSRole), errors.Is(err, ErrInvalidAppData):
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		case errors.Is(err, ErrRelayPathCapReached):
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
@@ -971,17 +784,23 @@ func (h *Handler) lookupOwnedRelayPath(w http.ResponseWriter, r *http.Request, p
 		writeJSON(w, http.StatusGone, map[string]string{"error": "relay path closed"})
 		return nil, false
 	}
-	if !p.matchesOwner(principal) {
+
+	// If another concurrent session of the same subject probes this path_id, reject with 403 without killing the owner's path.
+	if p.ownerSessionKey != "" && principal.SessionKey != p.ownerSessionKey && principal.Subject == p.snapshotPrincipal.Subject {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden: relay path owned by another session"})
 		return nil, false
 	}
-	// Re-verify principal's complete scope grant on every request so partial or full revocation closes the path immediately.
-	curScopes, err := h.relay.resolveScopesForPrincipal(principal)
-	if err != nil || !p.stillAuthorizedForScopes(curScopes) {
+
+	// If the Authorizer now returns a different principal identity or different HelloAppData,
+	// close the path cleanly (410 Gone = normal path close) so the browser reopens and exchanges a new HELLO.
+	if err := ValidateAppData(principal.HelloAppData); err != nil ||
+		principal.Subject != p.snapshotPrincipal.Subject ||
+		!bytes.Equal(principal.HelloAppData, p.snapshotPrincipal.HelloAppData) {
 		p.close()
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		writeJSON(w, http.StatusGone, map[string]string{"error": "relay path closed"})
 		return nil, false
 	}
+
 	return p, true
 }
 
@@ -1118,7 +937,7 @@ func (h *Handler) handleRelayClose(w http.ResponseWriter, r *http.Request, princ
 		writeJSON(w, http.StatusOK, map[string]bool{"closed": true})
 		return
 	}
-	if !p.matchesOwner(principal) {
+	if p.ownerSessionKey != "" && principal.SessionKey != p.ownerSessionKey && principal.Subject == p.snapshotPrincipal.Subject {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}

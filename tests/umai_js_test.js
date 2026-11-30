@@ -194,6 +194,7 @@ class MockBackendRelay {
     this.holdNextWrite = false;
     this._heldWriteResolver = null;
     this.failNextWrite = false;
+    this.closeOnNextWrite = false;
     this.delayOpenMs = 0;
   }
 
@@ -268,6 +269,12 @@ class MockBackendRelay {
     }
     if (arrayBuffer.byteLength > this.maxFrameBytes) {
       throw new Error(`writeChunk exceeded backend maxFrameBytes (${arrayBuffer.byteLength} > ${this.maxFrameBytes})`);
+    }
+    if (this.closeOnNextWrite) {
+      this.closeOnNextWrite = false;
+      this.openPaths.delete(pathId);
+      this.closedPaths.push(pathId);
+      return { accepted: false, closed: true };
     }
     if (this.failNextWrite) {
       this.failNextWrite = false;
@@ -765,6 +772,9 @@ async function runTests() {
           assert.equal(init.headers['X-UMAI-CSRF'], '1');
           return { ok: true, status: 200, redirected: false, json: async () => ({ accepted_seq: 1 }) };
         }
+        if (url === '/api/relay/p-gone/write') {
+          return { ok: false, status: 410, redirected: false };
+        }
         if (url === '/api/relay/unauth/read') {
           return { ok: false, status: 401, redirected: false };
         }
@@ -791,6 +801,9 @@ async function runTests() {
 
     const wr = await adapter.writeChunk('p-123', 1, makeBytes(12, 3));
     assert.equal(wr.accepted, true);
+
+    const wrGone = await adapter.writeChunk('p-gone', 1, makeBytes(12, 3));
+    assert.deepEqual(wrGone, { accepted: false, closed: true }, '410 Gone on writeChunk must signal clean path close');
 
     await assert.rejects(() => adapter.readChunk('unauth'), /Unauthorized/);
     assert.equal(unauthCalled, 1);
@@ -872,6 +885,56 @@ async function runTests() {
     host.stop();
     emb.stop();
     console.log('✓ Test 10: Equal browser defaults with unequal backend limits (bidirectional, zero reconnect loop) passed');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Test 11: Clean 410 path close on writeChunk (e.g. HelloAppData changed) reconnects without onError
+  // ---------------------------------------------------------------------------
+  {
+    const env = createLinkedWindows();
+    const relayHost = new MockBackendRelay(4096);
+    const relayEmb = new MockBackendRelay(4096);
+    const hostErrors = [];
+    const embErrors = [];
+
+    const host = new UMAI.UmaiRelay({
+      peerOrigin: 'https://emb-app.example',
+      role: 'host',
+      iframe: env.iframe,
+      relay: relayHost,
+      reconnectBaseMs: 25,
+      readyIntervalMs: 25,
+      onError: (e) => hostErrors.push(e),
+      windowImpl: env.hostWin,
+      MessageChannelImpl: MessageChannel
+    });
+    const emb = new UMAI.UmaiRelay({
+      peerOrigin: 'https://host-app.example',
+      role: 'embedded',
+      relay: relayEmb,
+      reconnectBaseMs: 25,
+      readyIntervalMs: 25,
+      onError: (e) => embErrors.push(e),
+      windowImpl: env.embWin,
+      MessageChannelImpl: MessageChannel
+    });
+
+    host.start();
+    emb.start();
+    await waitFor(() => host.state === 'connected' && emb.state === 'connected');
+    const gen1 = host.getSyncStatus().generation;
+
+    // Simulate backend returning 410 Gone ({ accepted: false, closed: true }) on next writeChunk
+    relayEmb.closeOnNextWrite = true;
+    relayHost.pushOutbound({ closed: false, data: makeBytes(128, 0x33) });
+
+    await waitFor(() => host.state === 'connected' && emb.state === 'connected' && host.getSyncStatus().generation > gen1);
+    assert.equal(hostErrors.length, 0, 'clean 410 path close must not emit onError on host');
+    assert.equal(embErrors.length, 0, 'clean 410 path close must not emit onError on embedded');
+
+    host.stop();
+    emb.stop();
+    console.log('✓ Test 11: Clean 410 path close on writeChunk reconnects on fresh generation with zero onError');
   }
 
   console.log('--- All UMAI 0.2 JavaScript Wire v2 Tests Passed ---');

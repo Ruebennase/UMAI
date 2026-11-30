@@ -1,8 +1,9 @@
 // Command umai-spool provides a standalone producer CLI for publishing immutable
-// UMAI 0.2 byte messages into a versioned spool directory without touching server-owned internal state.
+// UMAI 0.2 byte messages into a spool directory without touching server-owned internal state.
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -65,7 +66,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	var (
 		dataDir         string
 		msgID           string
-		exchangeScope   string
+		appDataHex      string
 		payloadStr      string
 		payloadFile     string
 		emptyPayload    bool
@@ -81,14 +82,9 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		signingKeyEnv   string
 	)
 
-	defaultScope := os.Getenv("UMAI_EXCHANGE_SCOPE")
-	if defaultScope == "" {
-		defaultScope = umaispool.DefaultExchangeScope
-	}
-
-	fs.StringVar(&dataDir, "data", "", "Path to the UMAI v2 spool root directory (required)")
+	fs.StringVar(&dataDir, "data", "", "Path to the UMAI spool root directory (required)")
 	fs.StringVar(&msgID, "id", "", "Explicit Message ID (auto-generated UUIDv4 if omitted)")
-	fs.StringVar(&exchangeScope, "scope", defaultScope, "Bilateral exchange scope (or UMAI_EXCHANGE_SCOPE)")
+	fs.StringVar(&appDataHex, "app-data-hex", "", "Optional hex-encoded opaque descriptor appData (0..256 bytes)")
 	fs.StringVar(&payloadStr, "payload", "", "Inline principal payload string (exact UTF-8 bytes; unparsed)")
 	fs.StringVar(&payloadFile, "payload-file", "", "Path to principal payload file (exact raw bytes)")
 	fs.BoolVar(&emptyPayload, "empty-payload", false, "Explicitly publish a 0-byte principal payload")
@@ -116,6 +112,20 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	if strings.TrimSpace(dataDir) == "" {
 		fmt.Fprintln(stderr, "umai-spool publish: -data <dir> is required")
 		return 2
+	}
+
+	var appData []byte
+	if strings.TrimSpace(appDataHex) != "" {
+		decoded, err := hex.DecodeString(strings.TrimSpace(appDataHex))
+		if err != nil {
+			fmt.Fprintf(stderr, "umai-spool publish: invalid -app-data-hex: %v\n", err)
+			return 2
+		}
+		if err := umaispool.ValidateAppData(decoded); err != nil {
+			fmt.Fprintf(stderr, "umai-spool publish: %v\n", err)
+			return 2
+		}
+		appData = decoded
 	}
 
 	setFlags := make(map[string]bool)
@@ -213,7 +223,6 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	signing := &umaispool.SigningConfig{
 		LocalIdentity: senderID,
 		PeerIdentity:  receiverID,
-		ExchangeScope: exchangeScope,
 		PrivateKey:    privKey,
 	}
 
@@ -283,7 +292,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 		ID:                msgID,
 		SenderID:          senderID,
 		ReceiverID:        receiverID,
-		ExchangeScope:     exchangeScope,
+		AppData:           appData,
 		Payload:           payloadSrc,
 		Attachments:       attachments,
 		MaxPayloadSize:    maxPayloadBytes,

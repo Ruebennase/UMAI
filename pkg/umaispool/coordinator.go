@@ -43,7 +43,7 @@ type managedAttempt struct {
 	mu       sync.Mutex
 	writeMu  sync.Mutex // Structurally prevents concurrent SinkAttempt.WriteChunk / Commit calls
 	coord    *AttemptCoordinator
-	key      ScopedKey
+	key      MessageKey
 	canonKey string
 	desc     Descriptor
 	descBytes []byte
@@ -121,7 +121,7 @@ func (ma *managedAttempt) progressIndexBytesLocked() int {
 type AttemptCoordinator struct {
 	cfg               CoordinatorConfig
 	mu                sync.Mutex
-	byKey             map[string]*managedAttempt   // ScopedKey.CanonicalString() -> active attempt
+	byKey             map[string]*managedAttempt   // MessageKey.CanonicalString() -> active attempt
 	byID              map[[16]byte]*managedAttempt // AttemptID -> active attempt
 	sessionClosers    map[uint64]func()            // sessionID -> connection closer for stalled-owner eviction
 	commitEpoch       uint64                       // Incremented whenever any attempt commits and unregisters
@@ -312,7 +312,7 @@ func (ac *AttemptCoordinator) IsSessionOwner(ma *managedAttempt, sessionID uint6
 
 // CompletedChunksSnapshot returns the sorted indices of currently verified chunks for key,
 // and reports whether an uncommitted attempt is active for key.
-func (ac *AttemptCoordinator) CompletedChunksSnapshot(key ScopedKey) ([]uint64, bool) {
+func (ac *AttemptCoordinator) CompletedChunksSnapshot(key MessageKey) ([]uint64, bool) {
 	ac.mu.Lock()
 	ma, ok := ac.byKey[key.CanonicalString()]
 	ac.mu.Unlock()
@@ -419,7 +419,7 @@ func (ac *AttemptCoordinator) AcquireOrResumeOffer(
 ) (ma *managedAttempt, grant *RangeGrant, alreadyCommitted *CommitResult, err error) {
 	ac.SweepExpired()
 
-	key := desc.ScopedKey()
+	key := desc.MessageKey()
 	canon := key.CanonicalString()
 	if maxWindow == 0 {
 		maxWindow = 1
@@ -502,7 +502,7 @@ func (ac *AttemptCoordinator) AcquireOrResumeOffer(
 	// Check durable acceptance in Sink before opening a fresh SinkAttempt so a concurrent
 	// re-offer arriving right after another attempt committed & unregistered never double-commits.
 	checkAlreadyAccepted := func() (*CommitResult, error) {
-		lookupMap, lErr := ac.cfg.Sink.LookupAcceptance([]ScopedKey{key})
+		lookupMap, lErr := ac.cfg.Sink.LookupAcceptance([]MessageKey{key})
 		if lErr != nil {
 			return nil, lErr
 		}
@@ -986,4 +986,21 @@ func (ac *AttemptCoordinator) AbortAll() {
 		_ = ma.sinkAttempt.Abort()
 		ma.writeMu.Unlock()
 	}
+}
+
+type exactReadTracker struct {
+	r          io.Reader
+	n          int64
+	onProgress func()
+}
+
+func (e *exactReadTracker) Read(p []byte) (int, error) {
+	readN, err := e.r.Read(p)
+	if readN > 0 {
+		e.n += int64(readN)
+		if e.onProgress != nil {
+			e.onProgress()
+		}
+	}
+	return readN, err
 }

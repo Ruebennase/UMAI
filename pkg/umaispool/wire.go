@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 )
 
 // FrameType identifies the 1-byte UMAI inner stream frame discriminator.
@@ -34,9 +35,6 @@ const (
 	// MaxChunkHeaderBytes caps CHUNK CBOR headers BEFORE allocation (256 bytes).
 	MaxChunkHeaderBytes = 256
 
-	// MaxScopesPerHello bounds the number of exchange scopes advertised in HELLO.
-	MaxScopesPerHello = 64
-
 	// MaxOfferPageCount bounds the number of descriptors carried in a single OFFER frame.
 	MaxOfferPageCount = 64
 
@@ -48,6 +46,18 @@ const (
 
 	// MaxLimitNameBytes bounds machine-readable limit names in REFUSE frames.
 	MaxLimitNameBytes = 64
+
+	// MinRetryAfterSeconds is the minimum permitted retryAfterSeconds in REFUSE (1 s).
+	MinRetryAfterSeconds uint64 = 1
+
+	// MaxRetryAfterSeconds is the maximum permitted retryAfterSeconds in REFUSE (24 h = 86400 s).
+	MaxRetryAfterSeconds uint64 = 86400
+
+	// DefaultTransientRetrySeconds is UMAI's default backoff for built-in transient refusals (attempt busy, quota).
+	DefaultTransientRetrySeconds uint64 = 5
+
+	// DefaultTransientRetryAfter is the duration form of DefaultTransientRetrySeconds.
+	DefaultTransientRetryAfter = 5 * time.Second
 )
 
 var (
@@ -56,12 +66,12 @@ var (
 )
 
 // HelloFrame represents frame 0x01:
-// [wireVersion, profileID, endpointID, scopes, maxMessageBytes, maxChunkBytes, maxChunksPerMessage, maxInFlightChunks]
+// [wireVersion, profileID, endpointID, appData, maxMessageBytes, maxChunkBytes, maxChunksPerMessage, maxInFlightChunks]
 type HelloFrame struct {
 	WireVersion         uint64
 	ProfileID           string
 	EndpointID          string
-	Scopes              []string
+	AppData             []byte // Opaque 0..256 bytes announced once at session start
 	MaxMessageBytes     uint64
 	MaxChunkBytes       uint64
 	MaxChunksPerMessage uint64
@@ -105,23 +115,24 @@ type ChunkHeader struct {
 }
 
 // AckFrame represents frame 0x06:
-// [senderID, receiverID, exchangeScope, messageID, descriptorRef, receiptOrNull]
+// [senderID, receiverID, messageID, descriptorRef, receiptOrNull]
 type AckFrame struct {
-	Key           ScopedKey
+	Key           MessageKey
 	DescriptorRef [32]byte
 	Receipt       []byte // nil -> CBOR null (0xf6)
 }
 
 // RefuseFrame represents frame 0x07:
-// [senderID, receiverID, exchangeScope, messageID, descriptorRef, attemptIDOrNull, outcomeCode, retryClass, limitNameOrNull, permittedValOrNull]
+// [senderID, receiverID, messageID, descriptorRef, attemptIDOrNull, outcomeCode, retryClass, retryAfterSecondsOrNull, limitNameOrNull, permittedValOrNull]
 type RefuseFrame struct {
-	Key            ScopedKey
-	DescriptorRef  [32]byte
-	AttemptID      *[16]byte
-	Outcome        OutcomeCode
-	Retry          RetryClass
-	LimitName      string
-	PermittedValue *uint64
+	Key               MessageKey
+	DescriptorRef     [32]byte
+	AttemptID         *[16]byte
+	Outcome           OutcomeCode
+	Retry             RetryClass
+	RetryAfterSeconds *uint64 // Required (1..86400) iff Retry == RetryAfter; must be nil otherwise
+	LimitName         string
+	PermittedValue    *uint64
 }
 
 // PackFrame prepends the 5-byte outer envelope [frameType:u8][len:u32be] to headerCBOR, checking header bounds.
@@ -187,13 +198,8 @@ func EncodeHelloFrame(f HelloFrame) ([]byte, error) {
 	if err := ValidateEndpointIdentity(f.EndpointID); err != nil {
 		return nil, err
 	}
-	if len(f.Scopes) == 0 || len(f.Scopes) > MaxScopesPerHello {
-		return nil, fmt.Errorf("%w: scopes count must be in 1..%d", ErrWireProtocol, MaxScopesPerHello)
-	}
-	for _, sc := range f.Scopes {
-		if err := ValidateExchangeScope(sc); err != nil {
-			return nil, err
-		}
+	if err := ValidateAppData(f.AppData); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrWireProtocol, err)
 	}
 	if f.MaxMessageBytes == 0 || f.MaxMessageBytes > MaxSafeContentBytes ||
 		f.MaxChunkBytes == 0 || f.MaxChunkBytes > MaxSafeContentBytes ||
@@ -202,15 +208,12 @@ func EncodeHelloFrame(f HelloFrame) ([]byte, error) {
 	}
 
 	var buf bytes.Buffer
-	buf.Grow(96)
+	buf.Grow(96 + len(f.AppData))
 	writeCBORHeader(&buf, 4, 8)
 	writeCBORHeader(&buf, 0, f.WireVersion)
 	writeCBORText(&buf, f.ProfileID)
 	writeCBORText(&buf, f.EndpointID)
-	writeCBORHeader(&buf, 4, uint64(len(f.Scopes)))
-	for _, sc := range f.Scopes {
-		writeCBORText(&buf, sc)
-	}
+	writeCBORBytes(&buf, f.AppData)
 	writeCBORHeader(&buf, 0, f.MaxMessageBytes)
 	writeCBORHeader(&buf, 0, f.MaxChunkBytes)
 	writeCBORHeader(&buf, 0, f.MaxChunksPerMessage)
@@ -240,20 +243,12 @@ func DecodeHelloHeader(hdr []byte) (HelloFrame, error) {
 	if err := ValidateEndpointIdentity(epID); err != nil {
 		return HelloFrame{}, err
 	}
-	scLen, err := dec.readArrayLen()
-	if err != nil || scLen == 0 || scLen > MaxScopesPerHello {
-		return HelloFrame{}, fmt.Errorf("%w: invalid HELLO scopes count", ErrWireProtocol)
-	}
-	scopes := make([]string, int(scLen))
-	for i := 0; i < int(scLen); i++ {
-		sc, err := dec.readText(MaxScopeBytes)
-		if err != nil {
-			return HelloFrame{}, err
+	appData, err := dec.readAppData()
+	if err != nil {
+		if errors.Is(err, ErrInvalidAppData) {
+			return HelloFrame{}, fmt.Errorf("%w: %w", ErrWireProtocol, ErrInvalidAppData)
 		}
-		if err := ValidateExchangeScope(sc); err != nil {
-			return HelloFrame{}, err
-		}
-		scopes[i] = sc
+		return HelloFrame{}, fmt.Errorf("%w: %v", ErrWireProtocol, err)
 	}
 	maxMsg, err := dec.readUint()
 	if err != nil {
@@ -283,7 +278,7 @@ func DecodeHelloHeader(hdr []byte) (HelloFrame, error) {
 		WireVersion:         ver,
 		ProfileID:           prof,
 		EndpointID:          epID,
-		Scopes:              scopes,
+		AppData:             appData,
 		MaxMessageBytes:     maxMsg,
 		MaxChunkBytes:       maxChunk,
 		MaxChunksPerMessage: maxChunksPerMsg,
@@ -522,10 +517,9 @@ func EncodeAckFrame(f AckFrame) ([]byte, error) {
 	}
 	var buf bytes.Buffer
 	buf.Grow(128 + len(f.Receipt))
-	writeCBORHeader(&buf, 4, 6)
+	writeCBORHeader(&buf, 4, 5)
 	writeCBORText(&buf, f.Key.SenderID)
 	writeCBORText(&buf, f.Key.ReceiverID)
-	writeCBORText(&buf, f.Key.ExchangeScope)
 	writeCBORText(&buf, f.Key.MessageID)
 	writeCBORBytes(&buf, f.DescriptorRef[:])
 	if len(f.Receipt) == 0 {
@@ -540,18 +534,14 @@ func EncodeAckFrame(f AckFrame) ([]byte, error) {
 func DecodeAckHeader(hdr []byte) (AckFrame, error) {
 	dec := cborDecoder{data: hdr}
 	arrLen, err := dec.readArrayLen()
-	if err != nil || arrLen != 6 {
-		return AckFrame{}, fmt.Errorf("%w: expected 6-element ACK array", ErrWireProtocol)
+	if err != nil || arrLen != 5 {
+		return AckFrame{}, fmt.Errorf("%w: expected 5-element ACK array", ErrWireProtocol)
 	}
 	senderID, err := dec.readText(MaxIdentityBytes)
 	if err != nil {
 		return AckFrame{}, err
 	}
 	receiverID, err := dec.readText(MaxIdentityBytes)
-	if err != nil {
-		return AckFrame{}, err
-	}
-	scope, err := dec.readText(MaxScopeBytes)
 	if err != nil {
 		return AckFrame{}, err
 	}
@@ -570,11 +560,10 @@ func DecodeAckHeader(hdr []byte) (AckFrame, error) {
 	if dec.off != len(dec.data) {
 		return AckFrame{}, fmt.Errorf("%w: trailing bytes in ACK", ErrWireProtocol)
 	}
-	key := ScopedKey{
-		SenderID:      senderID,
-		ReceiverID:    receiverID,
-		ExchangeScope: scope,
-		MessageID:     msgID,
+	key := MessageKey{
+		SenderID:   senderID,
+		ReceiverID: receiverID,
+		MessageID:  msgID,
 	}
 	if err := key.Validate(); err != nil {
 		return AckFrame{}, err
@@ -594,7 +583,16 @@ func EncodeRefuseFrame(f RefuseFrame) ([]byte, error) {
 	if f.Outcome == 0 {
 		return nil, fmt.Errorf("%w: REFUSE outcomeCode must be non-zero", ErrWireProtocol)
 	}
-	if f.Retry != RetryNever && f.Retry != RetryAfterBackoff {
+	switch f.Retry {
+	case RetryNever, RetryOtherSession:
+		if f.RetryAfterSeconds != nil {
+			return nil, fmt.Errorf("%w: retryAfterSeconds must be null unless retryClass is AFTER", ErrWireProtocol)
+		}
+	case RetryAfter:
+		if f.RetryAfterSeconds == nil || *f.RetryAfterSeconds < MinRetryAfterSeconds || *f.RetryAfterSeconds > MaxRetryAfterSeconds {
+			return nil, fmt.Errorf("%w: retryAfterSeconds must be in [%d, %d] when retryClass is AFTER", ErrWireProtocol, MinRetryAfterSeconds, MaxRetryAfterSeconds)
+		}
+	default:
 		return nil, fmt.Errorf("%w: invalid retryClass %d", ErrWireProtocol, f.Retry)
 	}
 	if len(f.LimitName) > MaxLimitNameBytes || hasASCIIControl(f.LimitName) {
@@ -605,7 +603,6 @@ func EncodeRefuseFrame(f RefuseFrame) ([]byte, error) {
 	writeCBORHeader(&buf, 4, 10)
 	writeCBORText(&buf, f.Key.SenderID)
 	writeCBORText(&buf, f.Key.ReceiverID)
-	writeCBORText(&buf, f.Key.ExchangeScope)
 	writeCBORText(&buf, f.Key.MessageID)
 	writeCBORBytes(&buf, f.DescriptorRef[:])
 	if f.AttemptID == nil {
@@ -615,6 +612,11 @@ func EncodeRefuseFrame(f RefuseFrame) ([]byte, error) {
 	}
 	writeCBORHeader(&buf, 0, uint64(f.Outcome))
 	writeCBORHeader(&buf, 0, uint64(f.Retry))
+	if f.RetryAfterSeconds == nil {
+		buf.WriteByte(0xf6)
+	} else {
+		writeCBORHeader(&buf, 0, *f.RetryAfterSeconds)
+	}
 	if f.LimitName == "" {
 		buf.WriteByte(0xf6)
 	} else {
@@ -643,10 +645,6 @@ func DecodeRefuseHeader(hdr []byte) (RefuseFrame, error) {
 	if err != nil {
 		return RefuseFrame{}, err
 	}
-	scope, err := dec.readText(MaxScopeBytes)
-	if err != nil {
-		return RefuseFrame{}, err
-	}
 	msgID, err := dec.readText(MaxMessageIDBytes)
 	if err != nil {
 		return RefuseFrame{}, err
@@ -670,8 +668,25 @@ func DecodeRefuseHeader(hdr []byte) (RefuseFrame, error) {
 		return RefuseFrame{}, fmt.Errorf("%w: invalid outcomeCode in REFUSE", ErrWireProtocol)
 	}
 	retryVal, err := dec.readUint()
-	if err != nil || (RetryClass(retryVal) != RetryNever && RetryClass(retryVal) != RetryAfterBackoff) {
+	if err != nil {
 		return RefuseFrame{}, fmt.Errorf("%w: invalid retryClass in REFUSE", ErrWireProtocol)
+	}
+	rc := RetryClass(retryVal)
+	retryAfterPtr, err := dec.readNullableUint()
+	if err != nil {
+		return RefuseFrame{}, err
+	}
+	switch rc {
+	case RetryNever, RetryOtherSession:
+		if retryAfterPtr != nil {
+			return RefuseFrame{}, fmt.Errorf("%w: retryAfterSeconds must be null unless retryClass is AFTER", ErrWireProtocol)
+		}
+	case RetryAfter:
+		if retryAfterPtr == nil || *retryAfterPtr < MinRetryAfterSeconds || *retryAfterPtr > MaxRetryAfterSeconds {
+			return RefuseFrame{}, fmt.Errorf("%w: retryAfterSeconds must be in [%d, %d] when retryClass is AFTER", ErrWireProtocol, MinRetryAfterSeconds, MaxRetryAfterSeconds)
+		}
+	default:
+		return RefuseFrame{}, fmt.Errorf("%w: invalid retryClass %d in REFUSE", ErrWireProtocol, retryVal)
 	}
 	limPtr, err := dec.readNullableText(MaxLimitNameBytes)
 	if err != nil {
@@ -691,23 +706,23 @@ func DecodeRefuseHeader(hdr []byte) (RefuseFrame, error) {
 	if dec.off != len(dec.data) {
 		return RefuseFrame{}, fmt.Errorf("%w: trailing bytes in REFUSE", ErrWireProtocol)
 	}
-	key := ScopedKey{
-		SenderID:      senderID,
-		ReceiverID:    receiverID,
-		ExchangeScope: scope,
-		MessageID:     msgID,
+	key := MessageKey{
+		SenderID:   senderID,
+		ReceiverID: receiverID,
+		MessageID:  msgID,
 	}
 	if err := key.Validate(); err != nil {
 		return RefuseFrame{}, err
 	}
 	return RefuseFrame{
-		Key:            key,
-		DescriptorRef:  ref,
-		AttemptID:      attPtr,
-		Outcome:        OutcomeCode(outCode),
-		Retry:          RetryClass(retryVal),
-		LimitName:      limName,
-		PermittedValue: permPtr,
+		Key:               key,
+		DescriptorRef:     ref,
+		AttemptID:         attPtr,
+		Outcome:           OutcomeCode(outCode),
+		Retry:             rc,
+		RetryAfterSeconds: retryAfterPtr,
+		LimitName:         limName,
+		PermittedValue:    permPtr,
 	}, nil
 }
 

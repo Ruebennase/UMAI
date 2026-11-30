@@ -32,17 +32,17 @@ const (
 )
 
 var (
-	ErrNotFound              = errors.New("not found")
-	ErrInvalidID             = errors.New("invalid identifier")
+	ErrNotFound             = errors.New("not found")
+	ErrInvalidID            = errors.New("invalid identifier")
 	ErrAlreadyAccepted      = errors.New("message already accepted")
 	ErrConflictingDuplicate = errors.New("conflicting message descriptor or content for already-accepted ID")
 	ErrTraversal            = errors.New("invalid file path / directory traversal detected")
-	ErrFileTooLarge          = errors.New("part or file exceeds maximum allowed size")
-	ErrDuplicateAttachment   = errors.New("duplicate attachment filename in message")
-	ErrTooManyAttachments    = errors.New("too many attachments in message")
-	ErrTooManyIDs            = errors.New("batch exceeds maximum allowed message IDs")
-	ErrStorageCollision      = errors.New("storage directory collision detected")
-	ErrAlreadyPublished      = errors.New("message ID already published in outbox")
+	ErrFileTooLarge         = errors.New("part or file exceeds maximum allowed size")
+	ErrDuplicateAttachment  = errors.New("duplicate attachment filename in message")
+	ErrTooManyAttachments   = errors.New("too many attachments in message")
+	ErrTooManyIDs           = errors.New("batch exceeds maximum allowed message IDs")
+	ErrStorageCollision     = errors.New("storage directory collision detected")
+	ErrAlreadyPublished     = errors.New("message ID already published in outbox")
 )
 
 type spoolFormatMarker struct {
@@ -74,24 +74,22 @@ type AttachmentInfo struct {
 	MediaType string `json:"media_type,omitempty"`
 }
 
-// AcceptedRecord is the durable scoped acceptance entry persisted in accepted.ndjson.
+// AcceptedRecord is the durable acceptance entry persisted in accepted.ndjson.
 type AcceptedRecord struct {
 	SenderID      string    `json:"sender_id"`
 	ReceiverID    string    `json:"receiver_id"`
-	ExchangeScope string    `json:"exchange_scope"`
 	MessageID     string    `json:"message_id"`
 	DescriptorRef string    `json:"descriptor_ref"`
 	AcceptedAt    time.Time `json:"accepted_at"`
 	AckReceipt    string    `json:"ack_receipt,omitempty"`
 }
 
-// ScopedKey returns the logical 4-tuple identity of r.
-func (r AcceptedRecord) ScopedKey() ScopedKey {
-	return ScopedKey{
-		SenderID:      r.SenderID,
-		ReceiverID:    r.ReceiverID,
-		ExchangeScope: r.ExchangeScope,
-		MessageID:     r.MessageID,
+// MessageKey returns the logical 3-tuple identity of r.
+func (r AcceptedRecord) MessageKey() MessageKey {
+	return MessageKey{
+		SenderID:   r.SenderID,
+		ReceiverID: r.ReceiverID,
+		MessageID:  r.MessageID,
 	}
 }
 
@@ -101,10 +99,10 @@ type Message struct {
 	ID                string           `json:"id"`
 	SenderID          string           `json:"sender_id"`
 	ReceiverID        string           `json:"receiver_id"`
-	ExchangeScope     string           `json:"exchange_scope"`
 	DescriptorRef     string           `json:"descriptor_ref"`
 	DescriptorBytes   []byte           `json:"-"`
 	Descriptor        Descriptor       `json:"-"`
+	AppData           []byte           `json:"app_data,omitempty"`
 	TotalContentBytes int64            `json:"total_content_bytes"`
 	Principal         PartInfo         `json:"principal"`
 	Attachments       []AttachmentInfo `json:"attachments"`
@@ -114,16 +112,15 @@ type Message struct {
 	AckReceipt        string           `json:"ack_receipt,omitempty"`
 }
 
-// ScopedKey returns the logical 4-tuple identity of m.
-func (m *Message) ScopedKey() ScopedKey {
+// MessageKey returns the logical 3-tuple identity of m.
+func (m *Message) MessageKey() MessageKey {
 	if m == nil {
-		return ScopedKey{}
+		return MessageKey{}
 	}
-	return ScopedKey{
-		SenderID:      m.SenderID,
-		ReceiverID:    m.ReceiverID,
-		ExchangeScope: m.ExchangeScope,
-		MessageID:     m.ID,
+	return MessageKey{
+		SenderID:   m.SenderID,
+		ReceiverID: m.ReceiverID,
+		MessageID:  m.ID,
 	}
 }
 
@@ -150,22 +147,22 @@ type AttachmentReader struct {
 
 // OutboxRequest configures outbox publication via Storage.CreateOutbox.
 type OutboxRequest struct {
-	ID            string // Optional; UUIDv4 generated if empty
-	SenderID      string // Optional; defaults to Storage LocalIdentity
-	ReceiverID    string // Optional; defaults to Storage PeerIdentity
-	ExchangeScope string // Optional; defaults to Storage DefaultScope ("default")
-	Payload       PayloadSource
-	Attachments   []AttachmentReader
+	ID          string // Optional; UUIDv4 generated if empty
+	SenderID    string // Optional; defaults to Storage LocalIdentity
+	ReceiverID  string // Optional; defaults to Storage PeerIdentity
+	AppData     []byte // Optional opaque application data (0..256 bytes)
+	Payload     PayloadSource
+	Attachments []AttachmentReader
 }
 
-// AckConfirmation binds an incoming ACK to both the ScopedKey and the exact published DescriptorRef.
+// AckConfirmation binds an incoming ACK to both the MessageKey and the exact published DescriptorRef.
 type AckConfirmation struct {
-	Key           ScopedKey
+	Key           MessageKey
 	DescriptorRef [32]byte
 	AckReceipt    string
 }
 
-// LookupResult reports durable acceptance state for a ScopedKey.
+// LookupResult reports durable acceptance state for a MessageKey.
 type LookupResult struct {
 	Accepted      bool       `json:"accepted"`
 	DescriptorRef [32]byte   `json:"-"`
@@ -174,7 +171,7 @@ type LookupResult struct {
 	AckReceipt    string     `json:"ack_receipt,omitempty"`
 }
 
-// AcceptanceStatus represents the HTTP JSON acceptance lookup entry for a message ID.
+// AcceptanceStatus represents the JSON acceptance lookup entry for a message ID.
 type AcceptanceStatus struct {
 	Accepted      bool       `json:"accepted"`
 	DescriptorRef string     `json:"descriptor_ref,omitempty"`
@@ -186,7 +183,6 @@ type AcceptanceStatus struct {
 type SigningConfig struct {
 	LocalIdentity            string
 	PeerIdentity             string
-	ExchangeScope            string // Optional; defaults to "default" when empty
 	PrivateKey               ed25519.PrivateKey
 	PeerPublicKey            ed25519.PublicKey
 	AdditionalPeerPublicKeys []ed25519.PublicKey // Optional extra peer public keys for zero-downtime key rotation
@@ -206,7 +202,7 @@ func (c SigningConfig) AllPeerPublicKeys() []ed25519.PublicKey {
 	return keys
 }
 
-// Storage manages versioned UMAI 0.2 outbox snapshots, atomic inbox commits, and durable scoped acceptance records.
+// Storage manages UMAI 0.2 outbox snapshots, atomic inbox commits, and durable acceptance records.
 type Storage struct {
 	mu                sync.RWMutex
 	dataDir           string
@@ -216,9 +212,8 @@ type Storage struct {
 	inboxDir          string
 	acceptedFile      string
 	maxUploadSize     int64
-	defaultScope      string
-	acceptedRecords   map[string]AcceptedRecord // keyed by ScopedKey.CanonicalString()
-	pendingCommits    map[string]*Message       // keyed by ScopedKey.CanonicalString()
+	acceptedRecords   map[string]AcceptedRecord // keyed by MessageKey.CanonicalString()
+	pendingCommits    map[string]*Message       // keyed by MessageKey.CanonicalString()
 	syncDirFn         func(string) error
 	signingConfigured bool
 	localIdentity     string
@@ -370,7 +365,7 @@ func readFormatMarker(formatPath string) (int, error) {
 	return marker.SpoolFormat, nil
 }
 
-// NewStorage initializes a version 2 spool directory and recovers durable accepted message records.
+// NewStorage initializes a spool directory and recovers durable accepted message records.
 func NewStorage(dataDir string, maxUploadSize int64) (*Storage, error) {
 	if err := EnsureSpoolDirV2(dataDir); err != nil {
 		return nil, err
@@ -409,7 +404,6 @@ func NewStorage(dataDir string, maxUploadSize int64) (*Storage, error) {
 		inboxDir:          inboxDir,
 		acceptedFile:      acceptedFile,
 		maxUploadSize:     maxUploadSize,
-		defaultScope:      DefaultExchangeScope,
 		acceptedRecords:   make(map[string]AcceptedRecord),
 		pendingCommits:    make(map[string]*Message),
 		syncDirFn:         SyncDir,
@@ -453,24 +447,6 @@ func (s *Storage) MaxUploadSize() int64 {
 	return s.maxUploadSize
 }
 
-// DefaultScope returns the default bilateral exchange scope used by single-scope helpers.
-func (s *Storage) DefaultScope() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.defaultScope
-}
-
-// SetDefaultScope configures the default bilateral exchange scope for single-scope helpers.
-func (s *Storage) SetDefaultScope(scope string) error {
-	if err := ValidateExchangeScope(scope); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.defaultScope = scope
-	return nil
-}
-
 // SetSyncDirForTesting overrides the directory-synchronization function (pass nil to restore default SyncDir).
 func (s *Storage) SetSyncDirForTesting(fn func(string) error) {
 	s.mu.Lock()
@@ -498,7 +474,7 @@ func (s *Storage) syncDirLocked(dirPath string) error {
 	return SyncDir(dirPath)
 }
 
-// SetSigningConfig configures explicit local and peer identities, optional default scope, and Ed25519 keys.
+// SetSigningConfig configures explicit local and peer identities and Ed25519 keys.
 func (s *Storage) SetSigningConfig(cfg SigningConfig) error {
 	if err := ValidateEndpointIdentity(cfg.LocalIdentity); err != nil {
 		return err
@@ -508,13 +484,6 @@ func (s *Storage) SetSigningConfig(cfg SigningConfig) error {
 	}
 	if cfg.LocalIdentity == cfg.PeerIdentity {
 		return ErrInvalidIdentity
-	}
-	scope := s.DefaultScope()
-	if cfg.ExchangeScope != "" {
-		if err := ValidateExchangeScope(cfg.ExchangeScope); err != nil {
-			return err
-		}
-		scope = cfg.ExchangeScope
 	}
 	if len(cfg.PrivateKey) != ed25519.PrivateKeySize {
 		return ErrSigningNotConfigured
@@ -544,7 +513,6 @@ func (s *Storage) SetSigningConfig(cfg SigningConfig) error {
 	defer s.mu.Unlock()
 	s.localIdentity = cfg.LocalIdentity
 	s.peerIdentity = cfg.PeerIdentity
-	s.defaultScope = scope
 	s.ownPubKey = ownPub
 	s.ownPrivKey = ownPriv
 	s.peerPubKey = copiedPeerKeys[0]
@@ -588,7 +556,7 @@ func (s *Storage) PeerPublicKeyHex() string {
 	return hex.EncodeToString(s.peerPubKey)
 }
 
-func (s *Storage) defaultOutboxKeyLocked(cleanID string) ScopedKey {
+func (s *Storage) defaultOutboxKeyLocked(cleanID string) MessageKey {
 	sender := s.localIdentity
 	receiver := s.peerIdentity
 	if !s.signingConfigured {
@@ -599,15 +567,14 @@ func (s *Storage) defaultOutboxKeyLocked(cleanID string) ScopedKey {
 			receiver = unsignedDefaultReceive
 		}
 	}
-	return ScopedKey{
-		SenderID:      sender,
-		ReceiverID:    receiver,
-		ExchangeScope: s.defaultScope,
-		MessageID:     cleanID,
+	return MessageKey{
+		SenderID:   sender,
+		ReceiverID: receiver,
+		MessageID:  cleanID,
 	}
 }
 
-func (s *Storage) defaultInboxKeyLocked(cleanID string) ScopedKey {
+func (s *Storage) defaultInboxKeyLocked(cleanID string) MessageKey {
 	sender := s.peerIdentity
 	receiver := s.localIdentity
 	if !s.signingConfigured {
@@ -618,16 +585,15 @@ func (s *Storage) defaultInboxKeyLocked(cleanID string) ScopedKey {
 			receiver = unsignedDefaultReceive
 		}
 	}
-	return ScopedKey{
-		SenderID:      sender,
-		ReceiverID:    receiver,
-		ExchangeScope: s.defaultScope,
-		MessageID:     cleanID,
+	return MessageKey{
+		SenderID:   sender,
+		ReceiverID: receiver,
+		MessageID:  cleanID,
 	}
 }
 
 // OutboxDirKey returns the on-disk directory name ("m-<sha256_hex>") for an outbox message ID
-// under this Storage's default sender/receiver/scope context.
+// under this Storage's default sender/receiver context.
 func (s *Storage) OutboxDirKey(id string) (string, error) {
 	cleanID, err := SanitizeID(id)
 	if err != nil {
@@ -636,11 +602,11 @@ func (s *Storage) OutboxDirKey(id string) (string, error) {
 	s.mu.RLock()
 	k := s.defaultOutboxKeyLocked(cleanID)
 	s.mu.RUnlock()
-	return ScopedStorageDirKey(k)
+	return MessageStorageDirKey(k)
 }
 
 // InboxDirKey returns the on-disk directory name ("m-<sha256_hex>") for an inbox message ID
-// under this Storage's default peer/local/scope context.
+// under this Storage's default peer/local context.
 func (s *Storage) InboxDirKey(id string) (string, error) {
 	cleanID, err := SanitizeID(id)
 	if err != nil {
@@ -649,7 +615,7 @@ func (s *Storage) InboxDirKey(id string) (string, error) {
 	s.mu.RLock()
 	k := s.defaultInboxKeyLocked(cleanID)
 	s.mu.RUnlock()
-	return ScopedStorageDirKey(k)
+	return MessageStorageDirKey(k)
 }
 
 // SanitizeFilename strips directory elements and keeps only a safe base filename (rejecting ".", "..", and ".DS_Store").
@@ -826,14 +792,19 @@ func buildMessageModel(desc Descriptor, descBytes []byte, descRef [32]byte, meta
 	descCopy := make([]byte, len(descBytes))
 	copy(descCopy, descBytes)
 
+	var appDataCopy []byte
+	if len(desc.AppData) > 0 {
+		appDataCopy = cloneAppData(desc.AppData)
+	}
+
 	msg := &Message{
 		ID:                desc.MessageID,
 		SenderID:          desc.SenderID,
 		ReceiverID:        desc.ReceiverID,
-		ExchangeScope:     desc.ExchangeScope,
 		DescriptorRef:     refHex,
 		DescriptorBytes:   descCopy,
 		Descriptor:        desc,
+		AppData:           appDataCopy,
 		TotalContentBytes: int64(desc.TotalContentBytes),
 		Principal:         prin,
 		Attachments:       atts,
@@ -895,7 +866,8 @@ func readMessageSnapshot(dirPath string) (*Message, error) {
 type stageBuildParams struct {
 	parentTempDir     string
 	prefix            string
-	key               ScopedKey
+	key               MessageKey
+	appData           []byte
 	payload           PayloadSource
 	attachments       []AttachmentReader
 	maxPayloadBytes   int64
@@ -914,6 +886,9 @@ type stageBuildParams struct {
 func stageFromReaders(p stageBuildParams) (string, *Message, [32]byte, error) {
 	if !p.payload.IsConfigured() {
 		return "", nil, [32]byte{}, ErrMissingPayload
+	}
+	if err := ValidateAppData(p.appData); err != nil {
+		return "", nil, [32]byte{}, err
 	}
 	if len(p.attachments) > MaxAttachmentsPerMessage {
 		return "", nil, [32]byte{}, ErrTooManyAttachments
@@ -978,7 +953,7 @@ func stageFromReaders(p stageBuildParams) (string, *Message, [32]byte, error) {
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return "", nil, [32]byte{}, err
 	}
-	dirKey := scopedStorageDirKeyUnchecked(p.key)
+	dirKey := messageStorageDirKeyUnchecked(p.key)
 	tmpDir := filepath.Join(p.parentTempDir, fmt.Sprintf("%s-%s-%s", p.prefix, dirKey, hex.EncodeToString(nonce[:])))
 	partsDir := filepath.Join(tmpDir, partsSubdirName)
 	if err := os.Mkdir(tmpDir, 0700); err != nil {
@@ -1034,10 +1009,10 @@ func stageFromReaders(p stageBuildParams) (string, *Message, [32]byte, error) {
 		Version:           DescriptorVersionV1,
 		SenderID:          p.key.SenderID,
 		ReceiverID:        p.key.ReceiverID,
-		ExchangeScope:     p.key.ExchangeScope,
 		MessageID:         p.key.MessageID,
 		TotalContentBytes: totalBytes,
 		Parts:             parts,
+		AppData:           cloneAppData(p.appData),
 	}
 	descBytes, err := EncodeDescriptor(desc)
 	if err != nil {
@@ -1109,6 +1084,9 @@ func (s *Storage) CreateOutbox(req OutboxRequest) (*Message, error) {
 	if !req.Payload.IsConfigured() {
 		return nil, ErrMissingPayload
 	}
+	if err := ValidateAppData(req.AppData); err != nil {
+		return nil, err
+	}
 	if len(req.Attachments) > MaxAttachmentsPerMessage {
 		return nil, ErrTooManyAttachments
 	}
@@ -1137,11 +1115,10 @@ func (s *Storage) CreateOutbox(req OutboxRequest) (*Message, error) {
 		syncFn = SyncDir
 	}
 
-	key := ScopedKey{
-		SenderID:      defKey.SenderID,
-		ReceiverID:    defKey.ReceiverID,
-		ExchangeScope: defKey.ExchangeScope,
-		MessageID:     msgID,
+	key := MessageKey{
+		SenderID:   defKey.SenderID,
+		ReceiverID: defKey.ReceiverID,
+		MessageID:  msgID,
 	}
 	if req.SenderID != "" {
 		key.SenderID = req.SenderID
@@ -1149,14 +1126,11 @@ func (s *Storage) CreateOutbox(req OutboxRequest) (*Message, error) {
 	if req.ReceiverID != "" {
 		key.ReceiverID = req.ReceiverID
 	}
-	if req.ExchangeScope != "" {
-		key.ExchangeScope = req.ExchangeScope
-	}
 	if err := key.Validate(); err != nil {
 		return nil, err
 	}
 
-	dirKey := scopedStorageDirKeyUnchecked(key)
+	dirKey := messageStorageDirKeyUnchecked(key)
 	msgDir := filepath.Join(s.outboxDir, dirKey)
 
 	// Fast pre-check before streaming parts
@@ -1164,7 +1138,7 @@ func (s *Storage) CreateOutbox(req OutboxRequest) (*Message, error) {
 	if _, err := os.Stat(msgDir); err == nil {
 		existing, rErr := readMessageSnapshot(msgDir)
 		s.mu.RUnlock()
-		if rErr == nil && existing.ScopedKey() != key {
+		if rErr == nil && existing.MessageKey() != key {
 			return nil, ErrStorageCollision
 		}
 		return nil, ErrAlreadyPublished
@@ -1176,6 +1150,7 @@ func (s *Storage) CreateOutbox(req OutboxRequest) (*Message, error) {
 		parentTempDir:   s.stagingDir,
 		prefix:          "outbox",
 		key:             key,
+		appData:         req.AppData,
 		payload:         req.Payload,
 		attachments:     req.Attachments,
 		maxPayloadBytes: s.maxUploadSize,
@@ -1194,7 +1169,7 @@ func (s *Storage) CreateOutbox(req OutboxRequest) (*Message, error) {
 
 	if _, err := os.Stat(msgDir); err == nil {
 		_ = os.RemoveAll(tmpDir)
-		if existing, rErr := readMessageSnapshot(msgDir); rErr == nil && existing.ScopedKey() != key {
+		if existing, rErr := readMessageSnapshot(msgDir); rErr == nil && existing.MessageKey() != key {
 			return nil, ErrStorageCollision
 		}
 		return nil, ErrAlreadyPublished
@@ -1206,7 +1181,7 @@ func (s *Storage) CreateOutbox(req OutboxRequest) (*Message, error) {
 	if err := os.Rename(tmpDir, msgDir); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		if _, statErr := os.Stat(msgDir); statErr == nil {
-			if existing, rErr := readMessageSnapshot(msgDir); rErr == nil && existing.ScopedKey() != key {
+			if existing, rErr := readMessageSnapshot(msgDir); rErr == nil && existing.MessageKey() != key {
 				return nil, ErrStorageCollision
 			}
 			return nil, ErrAlreadyPublished
@@ -1219,7 +1194,7 @@ func (s *Storage) CreateOutbox(req OutboxRequest) (*Message, error) {
 	return msg, nil
 }
 
-// CreateOutboxMessage creates an immutable message snapshot using the configured default scope and auto-generated UUIDv4 ID.
+// CreateOutboxMessage creates an immutable message snapshot using auto-generated UUIDv4 ID.
 func (s *Storage) CreateOutboxMessage(payload PayloadSource, attachments []AttachmentReader) (*Message, error) {
 	return s.CreateOutbox(OutboxRequest{
 		Payload:     payload,
@@ -1236,18 +1211,18 @@ func (s *Storage) CreateOutboxMessageWithID(id string, payload PayloadSource, at
 	})
 }
 
-func (s *Storage) resolveOutboxScopedLocked(key ScopedKey) (string, *Message, error) {
+func (s *Storage) resolveOutboxKeyLocked(key MessageKey) (string, *Message, error) {
 	if err := key.Validate(); err != nil {
 		return "", nil, err
 	}
-	dirKey := scopedStorageDirKeyUnchecked(key)
+	dirKey := messageStorageDirKeyUnchecked(key)
 	primaryDir := filepath.Join(s.outboxDir, dirKey)
 	if fi, err := os.Stat(primaryDir); err == nil && fi.IsDir() {
 		msg, readErr := readMessageSnapshot(primaryDir)
 		if readErr != nil {
 			return primaryDir, nil, readErr
 		}
-		if msg.ScopedKey() != key {
+		if msg.MessageKey() != key {
 			return primaryDir, nil, ErrStorageCollision
 		}
 		return primaryDir, msg, nil
@@ -1257,18 +1232,18 @@ func (s *Storage) resolveOutboxScopedLocked(key ScopedKey) (string, *Message, er
 	return "", nil, ErrNotFound
 }
 
-func (s *Storage) resolveInboxScopedLocked(key ScopedKey) (string, *Message, error) {
+func (s *Storage) resolveInboxKeyLocked(key MessageKey) (string, *Message, error) {
 	if err := key.Validate(); err != nil {
 		return "", nil, err
 	}
-	dirKey := scopedStorageDirKeyUnchecked(key)
+	dirKey := messageStorageDirKeyUnchecked(key)
 	primaryDir := filepath.Join(s.inboxDir, dirKey)
 	if fi, err := os.Stat(primaryDir); err == nil && fi.IsDir() {
 		msg, readErr := readMessageSnapshot(primaryDir)
 		if readErr != nil {
 			return primaryDir, nil, readErr
 		}
-		if msg.ScopedKey() != key {
+		if msg.MessageKey() != key {
 			return primaryDir, nil, ErrStorageCollision
 		}
 		return primaryDir, msg, nil
@@ -1301,10 +1276,10 @@ func (s *Storage) ListOutbox() ([]*Message, error) {
 		if err != nil {
 			continue
 		}
-		if dirName != scopedStorageDirKeyUnchecked(msg.ScopedKey()) {
+		if dirName != messageStorageDirKeyUnchecked(msg.MessageKey()) {
 			continue
 		}
-		canon := msg.ScopedKey().CanonicalString()
+		canon := msg.MessageKey().CanonicalString()
 		if seen[canon] {
 			continue
 		}
@@ -1312,24 +1287,6 @@ func (s *Storage) ListOutbox() ([]*Message, error) {
 		messages = append(messages, msg)
 	}
 	return messages, nil
-}
-
-// ListOutboxByScope returns all active outbox messages matching exchangeScope.
-func (s *Storage) ListOutboxByScope(exchangeScope string) ([]*Message, error) {
-	if err := ValidateExchangeScope(exchangeScope); err != nil {
-		return nil, err
-	}
-	all, err := s.ListOutbox()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*Message, 0, len(all))
-	for _, m := range all {
-		if m.ExchangeScope == exchangeScope {
-			out = append(out, m)
-		}
-	}
-	return out, nil
 }
 
 // ListOutboxIDs returns message IDs currently in the outbox.
@@ -1345,19 +1302,19 @@ func (s *Storage) ListOutboxIDs() ([]string, error) {
 	return ids, nil
 }
 
-// GetOutboxMessageScoped retrieves a specific outbox message by ScopedKey.
-func (s *Storage) GetOutboxMessageScoped(key ScopedKey) (*Message, error) {
+// GetOutboxMessageByKey retrieves a specific outbox message by MessageKey.
+func (s *Storage) GetOutboxMessageByKey(key MessageKey) (*Message, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	_, msg, err := s.resolveOutboxScopedLocked(key)
+	_, msg, err := s.resolveOutboxKeyLocked(key)
 	if err != nil {
 		return nil, err
 	}
 	return msg, nil
 }
 
-// GetOutboxMessage retrieves an outbox message by ID under the default sender/receiver/scope context
+// GetOutboxMessage retrieves an outbox message by ID under the default sender/receiver context
 // (falling back to unique ID match in outbox if published externally with custom identities).
 func (s *Storage) GetOutboxMessage(id string) (*Message, error) {
 	cleanID, err := SanitizeID(id)
@@ -1368,11 +1325,10 @@ func (s *Storage) GetOutboxMessage(id string) (*Message, error) {
 	defer s.mu.RUnlock()
 
 	defKey := s.defaultOutboxKeyLocked(cleanID)
-	if _, msg, err := s.resolveOutboxScopedLocked(defKey); err == nil {
+	if _, msg, err := s.resolveOutboxKeyLocked(defKey); err == nil {
 		return msg, nil
 	}
 
-	// Fallback scan for single-ID lookup when external CLI published under explicit identities in this spool.
 	_, msg, err := s.findUniqueDirByIDLocked(s.outboxDir, cleanID)
 	if err != nil {
 		return nil, err
@@ -1396,7 +1352,7 @@ func (s *Storage) findUniqueDirByIDLocked(parentDir, cleanID string) (string, *M
 		if rErr != nil {
 			continue
 		}
-		if entry.Name() != scopedStorageDirKeyUnchecked(msg.ScopedKey()) {
+		if entry.Name() != messageStorageDirKeyUnchecked(msg.MessageKey()) {
 			continue
 		}
 		if msg.ID == cleanID {
@@ -1414,12 +1370,12 @@ func (s *Storage) findUniqueDirByIDLocked(parentDir, cleanID string) (string, *M
 }
 
 // OpenOutboxPart opens a read-only handle to partIndex (0 = principal, 1..N = attachments) of an outbox message.
-func (s *Storage) OpenOutboxPart(key ScopedKey, partIndex int) (io.ReadCloser, error) {
+func (s *Storage) OpenOutboxPart(key MessageKey, partIndex int) (io.ReadCloser, error) {
 	if partIndex < 0 {
 		return nil, ErrNotFound
 	}
 	s.mu.RLock()
-	msgDir, msg, err := s.resolveOutboxScopedLocked(key)
+	msgDir, msg, err := s.resolveOutboxKeyLocked(key)
 	s.mu.RUnlock()
 	if err != nil {
 		return nil, err
@@ -1430,8 +1386,8 @@ func (s *Storage) OpenOutboxPart(key ScopedKey, partIndex int) (io.ReadCloser, e
 	return os.Open(filepath.Join(msgDir, partsSubdirName, partFileName(partIndex)))
 }
 
-// ReadOutboxPrincipalScoped reads the exact principal bytes of an outbox message identified by ScopedKey.
-func (s *Storage) ReadOutboxPrincipalScoped(key ScopedKey) ([]byte, error) {
+// ReadOutboxPrincipalByKey reads the exact principal bytes of an outbox message identified by MessageKey.
+func (s *Storage) ReadOutboxPrincipalByKey(key MessageKey) ([]byte, error) {
 	rc, err := s.OpenOutboxPart(key, 0)
 	if err != nil {
 		return nil, err
@@ -1447,7 +1403,7 @@ func (s *Storage) ReadOutboxPrincipal(id string) ([]byte, error) {
 		return nil, err
 	}
 	s.mu.RLock()
-	msgDir, _, err := s.resolveOutboxScopedLocked(s.defaultOutboxKeyLocked(cleanID))
+	msgDir, _, err := s.resolveOutboxKeyLocked(s.defaultOutboxKeyLocked(cleanID))
 	if err != nil {
 		msgDir, _, err = s.findUniqueDirByIDLocked(s.outboxDir, cleanID)
 	}
@@ -1469,7 +1425,7 @@ func (s *Storage) GetOutboxAttachmentPath(id, attachmentName string) (string, er
 	}
 
 	s.mu.RLock()
-	msgDir, msg, err := s.resolveOutboxScopedLocked(s.defaultOutboxKeyLocked(cleanID))
+	msgDir, msg, err := s.resolveOutboxKeyLocked(s.defaultOutboxKeyLocked(cleanID))
 	if err != nil {
 		msgDir, msg, err = s.findUniqueDirByIDLocked(s.outboxDir, cleanID)
 	}
@@ -1490,7 +1446,7 @@ func (s *Storage) GetOutboxAttachmentPath(id, attachmentName string) (string, er
 	return "", ErrNotFound
 }
 
-// AcknowledgeOutbox retires acknowledged outbox snapshots ONLY when ScopedKey, DescriptorRef,
+// AcknowledgeOutbox retires acknowledged outbox snapshots ONLY when MessageKey, DescriptorRef,
 // peer receiver identity, and the mandatory Ed25519 acceptance receipt (UMAI-ACK-V2) all verify.
 func (s *Storage) AcknowledgeOutbox(acks []AckConfirmation) error {
 	s.mu.Lock()
@@ -1505,7 +1461,7 @@ func (s *Storage) AcknowledgeOutbox(acks []AckConfirmation) error {
 		if err := ack.Key.Validate(); err != nil {
 			return err
 		}
-		msgDir, outMsg, resolveErr := s.resolveOutboxScopedLocked(ack.Key)
+		msgDir, outMsg, resolveErr := s.resolveOutboxKeyLocked(ack.Key)
 		if resolveErr != nil {
 			if errors.Is(resolveErr, ErrNotFound) {
 				continue
@@ -1541,16 +1497,16 @@ func (s *Storage) AcknowledgeOutbox(acks []AckConfirmation) error {
 	return nil
 }
 
-// CancelOutboxScoped locally removes an unacknowledged outbox message owned by this spool
-// (matching exact ScopedKey and DescriptorRef), e.g. when a local operator cancels a refused message.
-func (s *Storage) CancelOutboxScoped(key ScopedKey, expectedRef [32]byte) error {
+// CancelOutbox locally removes an unacknowledged outbox message owned by this spool
+// (matching exact MessageKey and DescriptorRef), e.g. when a local operator cancels a refused message.
+func (s *Storage) CancelOutbox(key MessageKey, expectedRef [32]byte) error {
 	if err := key.Validate(); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	msgDir, outMsg, err := s.resolveOutboxScopedLocked(key)
+	msgDir, outMsg, err := s.resolveOutboxKeyLocked(key)
 	if err != nil {
 		return err
 	}
@@ -1567,7 +1523,7 @@ func (s *Storage) CancelOutboxScoped(key ScopedKey, expectedRef [32]byte) error 
 	return s.syncDirLocked(s.outboxDir)
 }
 
-// AcknowledgeMessagesVerified verifies standalone Ed25519 receipts and retires acknowledged messages under default scope.
+// AcknowledgeMessagesVerified verifies standalone Ed25519 receipts and retires acknowledged messages.
 func (s *Storage) AcknowledgeMessagesVerified(ids []string, receipts map[string]string) error {
 	s.mu.RLock()
 	if !s.signingConfigured {
@@ -1581,7 +1537,7 @@ func (s *Storage) AcknowledgeMessagesVerified(ids []string, receipts map[string]
 			continue
 		}
 		key := s.defaultOutboxKeyLocked(cleanID)
-		_, outMsg, resolveErr := s.resolveOutboxScopedLocked(key)
+		_, outMsg, resolveErr := s.resolveOutboxKeyLocked(key)
 		if errors.Is(resolveErr, ErrNotFound) {
 			_, outMsg, resolveErr = s.findUniqueDirByIDLocked(s.outboxDir, cleanID)
 		}
@@ -1602,7 +1558,7 @@ func (s *Storage) AcknowledgeMessagesVerified(ids []string, receipts map[string]
 			recHex = receipts[cleanID]
 		}
 		acks = append(acks, AckConfirmation{
-			Key:           outMsg.ScopedKey(),
+			Key:           outMsg.MessageKey(),
 			DescriptorRef: refBytes,
 			AckReceipt:    recHex,
 		})
@@ -1613,11 +1569,11 @@ func (s *Storage) AcknowledgeMessagesVerified(ids []string, receipts map[string]
 }
 
 // -----------------------------------------------------------------------------
-// Inbox & Scoped Acceptance Management (Sink Operations)
+// Inbox & Acceptance Management (Sink Operations)
 // -----------------------------------------------------------------------------
 
-// IsAcceptedScoped reports whether key has been durably accepted.
-func (s *Storage) IsAcceptedScoped(key ScopedKey) bool {
+// IsAcceptedKey reports whether key has been durably accepted.
+func (s *Storage) IsAcceptedKey(key MessageKey) bool {
 	if err := key.Validate(); err != nil {
 		return false
 	}
@@ -1635,14 +1591,12 @@ func (s *Storage) IsAccepted(id string) bool {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if _, ok := s.acceptedRecords[s.defaultInboxKeyLocked(cleanID).CanonicalString()]; ok {
-		return true
-	}
-	return false
+	_, ok := s.acceptedRecords[s.defaultInboxKeyLocked(cleanID).CanonicalString()]
+	return ok
 }
 
-// GetAcceptedRecordScoped returns the AcceptedRecord for key if present.
-func (s *Storage) GetAcceptedRecordScoped(key ScopedKey) (AcceptedRecord, bool) {
+// GetAcceptedRecordByKey returns the AcceptedRecord for key if present.
+func (s *Storage) GetAcceptedRecordByKey(key MessageKey) (AcceptedRecord, bool) {
 	if err := key.Validate(); err != nil {
 		return AcceptedRecord{}, false
 	}
@@ -1664,8 +1618,8 @@ func (s *Storage) GetAcceptedRecord(id string) (AcceptedRecord, bool) {
 	return rec, ok
 }
 
-// LookupAcceptance checks a bounded batch of ScopedKeys, finalizing any pending durability commits first.
-func (s *Storage) LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupResult, error) {
+// LookupAcceptance checks a bounded batch of MessageKeys, finalizing any pending durability commits first.
+func (s *Storage) LookupAcceptance(keys []MessageKey) (map[MessageKey]LookupResult, error) {
 	if len(keys) > MaxBatchIDs {
 		return nil, ErrTooManyIDs
 	}
@@ -1684,7 +1638,7 @@ func (s *Storage) LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupResult
 		}
 	}
 	if !hasPending {
-		out := s.buildScopedLookupLocked(keys)
+		out := s.buildKeyLookupLocked(keys)
 		s.mu.RUnlock()
 		return out, nil
 	}
@@ -1700,11 +1654,11 @@ func (s *Storage) LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupResult
 			}
 		}
 	}
-	return s.buildScopedLookupLocked(keys), nil
+	return s.buildKeyLookupLocked(keys), nil
 }
 
-func (s *Storage) buildScopedLookupLocked(keys []ScopedKey) map[ScopedKey]LookupResult {
-	res := make(map[ScopedKey]LookupResult, len(keys))
+func (s *Storage) buildKeyLookupLocked(keys []MessageKey) map[MessageKey]LookupResult {
+	res := make(map[MessageKey]LookupResult, len(keys))
 	for _, k := range keys {
 		if _, exists := res[k]; exists {
 			continue
@@ -1731,17 +1685,17 @@ func (s *Storage) buildScopedLookupLocked(keys []ScopedKey) map[ScopedKey]Lookup
 }
 
 // CheckOffer evaluates an offered canonical CBOR descriptor against durable acceptance history:
-//   - Absent ScopedKey -> LookupResult{Accepted: false}, nil
-//   - Matching ScopedKey + DescriptorRef -> LookupResult{Accepted: true, ...}, nil (Rule 5 repeat ACK, even after inbox deletion)
-//   - Matching ScopedKey + DIFFERENT DescriptorRef -> ErrConflictingDuplicate
+//   - Absent MessageKey -> LookupResult{Accepted: false}, nil
+//   - Matching MessageKey + DescriptorRef -> LookupResult{Accepted: true, ...}, nil (Rule 5 repeat ACK, even after inbox deletion)
+//   - Matching MessageKey + DIFFERENT DescriptorRef -> ErrConflictingDuplicate
 func (s *Storage) CheckOffer(canonicalDescBytes []byte) (LookupResult, error) {
 	desc, err := DecodeDescriptor(canonicalDescBytes)
 	if err != nil {
 		return LookupResult{}, err
 	}
 	offeredRef := computeDescriptorRefUnchecked(canonicalDescBytes)
-	key := desc.ScopedKey()
-	batch, err := s.LookupAcceptance([]ScopedKey{key})
+	key := desc.MessageKey()
+	batch, err := s.LookupAcceptance([]MessageKey{key})
 	if err != nil {
 		return LookupResult{}, err
 	}
@@ -1755,13 +1709,13 @@ func (s *Storage) CheckOffer(canonicalDescBytes []byte) (LookupResult, error) {
 	return found, nil
 }
 
-// GetAcceptance checks message IDs under the default inbox context for HTTP spool compatibility.
+// GetAcceptance checks message IDs under the default inbox context.
 func (s *Storage) GetAcceptance(ids []string) (map[string]AcceptanceStatus, error) {
 	if len(ids) > MaxBatchIDs {
 		return nil, ErrTooManyIDs
 	}
 	s.mu.RLock()
-	keys := make([]ScopedKey, 0, len(ids))
+	keys := make([]MessageKey, 0, len(ids))
 	cleanIDs := make([]string, 0, len(ids))
 	for _, rawID := range ids {
 		cleanID, err := SanitizeID(rawID)
@@ -1818,7 +1772,7 @@ func (s *Storage) ListAcceptedReceipts() map[string]string {
 	return receipts
 }
 
-// ListAcceptedRecords returns a copy of all confirmed AcceptedRecord entries keyed by ScopedKey.CanonicalString().
+// ListAcceptedRecords returns a copy of all confirmed AcceptedRecord entries keyed by MessageKey.CanonicalString().
 func (s *Storage) ListAcceptedRecords() map[string]AcceptedRecord {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1850,10 +1804,10 @@ func (s *Storage) ListInbox() ([]*Message, error) {
 		if err != nil {
 			continue
 		}
-		if dirName != scopedStorageDirKeyUnchecked(msg.ScopedKey()) {
+		if dirName != messageStorageDirKeyUnchecked(msg.MessageKey()) {
 			continue
 		}
-		canon := msg.ScopedKey().CanonicalString()
+		canon := msg.MessageKey().CanonicalString()
 		if _, ok := s.acceptedRecords[canon]; !ok || seen[canon] {
 			continue
 		}
@@ -1863,8 +1817,8 @@ func (s *Storage) ListInbox() ([]*Message, error) {
 	return msgs, nil
 }
 
-// GetInboxMessageScoped retrieves a committed inbox message by ScopedKey.
-func (s *Storage) GetInboxMessageScoped(key ScopedKey) (*Message, error) {
+// GetInboxMessageByKey retrieves a committed inbox message by MessageKey.
+func (s *Storage) GetInboxMessageByKey(key MessageKey) (*Message, error) {
 	if err := key.Validate(); err != nil {
 		return nil, err
 	}
@@ -1874,24 +1828,39 @@ func (s *Storage) GetInboxMessageScoped(key ScopedKey) (*Message, error) {
 	if _, ok := s.acceptedRecords[key.CanonicalString()]; !ok {
 		return nil, ErrNotFound
 	}
-	_, msg, err := s.resolveInboxScopedLocked(key)
+	_, msg, err := s.resolveInboxKeyLocked(key)
 	return msg, err
 }
 
-// GetInboxMessage retrieves a committed inbox message by ID under the default inbox context.
+// GetInboxMessage retrieves a committed inbox message by ID under the default inbox context
+// (falling back to unique ID match in inbox if accepted under custom identities).
 func (s *Storage) GetInboxMessage(id string) (*Message, error) {
 	cleanID, err := SanitizeID(id)
 	if err != nil {
 		return nil, err
 	}
 	s.mu.RLock()
-	key := s.defaultInboxKeyLocked(cleanID)
-	s.mu.RUnlock()
-	return s.GetInboxMessageScoped(key)
+	defer s.mu.RUnlock()
+
+	defKey := s.defaultInboxKeyLocked(cleanID)
+	if _, ok := s.acceptedRecords[defKey.CanonicalString()]; ok {
+		if _, msg, err := s.resolveInboxKeyLocked(defKey); err == nil {
+			return msg, nil
+		}
+	}
+
+	_, msg, err := s.findUniqueDirByIDLocked(s.inboxDir, cleanID)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := s.acceptedRecords[msg.MessageKey().CanonicalString()]; !ok {
+		return nil, ErrNotFound
+	}
+	return msg, nil
 }
 
 // OpenInboxPart opens a read-only handle to partIndex (0 = principal, 1..N = attachments) of a committed inbox message.
-func (s *Storage) OpenInboxPart(key ScopedKey, partIndex int) (io.ReadCloser, error) {
+func (s *Storage) OpenInboxPart(key MessageKey, partIndex int) (io.ReadCloser, error) {
 	if partIndex < 0 {
 		return nil, ErrNotFound
 	}
@@ -1903,7 +1872,7 @@ func (s *Storage) OpenInboxPart(key ScopedKey, partIndex int) (io.ReadCloser, er
 		s.mu.RUnlock()
 		return nil, ErrNotFound
 	}
-	msgDir, msg, err := s.resolveInboxScopedLocked(key)
+	msgDir, msg, err := s.resolveInboxKeyLocked(key)
 	s.mu.RUnlock()
 	if err != nil {
 		return nil, err
@@ -1914,8 +1883,8 @@ func (s *Storage) OpenInboxPart(key ScopedKey, partIndex int) (io.ReadCloser, er
 	return os.Open(filepath.Join(msgDir, partsSubdirName, partFileName(partIndex)))
 }
 
-// ReadInboxPrincipalScoped reads the exact principal bytes of an accepted inbox message by ScopedKey.
-func (s *Storage) ReadInboxPrincipalScoped(key ScopedKey) ([]byte, error) {
+// ReadInboxPrincipalByKey reads the exact principal bytes of an accepted inbox message by MessageKey.
+func (s *Storage) ReadInboxPrincipalByKey(key MessageKey) ([]byte, error) {
 	rc, err := s.OpenInboxPart(key, 0)
 	if err != nil {
 		return nil, err
@@ -1924,16 +1893,13 @@ func (s *Storage) ReadInboxPrincipalScoped(key ScopedKey) ([]byte, error) {
 	return io.ReadAll(rc)
 }
 
-// ReadInboxPrincipal reads the exact principal bytes of an accepted inbox message by ID under default scope.
+// ReadInboxPrincipal reads the exact principal bytes of an accepted inbox message by ID.
 func (s *Storage) ReadInboxPrincipal(id string) ([]byte, error) {
-	cleanID, err := SanitizeID(id)
+	msg, err := s.GetInboxMessage(id)
 	if err != nil {
 		return nil, err
 	}
-	s.mu.RLock()
-	key := s.defaultInboxKeyLocked(cleanID)
-	s.mu.RUnlock()
-	return s.ReadInboxPrincipalScoped(key)
+	return s.ReadInboxPrincipalByKey(msg.MessageKey())
 }
 
 // GetInboxAttachmentPath returns the generated part file path for a named attachment in inbox.
@@ -1948,11 +1914,18 @@ func (s *Storage) GetInboxAttachmentPath(id, attachmentName string) (string, err
 
 	s.mu.RLock()
 	key := s.defaultInboxKeyLocked(cleanID)
-	if _, ok := s.acceptedRecords[key.CanonicalString()]; !ok {
-		s.mu.RUnlock()
-		return "", ErrNotFound
+	var msgDir string
+	var msg *Message
+	if _, ok := s.acceptedRecords[key.CanonicalString()]; ok {
+		msgDir, msg, err = s.resolveInboxKeyLocked(key)
+	} else {
+		msgDir, msg, err = s.findUniqueDirByIDLocked(s.inboxDir, cleanID)
+		if err == nil {
+			if _, ok := s.acceptedRecords[msg.MessageKey().CanonicalString()]; !ok {
+				err = ErrNotFound
+			}
+		}
 	}
-	msgDir, msg, err := s.resolveInboxScopedLocked(key)
 	s.mu.RUnlock()
 	if err != nil {
 		return "", err
@@ -1970,13 +1943,13 @@ func (s *Storage) GetInboxAttachmentPath(id, attachmentName string) (string, err
 	return "", ErrNotFound
 }
 
-// DeleteInboxMessageScoped removes a delivered inbox directory in one atomic rename-then-purge operation
-// while retaining its durable acceptance record in accepted.json for Rule 5 repeated ACKs.
-func (s *Storage) DeleteInboxMessageScoped(key ScopedKey) error {
+// DeleteInboxMessageByKey removes a delivered inbox directory in one atomic rename-then-purge operation
+// while retaining its durable acceptance record in accepted.ndjson for Rule 5 repeated ACKs.
+func (s *Storage) DeleteInboxMessageByKey(key MessageKey) error {
 	if err := key.Validate(); err != nil {
 		return err
 	}
-	dirKey := scopedStorageDirKeyUnchecked(key)
+	dirKey := messageStorageDirKeyUnchecked(key)
 	targetDir := filepath.Join(s.inboxDir, dirKey)
 
 	var nonce [8]byte
@@ -1998,7 +1971,7 @@ func (s *Storage) DeleteInboxMessageScoped(key ScopedKey) error {
 	return syncErr
 }
 
-// DeleteInboxMessage removes a delivered inbox message under default scope while keeping accepted.json intact.
+// DeleteInboxMessage removes a delivered inbox message by ID while keeping accepted.ndjson intact.
 func (s *Storage) DeleteInboxMessage(id string) error {
 	cleanID, err := SanitizeID(id)
 	if err != nil {
@@ -2007,7 +1980,7 @@ func (s *Storage) DeleteInboxMessage(id string) error {
 	s.mu.RLock()
 	key := s.defaultInboxKeyLocked(cleanID)
 	s.mu.RUnlock()
-	return s.DeleteInboxMessageScoped(key)
+	return s.DeleteInboxMessageByKey(key)
 }
 
 // AcceptDescriptorMessage validates canonicalDescBytes, verifies the mandatory Ed25519 object signature
@@ -2048,8 +2021,8 @@ func (s *Storage) AcceptDescriptorMessage(canonicalDescBytes []byte, partReaders
 		return nil, err
 	}
 
-	key := desc.ScopedKey()
-	dirKey := scopedStorageDirKeyUnchecked(key)
+	key := desc.MessageKey()
+	dirKey := messageStorageDirKeyUnchecked(key)
 	var nonce [8]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
@@ -2167,18 +2140,18 @@ func (s *Storage) acceptFromSources(id string, payload PayloadSource, attachment
 		return nil, err
 	}
 
-	dirKey := scopedStorageDirKeyUnchecked(key)
+	dirKey := messageStorageDirKeyUnchecked(key)
 	refHex := hex.EncodeToString(descRef[:])
 	return s.commitStagedInboxMessage(key, dirKey, tmpDir, msg, refHex, strings.TrimSpace(sigHex))
 }
 
 func (s *Storage) commitStagedInboxMessage(
-	key ScopedKey,
+	key MessageKey,
 	dirKey string,
 	tmpDir string,
 	stagedMsg *Message,
 	incomingRefHex string,
-	sigTrimmed string,
+	_ string,
 ) (*Message, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2226,7 +2199,7 @@ func (s *Storage) commitStagedInboxMessage(
 			return nil, err
 		}
 		origAcceptedAt := rec.AcceptedAt.UTC()
-		if _, existing, resolveErr := s.resolveInboxScopedLocked(key); resolveErr == nil && existing != nil {
+		if _, existing, resolveErr := s.resolveInboxKeyLocked(key); resolveErr == nil && existing != nil {
 			existing.AcceptedAt = &origAcceptedAt
 			if existing.AckReceipt == "" {
 				existing.AckReceipt = rec.AckReceipt
@@ -2242,7 +2215,7 @@ func (s *Storage) commitStagedInboxMessage(
 	if _, statErr := os.Stat(targetDir); statErr == nil {
 		_ = os.RemoveAll(tmpDir)
 		existing, readErr := readMessageSnapshot(targetDir)
-		if readErr != nil || existing.ScopedKey() != key {
+		if readErr != nil || existing.MessageKey() != key {
 			return nil, ErrStorageCollision
 		}
 		if err := checkDuplicateRefLocked(existing.DescriptorRef, existing.AckReceipt); err != nil {
@@ -2256,7 +2229,6 @@ func (s *Storage) commitStagedInboxMessage(
 		candidateRec := AcceptedRecord{
 			SenderID:      key.SenderID,
 			ReceiverID:    key.ReceiverID,
-			ExchangeScope: key.ExchangeScope,
 			MessageID:     key.MessageID,
 			DescriptorRef: existing.DescriptorRef,
 			AcceptedAt:    acceptedAt,
@@ -2279,7 +2251,7 @@ func (s *Storage) commitStagedInboxMessage(
 
 	if _, statErr := os.Stat(committingPath); statErr == nil {
 		existing, readErr := readMessageSnapshot(committingPath)
-		if readErr == nil && existing.ScopedKey() != key {
+		if readErr == nil && existing.MessageKey() != key {
 			_ = os.RemoveAll(tmpDir)
 			return nil, ErrStorageCollision
 		}
@@ -2315,7 +2287,6 @@ func (s *Storage) commitStagedInboxMessage(
 	candidateRec := AcceptedRecord{
 		SenderID:      key.SenderID,
 		ReceiverID:    key.ReceiverID,
-		ExchangeScope: key.ExchangeScope,
 		MessageID:     key.MessageID,
 		DescriptorRef: incomingRefHex,
 		AcceptedAt:    acceptedAt,
@@ -2346,8 +2317,8 @@ func (s *Storage) finalizePendingCommitLocked(canonKey string) (*Message, error)
 		return nil, fmt.Errorf("syncing accepted index: %w: %v", ErrAcceptanceUnknown, err)
 	}
 
-	key := pendingMsg.ScopedKey()
-	dirKey := scopedStorageDirKeyUnchecked(key)
+	key := pendingMsg.MessageKey()
+	dirKey := messageStorageDirKeyUnchecked(key)
 	committingPath := filepath.Join(s.committingDir, dirKey)
 	targetDir := filepath.Join(s.inboxDir, dirKey)
 	if _, statErr := os.Stat(committingPath); statErr == nil {
@@ -2376,7 +2347,6 @@ func (s *Storage) finalizePendingCommitLocked(canonKey string) (*Message, error)
 	s.acceptedRecords[canonKey] = AcceptedRecord{
 		SenderID:      key.SenderID,
 		ReceiverID:    key.ReceiverID,
-		ExchangeScope: key.ExchangeScope,
 		MessageID:     key.MessageID,
 		DescriptorRef: pendingMsg.DescriptorRef,
 		AcceptedAt:    acceptedAt,

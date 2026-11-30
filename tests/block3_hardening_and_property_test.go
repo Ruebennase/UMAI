@@ -170,7 +170,6 @@ func TestBlock3_A8_MTLS_LocalSAN_Revocation_BothRoles_And_HelloBinding(t *testin
 	// Endpoint B intentionally omits PeerIdentity (empty) to prove TLS cert SAN binding catches mismatched HELLO.EndpointID!
 	epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: "app-b",
-		AllowedScopes: []string{"s1"},
 	})
 	var runErr error
 	wg.Add(1)
@@ -185,7 +184,6 @@ func TestBlock3_A8_MTLS_LocalSAN_Revocation_BothRoles_And_HelloBinding(t *testin
 		WireVersion:         2,
 		ProfileID:           umaispool.ProfileUMAIMTLS1,
 		EndpointID:          "impostor",
-		Scopes:              []string{"s1"},
 		MaxMessageBytes:     1 << 20,
 		MaxChunkBytes:       1 << 20,
 		MaxChunksPerMessage: 1,
@@ -337,10 +335,9 @@ func TestBlock3_A12_EmbeddedScripts_And_A13_ReadCSRF(t *testing.T) {
 			return umaispool.Principal{Subject: "alice", SessionKey: "s1"}, nil
 		},
 		Relay: &umaispool.RelayConfig{
-			MTLS:          mtlsA,
-			FixedTLSRole:  umaispool.TLSRoleEmbedded,
-			ScopeResolver: umaispool.SharedSubjectScopeResolver,
-			PollTimeout:   30 * time.Millisecond,
+			MTLS:         mtlsA,
+			FixedTLSRole: umaispool.TLSRoleEmbedded,
+			PollTimeout:  30 * time.Millisecond,
 		},
 	})
 	if err != nil {
@@ -402,7 +399,6 @@ func TestBlock3_Coordinator_RandomizedPropertyInvariants(t *testing.T) {
 			Version:           1,
 			SenderID:          "app-a",
 			ReceiverID:        "app-b",
-			ExchangeScope:     "prop",
 			MessageID:         fmt.Sprintf("prop-trial-%03d", trial),
 			TotalContentBytes: totalBytes,
 			Parts:             []umaispool.PartDescriptor{{ByteLength: totalBytes, SHA256: &sha}},
@@ -529,7 +525,7 @@ func TestBlock3_Coordinator_RandomizedPropertyInvariants(t *testing.T) {
 		}
 		// Invariant 3: If committed, delivered bytes MUST match original body bit-for-bit!
 		if sink.commitCalls.Load() == 1 {
-			got := sink.deliveredBodies[desc.ScopedKey().CanonicalString()]
+			got := sink.deliveredBodies[desc.MessageKey().CanonicalString()]
 			if !bytes.Equal(got, body) {
 				t.Fatalf("trial %d VIOLATION: delivered body corrupted after randomized handover/resume!", trial)
 			}

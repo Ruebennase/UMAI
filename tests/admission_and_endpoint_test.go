@@ -87,11 +87,10 @@ func TestWireFramingV2_Fixtures_And_PreAllocBounds(t *testing.T) {
 
 	var attemptID [16]byte
 	copy(attemptID[:], mustHex(t, fx.AttemptIDHex))
-	key := umaispool.ScopedKey{
-		SenderID:      "A",
-		ReceiverID:    "B",
-		ExchangeScope: "x",
-		MessageID:     "00000000-0000-4000-8000-000000000001",
+	key := umaispool.MessageKey{
+		SenderID:   "A",
+		ReceiverID: "B",
+		MessageID:  "00000000-0000-4000-8000-000000000001",
 	}
 
 	// 1. HELLO exact parity
@@ -99,7 +98,7 @@ func TestWireFramingV2_Fixtures_And_PreAllocBounds(t *testing.T) {
 		WireVersion:         fx.WireVersion,
 		ProfileID:           fx.ProfileID,
 		EndpointID:          "A",
-		Scopes:              []string{"x"},
+		AppData:             nil,
 		MaxMessageBytes:     52428800,
 		MaxChunkBytes:       4194304,
 		MaxChunksPerMessage: 1,
@@ -317,7 +316,7 @@ func TestWireFramingV2_Fixtures_And_PreAllocBounds(t *testing.T) {
 }
 
 func FuzzDecodeControlFrame(f *testing.F) {
-	f.Add(byte(umaispool.FrameHello), []byte{0x88, 0x02, 0x6b, 'u', 'm', 'a', 'i', '-', 'm', 't', 'l', 's', '-', '1', 0x61, 'A', 0x81, 0x61, 'x', 0x01, 0x01, 0x01, 0x01})
+	f.Add(byte(umaispool.FrameHello), []byte{0x88, 0x02, 0x6b, 'u', 'm', 'a', 'i', '-', 'm', 't', 'l', 's', '-', '1', 0x61, 'A', 0x40, 0x01, 0x01, 0x01, 0x01})
 	f.Add(byte(umaispool.FrameOffer), []byte{0x83, 0x00, 0xf4, 0x80})
 	f.Fuzz(func(t *testing.T, ft byte, payload []byte) {
 		switch umaispool.FrameType(ft) {
@@ -342,16 +341,16 @@ func FuzzDecodeControlFrame(f *testing.F) {
 // sinkTestHarness abstracts reading delivered messages, deleting retained content, and injecting
 // unresolved durability faults across both *umaispool.Storage and *umaispool.MemorySink.
 type sinkTestHarness struct {
-	name              string
-	sink              umaispool.MessageSink
-	readDelivered     func(t *testing.T, key umaispool.ScopedKey) (principal []byte, attachments map[string][]byte, present bool)
-	deleteContent     func(t *testing.T, key umaispool.ScopedKey)
-	acceptedCount     func() int
-	stagingStats      func() (active int, reserved uint64)
-	setUnknownFault   func(enable bool)
+	name            string
+	sink            umaispool.MessageSink
+	readDelivered   func(t *testing.T, key umaispool.MessageKey) (principal []byte, attachments map[string][]byte, present bool)
+	deleteContent   func(t *testing.T, key umaispool.MessageKey)
+	acceptedCount   func() int
+	stagingStats    func() (active int, reserved uint64)
+	setUnknownFault func(enable bool)
 }
 
-func newSpoolSinkHarness(t *testing.T, localID, peerID, scope string, priv ed25519.PrivateKey, peerPub ed25519.PublicKey, maxPart int64) *sinkTestHarness {
+func newSpoolSinkHarness(t *testing.T, localID, peerID string, priv ed25519.PrivateKey, peerPub ed25519.PublicKey, maxPart int64) *sinkTestHarness {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := umaispool.NewStorage(dir, maxPart)
@@ -361,7 +360,6 @@ func newSpoolSinkHarness(t *testing.T, localID, peerID, scope string, priv ed255
 	if err := st.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: localID,
 		PeerIdentity:  peerID,
-		ExchangeScope: scope,
 		PrivateKey:    priv,
 		PeerPublicKey: peerPub,
 	}); err != nil {
@@ -371,7 +369,7 @@ func newSpoolSinkHarness(t *testing.T, localID, peerID, scope string, priv ed255
 	var faultEnabled atomic.Bool
 	st.SetSyncDirForTesting(func(p string) error {
 		if faultEnabled.Load() && filepath.Clean(p) == filepath.Clean(st.DataDir()) {
-			return errors.New("simulated dataDir fsync interruption after accepted.json rename")
+			return errors.New("simulated dataDir fsync interruption after accepted.ndjson write")
 		}
 		return umaispool.SyncDir(p)
 	})
@@ -379,18 +377,18 @@ func newSpoolSinkHarness(t *testing.T, localID, peerID, scope string, priv ed255
 	return &sinkTestHarness{
 		name: "filesystem_spool",
 		sink: st,
-		readDelivered: func(t *testing.T, key umaispool.ScopedKey) ([]byte, map[string][]byte, bool) {
+		readDelivered: func(t *testing.T, key umaispool.MessageKey) ([]byte, map[string][]byte, bool) {
 			t.Helper()
-			msg, err := st.GetInboxMessageScoped(key)
+			msg, err := st.GetInboxMessageByKey(key)
 			if errors.Is(err, umaispool.ErrNotFound) {
 				return nil, nil, false
 			}
 			if err != nil {
-				t.Fatalf("GetInboxMessageScoped: %v", err)
+				t.Fatalf("GetInboxMessageByKey: %v", err)
 			}
-			prin, err := st.ReadInboxPrincipalScoped(key)
+			prin, err := st.ReadInboxPrincipalByKey(key)
 			if err != nil {
-				t.Fatalf("ReadInboxPrincipalScoped: %v", err)
+				t.Fatalf("ReadInboxPrincipalByKey: %v", err)
 			}
 			atts := make(map[string][]byte, len(msg.Attachments))
 			for i, a := range msg.Attachments {
@@ -407,10 +405,10 @@ func newSpoolSinkHarness(t *testing.T, localID, peerID, scope string, priv ed255
 			}
 			return prin, atts, true
 		},
-		deleteContent: func(t *testing.T, key umaispool.ScopedKey) {
+		deleteContent: func(t *testing.T, key umaispool.MessageKey) {
 			t.Helper()
-			if err := st.DeleteInboxMessageScoped(key); err != nil {
-				t.Fatalf("DeleteInboxMessageScoped: %v", err)
+			if err := st.DeleteInboxMessageByKey(key); err != nil {
+				t.Fatalf("DeleteInboxMessageByKey: %v", err)
 			}
 		},
 		acceptedCount: func() int {
@@ -435,7 +433,7 @@ func newMemorySinkHarness(localID, peerID string, priv ed25519.PrivateKey, peerP
 	return &sinkTestHarness{
 		name: "custom_memory_sink",
 		sink: ms,
-		readDelivered: func(t *testing.T, key umaispool.ScopedKey) ([]byte, map[string][]byte, bool) {
+		readDelivered: func(t *testing.T, key umaispool.MessageKey) ([]byte, map[string][]byte, bool) {
 			t.Helper()
 			msg, ok := ms.GetMessage(key)
 			if !ok {
@@ -447,7 +445,7 @@ func newMemorySinkHarness(localID, peerID string, priv ed25519.PrivateKey, peerP
 			}
 			return append([]byte(nil), msg.Principal.Data...), atts, true
 		},
-		deleteContent: func(t *testing.T, key umaispool.ScopedKey) {
+		deleteContent: func(t *testing.T, key umaispool.MessageKey) {
 			t.Helper()
 			if !ms.DeleteMessageContent(key) {
 				t.Fatalf("expected DeleteMessageContent(%v) to find message", key)
@@ -461,7 +459,7 @@ func newMemorySinkHarness(localID, peerID string, priv ed25519.PrivateKey, peerP
 		},
 		setUnknownFault: func(enable bool) {
 			if enable {
-				ms.SetCommitFaultForTesting(func(_ umaispool.ScopedKey) error {
+				ms.SetCommitFaultForTesting(func(_ umaispool.MessageKey) error {
 					return umaispool.ErrAcceptanceUnknown
 				})
 			} else {
@@ -475,7 +473,6 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 	const (
 		senderID   = "https://app-alpha.example"
 		receiverID = "https://app-beta.example"
-		scope      = "workspace-sync"
 	)
 
 	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
@@ -488,7 +485,7 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 		{
 			name: "filesystem_spool",
 			build: func(t *testing.T) *sinkTestHarness {
-				return newSpoolSinkHarness(t, receiverID, senderID, scope, privB, pubA, 64<<20)
+				return newSpoolSinkHarness(t, receiverID, senderID, privB, pubA, 64<<20)
 			},
 		},
 		{
@@ -511,7 +508,6 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				if err := st.SetSigningConfig(umaispool.SigningConfig{
 					LocalIdentity: senderID,
 					PeerIdentity:  receiverID,
-					ExchangeScope: scope,
 					PrivateKey:    privA,
 					PeerPublicKey: pubB,
 				}); err != nil {
@@ -528,18 +524,16 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				rx := fac.build(t)
 
 				msg1, err := sender.CreateOutbox(umaispool.OutboxRequest{
-					ID:            "10000000-0000-4000-8000-000000000001",
-					ExchangeScope: scope,
-					Payload:       umaispool.EmptyPayload(),
+					ID:      "10000000-0000-4000-8000-000000000001",
+					Payload: umaispool.EmptyPayload(),
 				})
 				if err != nil {
 					t.Fatalf("CreateOutbox empty: %v", err)
 				}
 				// Also verify multi-part all-empty (0-byte principal + two 0-byte attachments => L = 0, N = 0)
 				msg2, err := sender.CreateOutbox(umaispool.OutboxRequest{
-					ID:            "10000000-0000-4000-8000-000000000002",
-					ExchangeScope: scope,
-					Payload:       umaispool.EmptyPayload(),
+					ID:      "10000000-0000-4000-8000-000000000002",
+					Payload: umaispool.EmptyPayload(),
 					Attachments: []umaispool.AttachmentReader{
 						{Name: "zero-a.bin", Reader: bytes.NewReader(nil)},
 						{Name: "zero-b.bin", Reader: bytes.NewReader(nil)},
@@ -558,14 +552,12 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: senderID,
 					PeerIdentity:  receiverID,
-					AllowedScopes: []string{scope},
 					Limits:        singleChunkLim,
 					Source:        sender,
 				})
 				epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: receiverID,
 					PeerIdentity:  senderID,
-					AllowedScopes: []string{scope},
 					Limits:        singleChunkLim,
 					Sink:          rx.sink,
 				})
@@ -585,11 +577,11 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 					t.Fatalf("expected empty outbox after retirement, got %d", len(remOut))
 				}
 
-				prin1, atts1, ok1 := rx.readDelivered(t, msg1.ScopedKey())
+				prin1, atts1, ok1 := rx.readDelivered(t, msg1.MessageKey())
 				if !ok1 || len(prin1) != 0 || len(atts1) != 0 {
 					t.Fatalf("unexpected msg1 delivery: ok=%v len(prin)=%d len(atts)=%d", ok1, len(prin1), len(atts1))
 				}
-				prin2, atts2, ok2 := rx.readDelivered(t, msg2.ScopedKey())
+				prin2, atts2, ok2 := rx.readDelivered(t, msg2.MessageKey())
 				if !ok2 || len(prin2) != 0 || len(atts2) != 2 || len(atts2["zero-a.bin"]) != 0 || len(atts2["zero-b.bin"]) != 0 {
 					t.Fatalf("unexpected msg2 delivery: ok=%v len(prin)=%d atts=%v", ok2, len(prin2), atts2)
 				}
@@ -610,9 +602,8 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				a2Bytes := deterministicBytes(14*1024, 0x33)
 
 				fitMsg, err := senderFit.CreateOutbox(umaispool.OutboxRequest{
-					ID:            "20000000-0000-4000-8000-000000000001",
-					ExchangeScope: scope,
-					Payload:       umaispool.BytesPayload(pBytes).WithMediaType("application/octet-stream"),
+					ID:      "20000000-0000-4000-8000-000000000001",
+					Payload: umaispool.BytesPayload(pBytes).WithMediaType("application/octet-stream"),
 					Attachments: []umaispool.AttachmentReader{
 						{Name: "part-alpha.bin", MediaType: "application/octet-stream", Reader: bytes.NewReader(a1Bytes)},
 						{Name: "part-beta.bin", MediaType: "application/octet-stream", Reader: bytes.NewReader(a2Bytes)},
@@ -641,14 +632,12 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				epFitA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: senderID,
 					PeerIdentity:  receiverID,
-					AllowedScopes: []string{scope},
 					Limits:        txLimits,
 					Source:        senderFit,
 				})
 				epFitB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: receiverID,
 					PeerIdentity:  senderID,
-					AllowedScopes: []string{scope},
 					Limits:        rxLimits,
 					Sink:          rx.sink,
 				})
@@ -660,7 +649,7 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				if statsFitA.PutFramesSent != 1 || statsFitA.ChunkFramesSent != 1 || statsFitA.ChunkBytesSent != chunkCap {
 					t.Fatalf("expected 1 PUT + 1 CHUNK of %d bytes, got %+v", chunkCap, statsFitA)
 				}
-				gotPrin, gotAtts, present := rx.readDelivered(t, fitMsg.ScopedKey())
+				gotPrin, gotAtts, present := rx.readDelivered(t, fitMsg.MessageKey())
 				if !present || !bytes.Equal(gotPrin, pBytes) || !bytes.Equal(gotAtts["part-alpha.bin"], a1Bytes) || !bytes.Equal(gotAtts["part-beta.bin"], a2Bytes) {
 					t.Fatalf("multi-part single-chunk reconstruction mismatch")
 				}
@@ -669,9 +658,8 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				senderOver := newSender(t)
 				a2PlusOne := append(append([]byte(nil), a2Bytes...), 0xfe)
 				overMsg, err := senderOver.CreateOutbox(umaispool.OutboxRequest{
-					ID:            "30000000-0000-4000-8000-000000000001",
-					ExchangeScope: scope,
-					Payload:       umaispool.BytesPayload(pBytes),
+					ID:      "30000000-0000-4000-8000-000000000001",
+					Payload: umaispool.BytesPayload(pBytes),
 					Attachments: []umaispool.AttachmentReader{
 						{Name: "part-alpha.bin", Reader: bytes.NewReader(a1Bytes)},
 						{Name: "part-beta.bin", Reader: bytes.NewReader(a2PlusOne)},
@@ -688,7 +676,6 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				epOverA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: senderID,
 					PeerIdentity:  receiverID,
-					AllowedScopes: []string{scope},
 					Limits:        txLimits,
 					Source:        senderOver,
 					OnRefusal: func(ev umaispool.RefusalEvent) {
@@ -698,7 +685,6 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				epOverB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: receiverID,
 					PeerIdentity:  senderID,
-					AllowedScopes: []string{scope},
 					Limits:        rxLimits,
 					Sink:          rx.sink,
 				})
@@ -715,14 +701,14 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 					t.Fatalf("expected 1 RefusalEvent, got stats=%d cb=%d", len(statsOverA.Refusals), len(callbackRefusals))
 				}
 				refEv := callbackRefusals[0]
-				if refEv.Key != overMsg.ScopedKey() ||
+				if refEv.Key != overMsg.MessageKey() ||
 					refEv.Outcome != umaispool.OutcomeLimitExceeded ||
 					refEv.Retry != umaispool.RetryNever ||
 					refEv.LimitName != "max_chunks_per_message" ||
 					refEv.PermittedValue == nil || *refEv.PermittedValue != 1 {
 					t.Fatalf("unexpected RefusalEvent details: %+v", refEv)
 				}
-				if _, _, exists := rx.readDelivered(t, overMsg.ScopedKey()); exists {
+				if _, _, exists := rx.readDelivered(t, overMsg.MessageKey()); exists {
 					t.Fatalf("refused message must not appear in sink")
 				}
 				stillInOutbox, _ := senderOver.ListOutbox()
@@ -739,9 +725,8 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				rx := fac.build(t)
 
 				msg, err := sender.CreateOutbox(umaispool.OutboxRequest{
-					ID:            "40000000-0000-4000-8000-000000000001",
-					ExchangeScope: scope,
-					Payload:       umaispool.BytesPayload([]byte("guarded-payload")),
+					ID:      "40000000-0000-4000-8000-000000000001",
+					Payload: umaispool.BytesPayload([]byte("guarded-payload")),
 				})
 				if err != nil {
 					t.Fatalf("CreateOutbox: %v", err)
@@ -751,7 +736,6 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: senderID,
 					PeerIdentity:  receiverID,
-					AllowedScopes: []string{scope},
 					Limits:        lim,
 					Source:        sender,
 				})
@@ -760,22 +744,21 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				epPolicyDeny, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: receiverID,
 					PeerIdentity:  senderID,
-					AllowedScopes: []string{scope},
 					Limits:        lim,
 					Sink:          rx.sink,
-					AdmissionPolicy: func(_ umaispool.Principal, _ umaispool.Descriptor, _ [32]byte) umaispool.AdmissionPolicyDecision {
-						return umaispool.AdmissionPolicyDecision{Admit: false, Outcome: umaispool.OutcomePolicyRefused}
+					AdmissionPolicy: func(_ umaispool.Principal, _ []byte, _ umaispool.OfferFacts, _ []byte) umaispool.AdmissionDecision {
+						return umaispool.AdmissionRefuse(umaispool.OutcomePolicyRefused)
 					},
 				})
 				stDeny, _, err := umaispool.SyncPair(context.Background(), epA, epPolicyDeny)
 				if err != nil {
 					t.Fatalf("SyncPair policy deny: %v", err)
 				}
-				if stDeny.PutFramesSent != 0 || len(stDeny.Refusals) != 1 || stDeny.Refusals[0].Outcome != umaispool.OutcomePolicyRefused {
+				if stDeny.PutFramesSent != 0 || len(stDeny.Refusals) != 1 || stDeny.Refusals[0].Outcome != umaispool.OutcomePolicyRefused || stDeny.Refusals[0].Retry != umaispool.RetryNever {
 					t.Fatalf("unexpected policy refusal stats: %+v", stDeny)
 				}
 
-				// 4b. Exhaust active attempt capacity on sink (16 default slots), verify OutcomeQuotaUnavailable + RetryAfterBackoff, then release and deliver!
+				// 4b. Exhaust active attempt capacity on sink (16 default slots), verify OutcomeQuotaUnavailable + RetryAfter(5s), then release and deliver!
 				held := make([]umaispool.SinkAttempt, 0, 16)
 				for i := 0; i < 16; i++ {
 					var aid [16]byte
@@ -790,7 +773,6 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				epQuotaB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: receiverID,
 					PeerIdentity:  senderID,
-					AllowedScopes: []string{scope},
 					Limits:        lim,
 					Sink:          rx.sink,
 				})
@@ -800,8 +782,10 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				}
 				if stQuota.PutFramesSent != 0 || len(stQuota.Refusals) != 1 ||
 					stQuota.Refusals[0].Outcome != umaispool.OutcomeQuotaUnavailable ||
-					stQuota.Refusals[0].Retry != umaispool.RetryAfterBackoff {
-					t.Fatalf("expected OutcomeQuotaUnavailable + RetryAfterBackoff with 0 PUTs, got %+v", stQuota)
+					stQuota.Refusals[0].Retry != umaispool.RetryAfter ||
+					stQuota.Refusals[0].RetryAfterSeconds == nil ||
+					*stQuota.Refusals[0].RetryAfterSeconds != umaispool.DefaultTransientRetrySeconds {
+					t.Fatalf("expected OutcomeQuotaUnavailable + RetryAfter(5s) with 0 PUTs, got %+v", stQuota)
 				}
 
 				for _, att := range held {
@@ -826,8 +810,7 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				const totalMsgs = 11
 				for i := 0; i < totalMsgs; i++ {
 					_, err := sender.CreateOutbox(umaispool.OutboxRequest{
-						ExchangeScope: scope,
-						Payload:       umaispool.BytesPayload([]byte{byte(i), 0xaa, 0x55}),
+						Payload: umaispool.BytesPayload([]byte{byte(i), 0xaa, 0x55}),
 					})
 					if err != nil {
 						t.Fatalf("CreateOutbox %d: %v", i, err)
@@ -838,7 +821,6 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity:     senderID,
 					PeerIdentity:      receiverID,
-					AllowedScopes:     []string{scope},
 					Limits:            lim,
 					Source:            sender,
 					OfferPageMaxCount: 3,   // Force at least 4 OFFER pages
@@ -847,7 +829,6 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: receiverID,
 					PeerIdentity:  senderID,
-					AllowedScopes: []string{scope},
 					Limits:        lim,
 					Sink:          rx.sink,
 				})
@@ -871,9 +852,8 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 
 				payload := deterministicBytes(48*1024, 0x7a)
 				msg, err := sender.CreateOutbox(umaispool.OutboxRequest{
-					ID:            "60000000-0000-4000-8000-000000000001",
-					ExchangeScope: scope,
-					Payload:       umaispool.BytesPayload(payload),
+					ID:      "60000000-0000-4000-8000-000000000001",
+					Payload: umaispool.BytesPayload(payload),
 				})
 				if err != nil {
 					t.Fatalf("CreateOutbox concurrent: %v", err)
@@ -884,14 +864,12 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 					epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 						LocalIdentity: senderID,
 						PeerIdentity:  receiverID,
-						AllowedScopes: []string{scope},
 						Limits:        lim,
 						Source:        sender,
 					})
 					epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 						LocalIdentity: receiverID,
 						PeerIdentity:  senderID,
-						AllowedScopes: []string{scope},
 						Limits:        lim,
 						Sink:          rx.sink,
 					})
@@ -923,7 +901,7 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				if active != 0 || reserved != 0 {
 					t.Fatalf("expected 0 leaked staging attempts/bytes, got active=%d reserved=%d", active, reserved)
 				}
-				gotPrin, _, present := rx.readDelivered(t, msg.ScopedKey())
+				gotPrin, _, present := rx.readDelivered(t, msg.MessageKey())
 				if !present || !bytes.Equal(gotPrin, payload) {
 					t.Fatalf("concurrently delivered message content mismatch")
 				}
@@ -942,9 +920,8 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 
 				// 7a. OutcomeAcceptanceUnknown during Commit -> sender retains outbox -> reconnect reconciles without re-sending chunks!
 				msgUnknown, err := sender.CreateOutbox(umaispool.OutboxRequest{
-					ID:            "70000000-0000-4000-8000-000000000001",
-					ExchangeScope: scope,
-					Payload:       umaispool.BytesPayload([]byte("commit-interrupted-payload")),
+					ID:      "70000000-0000-4000-8000-000000000001",
+					Payload: umaispool.BytesPayload([]byte("commit-interrupted-payload")),
 				})
 				if err != nil {
 					t.Fatalf("CreateOutbox: %v", err)
@@ -954,14 +931,12 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: senderID,
 					PeerIdentity:  receiverID,
-					AllowedScopes: []string{scope},
 					Limits:        lim,
 					Source:        sender,
 				})
 				epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: receiverID,
 					PeerIdentity:  senderID,
-					AllowedScopes: []string{scope},
 					Limits:        lim,
 					Sink:          rx.sink,
 				})
@@ -973,8 +948,10 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				}
 				if len(stFaultA.Refusals) != 1 ||
 					stFaultA.Refusals[0].Outcome != umaispool.OutcomeAcceptanceUnknown ||
-					stFaultA.Refusals[0].Retry != umaispool.RetryAfterBackoff {
-					t.Fatalf("expected OutcomeAcceptanceUnknown + RetryAfterBackoff, got %+v", stFaultA)
+					stFaultA.Refusals[0].Retry != umaispool.RetryAfter ||
+					stFaultA.Refusals[0].RetryAfterSeconds == nil ||
+					*stFaultA.Refusals[0].RetryAfterSeconds != umaispool.DefaultTransientRetrySeconds {
+					t.Fatalf("expected OutcomeAcceptanceUnknown + RetryAfter(5s), got %+v", stFaultA)
 				}
 				if out, _ := sender.ListOutbox(); len(out) != 1 {
 					t.Fatalf("sender must keep outbox copy while acceptance is unknown, got %d", len(out))
@@ -989,16 +966,15 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				if stRecA.PutFramesSent != 0 || stRecA.ChunkFramesSent != 0 || len(stRecA.Retired) != 1 {
 					t.Fatalf("expected 0 PUT/CHUNK re-transfer during reconciliation, got %+v", stRecA)
 				}
-				gotPrin, _, present := rx.readDelivered(t, msgUnknown.ScopedKey())
+				gotPrin, _, present := rx.readDelivered(t, msgUnknown.MessageKey())
 				if !present || string(gotPrin) != "commit-interrupted-payload" {
 					t.Fatalf("reconciled message missing or corrupted in sink")
 				}
 
 				// 7b. Lost ACK + Receiver Inbox Deletion -> Repeat ACK reconciles cleanly on reconnect!
 				msgLostAck, err := sender.CreateOutbox(umaispool.OutboxRequest{
-					ID:            "70000000-0000-4000-8000-000000000002",
-					ExchangeScope: scope,
-					Payload:       umaispool.BytesPayload([]byte("deliver-then-drop-ack-then-delete-inbox")),
+					ID:      "70000000-0000-4000-8000-000000000002",
+					Payload: umaispool.BytesPayload([]byte("deliver-then-drop-ack-then-delete-inbox")),
 				})
 				if err != nil {
 					t.Fatalf("CreateOutbox lost ACK: %v", err)
@@ -1028,8 +1004,8 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				}
 
 				// Application on receiver consumes and DELETES message content before sender can reconnect!
-				rx.deleteContent(t, msgLostAck.ScopedKey())
-				if _, _, stillThere := rx.readDelivered(t, msgLostAck.ScopedKey()); stillThere {
+				rx.deleteContent(t, msgLostAck.MessageKey())
+				if _, _, stillThere := rx.readDelivered(t, msgLostAck.MessageKey()); stillThere {
 					t.Fatalf("expected message content deleted from sink")
 				}
 
@@ -1055,9 +1031,8 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				const sharedID = "80000000-0000-4000-8000-000000000001"
 
 				origMsg, err := sender1.CreateOutbox(umaispool.OutboxRequest{
-					ID:            sharedID,
-					ExchangeScope: scope,
-					Payload:       umaispool.BytesPayload([]byte("original-immutable-bytes")),
+					ID:      sharedID,
+					Payload: umaispool.BytesPayload([]byte("original-immutable-bytes")),
 				})
 				if err != nil {
 					t.Fatalf("CreateOutbox orig: %v", err)
@@ -1068,14 +1043,12 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				ep1A, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: senderID,
 					PeerIdentity:  receiverID,
-					AllowedScopes: []string{scope},
 					Limits:        lim,
 					Source:        sender1,
 				})
 				epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: receiverID,
 					PeerIdentity:  senderID,
-					AllowedScopes: []string{scope},
 					Limits:        lim,
 					Sink:          rx.sink,
 				})
@@ -1083,12 +1056,11 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 					t.Fatalf("initial delivery failed: %v", err)
 				}
 
-				// Fresh sender outbox (e.g. restored backup or buggy producer) publishes DIFFERENT bytes under the SAME ScopedKey!
+				// Fresh sender outbox (e.g. restored backup or buggy producer) publishes DIFFERENT bytes under the SAME MessageKey!
 				sender2 := newSender(t)
 				conflictMsg, err := sender2.CreateOutbox(umaispool.OutboxRequest{
-					ID:            sharedID,
-					ExchangeScope: scope,
-					Payload:       umaispool.BytesPayload([]byte("MODIFIED-conflicting-bytes")),
+					ID:      sharedID,
+					Payload: umaispool.BytesPayload([]byte("MODIFIED-conflicting-bytes")),
 				})
 				if err != nil {
 					t.Fatalf("CreateOutbox conflicting: %v", err)
@@ -1097,7 +1069,7 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				// Verify an ACK bound to origRef CANNOT retire conflictMsg on sender2!
 				origReceipt, _ := umaispool.SignDescriptorReceipt(privB, origRef)
 				retireErr := sender2.Retire(umaispool.AckConfirmation{
-					Key:           conflictMsg.ScopedKey(),
+					Key:           conflictMsg.MessageKey(),
 					DescriptorRef: origRef,
 					AckReceipt:    origReceipt,
 				})
@@ -1109,7 +1081,6 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				ep2A, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 					LocalIdentity: senderID,
 					PeerIdentity:  receiverID,
-					AllowedScopes: []string{scope},
 					Limits:        lim,
 					Source:        sender2,
 				})
@@ -1128,7 +1099,7 @@ func TestEndpoint_ContractParity_SpoolAndMemorySink(t *testing.T) {
 				if out, _ := sender2.ListOutbox(); len(out) != 1 {
 					t.Fatalf("conflicting outbox entry must not be retired, got %d", len(out))
 				}
-				gotPrin, _, present := rx.readDelivered(t, origMsg.ScopedKey())
+				gotPrin, _, present := rx.readDelivered(t, origMsg.MessageKey())
 				if !present || string(gotPrin) != "original-immutable-bytes" {
 					t.Fatalf("original accepted message in sink must remain intact")
 				}
@@ -1141,7 +1112,6 @@ func TestEndpoint_50MiBSingleChunk_SlowReceiver_BoundedMemory(t *testing.T) {
 	const (
 		senderID       = "https://host-app.example"
 		receiverID     = "https://companion-app.example"
-		scope          = "bulk-transfer"
 		principalBytes = 30 * 1024 * 1024 // 30 MiB
 		attachBytes    = 20 * 1024 * 1024 // 20 MiB
 		total50MiB     = principalBytes + attachBytes
@@ -1156,7 +1126,6 @@ func TestEndpoint_50MiBSingleChunk_SlowReceiver_BoundedMemory(t *testing.T) {
 	if err := sender.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: senderID,
 		PeerIdentity:  receiverID,
-		ExchangeScope: scope,
 		PrivateKey:    privA,
 		PeerPublicKey: pubB,
 	}); err != nil {
@@ -1169,7 +1138,6 @@ func TestEndpoint_50MiBSingleChunk_SlowReceiver_BoundedMemory(t *testing.T) {
 	if err := receiver.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: receiverID,
 		PeerIdentity:  senderID,
-		ExchangeScope: scope,
 		PrivateKey:    privB,
 		PeerPublicKey: pubA,
 	}); err != nil {
@@ -1180,11 +1148,10 @@ func TestEndpoint_50MiBSingleChunk_SlowReceiver_BoundedMemory(t *testing.T) {
 	attHash := sha256OfPattern(attachBytes, 0x9b)
 
 	msg, err := sender.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "50000000-0000-4000-8000-000000000050",
-		SenderID:      senderID,
-		ReceiverID:    receiverID,
-		ExchangeScope: scope,
-		Payload:       umaispool.ReaderPayload(newPatternReader(principalBytes, 0x41)).WithMediaType("application/octet-stream"),
+		ID:         "50000000-0000-4000-8000-000000000050",
+		SenderID:   senderID,
+		ReceiverID: receiverID,
+		Payload:    umaispool.ReaderPayload(newPatternReader(principalBytes, 0x41)).WithMediaType("application/octet-stream"),
 		Attachments: []umaispool.AttachmentReader{
 			{
 				Name:      "dataset-20mib.bin",
@@ -1209,14 +1176,12 @@ func TestEndpoint_50MiBSingleChunk_SlowReceiver_BoundedMemory(t *testing.T) {
 	epSender, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: senderID,
 		PeerIdentity:  receiverID,
-		AllowedScopes: []string{scope},
 		Limits:        limits,
 		Source:        sender,
 	})
 	epReceiver, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: receiverID,
 		PeerIdentity:  senderID,
-		AllowedScopes: []string{scope},
 		Limits:        limits,
 		Sink:          receiver,
 	})
@@ -1293,7 +1258,7 @@ func TestEndpoint_50MiBSingleChunk_SlowReceiver_BoundedMemory(t *testing.T) {
 	}
 
 	// Verify delivered 30 MiB principal and 20 MiB attachment digests by streaming from inbox.
-	rcPrin, err := receiver.OpenInboxPart(msg.ScopedKey(), 0)
+	rcPrin, err := receiver.OpenInboxPart(msg.MessageKey(), 0)
 	if err != nil {
 		t.Fatalf("OpenInboxPart(0): %v", err)
 	}
@@ -1304,7 +1269,7 @@ func TestEndpoint_50MiBSingleChunk_SlowReceiver_BoundedMemory(t *testing.T) {
 		t.Fatalf("delivered 30 MiB principal digest/size mismatch: n=%d", n0)
 	}
 
-	rcAtt, err := receiver.OpenInboxPart(msg.ScopedKey(), 1)
+	rcAtt, err := receiver.OpenInboxPart(msg.MessageKey(), 1)
 	if err != nil {
 		t.Fatalf("OpenInboxPart(1): %v", err)
 	}

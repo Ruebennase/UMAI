@@ -99,6 +99,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Capabilities: []string{
 			"descriptor-cbor-v1",
 			"wire-framing-v2",
+			"appdata-bstr-256",
+			"carriage-gates-and-backoff",
 			"mtls-1.3-p256-uri-san",
 			"ed25519-sig-ack-v2",
 			"multichunk-64bit-leases",
@@ -171,9 +173,9 @@ func verifyDescriptorSuite(fixturesDir string) suiteResult {
 			Version           uint64 `json:"version"`
 			SenderID          string `json:"sender_id"`
 			ReceiverID        string `json:"receiver_id"`
-			ExchangeScope     string `json:"exchange_scope"`
 			MessageID         string `json:"message_id"`
 			TotalContentBytes uint64 `json:"total_content_bytes"`
+			AppDataHex        string `json:"app_data_hex"`
 			Parts             []struct {
 				ByteLength  uint64  `json:"byte_length"`
 				DisplayName *string `json:"display_name"`
@@ -199,12 +201,16 @@ func verifyDescriptorSuite(fixturesDir string) suiteResult {
 			if err != nil {
 				return err
 			}
+			wantAppData, err := hex.DecodeString(v.AppDataHex)
+			if err != nil {
+				return err
+			}
 			desc, err := umaispool.DecodeDescriptor(cborBytes)
 			if err != nil {
 				return fmt.Errorf("DecodeDescriptor failed: %w", err)
 			}
 			if desc.Version != v.Version || desc.SenderID != v.SenderID || desc.ReceiverID != v.ReceiverID ||
-				desc.ExchangeScope != v.ExchangeScope || desc.MessageID != v.MessageID || desc.TotalContentBytes != v.TotalContentBytes {
+				desc.MessageID != v.MessageID || desc.TotalContentBytes != v.TotalContentBytes || !bytes.Equal(desc.AppData, wantAppData) {
 				return fmt.Errorf("decoded metadata mismatch: %+v", desc)
 			}
 			if len(desc.Parts) != len(v.Parts) {
@@ -262,6 +268,7 @@ func verifyFramingAndAdmissionSuite(fixturesDir string) suiteResult {
 		AttemptIDHex      string `json:"attempt_id_hex"`
 		FrameVectors      struct {
 			HelloHex               string `json:"hello_hex"`
+			HelloAppDataHex        string `json:"hello_appdata_hex"`
 			OfferHex               string `json:"offer_hex"`
 			GetEmptyHex            string `json:"get_empty_hex"`
 			PutEmptyHex            string `json:"put_empty_hex"`
@@ -269,6 +276,8 @@ func verifyFramingAndAdmissionSuite(fixturesDir string) suiteResult {
 			ChunkComplete5BHex     string `json:"chunk_complete_5b_hex"`
 			AckHex                 string `json:"ack_hex"`
 			RefuseLimitExceededHex string `json:"refuse_limit_exceeded_hex"`
+			RefuseOtherSessionHex  string `json:"refuse_other_session_hex"`
+			RefuseRetryAfterHex    string `json:"refuse_retry_after_hex"`
 		} `json:"frame_vectors"`
 		AdmissionVectors []struct {
 			Name                        string  `json:"name"`
@@ -319,6 +328,13 @@ func verifyFramingAndAdmissionSuite(fixturesDir string) suiteResult {
 	}
 
 	checkFrameRoundTrip("hello", fx.FrameVectors.HelloHex, umaispool.FrameHello, func(hdr []byte, _ *bytes.Reader) ([]byte, error) {
+		h, err := umaispool.DecodeHelloHeader(hdr)
+		if err != nil {
+			return nil, err
+		}
+		return umaispool.EncodeHelloFrame(h)
+	})
+	checkFrameRoundTrip("hello_appdata", fx.FrameVectors.HelloAppDataHex, umaispool.FrameHello, func(hdr []byte, _ *bytes.Reader) ([]byte, error) {
 		h, err := umaispool.DecodeHelloHeader(hdr)
 		if err != nil {
 			return nil, err
@@ -382,8 +398,28 @@ func verifyFramingAndAdmissionSuite(fixturesDir string) suiteResult {
 		}
 		return umaispool.EncodeRefuseFrame(rf)
 	})
+	checkFrameRoundTrip("refuse_other_session", fx.FrameVectors.RefuseOtherSessionHex, umaispool.FrameRefuse, func(hdr []byte, _ *bytes.Reader) ([]byte, error) {
+		rf, err := umaispool.DecodeRefuseHeader(hdr)
+		if err != nil {
+			return nil, err
+		}
+		if rf.Retry != umaispool.RetryOtherSession || rf.RetryAfterSeconds != nil {
+			return nil, fmt.Errorf("unexpected REFUSE fields: %+v", rf)
+		}
+		return umaispool.EncodeRefuseFrame(rf)
+	})
+	checkFrameRoundTrip("refuse_retry_after", fx.FrameVectors.RefuseRetryAfterHex, umaispool.FrameRefuse, func(hdr []byte, _ *bytes.Reader) ([]byte, error) {
+		rf, err := umaispool.DecodeRefuseHeader(hdr)
+		if err != nil {
+			return nil, err
+		}
+		if rf.Retry != umaispool.RetryAfter || rf.RetryAfterSeconds == nil || *rf.RetryAfterSeconds != 5 {
+			return nil, fmt.Errorf("unexpected REFUSE After fields: %+v", rf)
+		}
+		return umaispool.EncodeRefuseFrame(rf)
+	})
 
-	// Pre-allocation header ceiling checks
+	// Pre-allocation header ceiling and REFUSE/HELLO appData invariant checks
 	res.record("frame/reject_oversize_control_header", func() error {
 		oversize := []byte{byte(umaispool.FrameOffer), 0x00, 0x01, 0x00, 0x01} // 65537 > 65536
 		if _, _, err := umaispool.ReadFrameHeader(bytes.NewReader(oversize)); !errors.Is(err, umaispool.ErrFrameTooLarge) {
@@ -395,6 +431,21 @@ func verifyFramingAndAdmissionSuite(fixturesDir string) suiteResult {
 		oversize := []byte{byte(umaispool.FrameChunk), 0x00, 0x00, 0x01, 0x01} // 257 > 256
 		if _, _, err := umaispool.ReadFrameHeader(bytes.NewReader(oversize)); !errors.Is(err, umaispool.ErrFrameTooLarge) {
 			return fmt.Errorf("expected ErrFrameTooLarge, got %v", err)
+		}
+		return nil
+	}())
+	res.record("frame/reject_hello_appdata_257_bytes", func() error {
+		if _, err := umaispool.EncodeHelloFrame(umaispool.HelloFrame{
+			WireVersion:         umaispool.BrowserWireVersionV2,
+			ProfileID:           umaispool.ProfileUMAIMTLS1,
+			EndpointID:          "A",
+			AppData:             bytes.Repeat([]byte{0xaa}, 257),
+			MaxMessageBytes:     1024,
+			MaxChunkBytes:       1024,
+			MaxChunksPerMessage: 1,
+			MaxInFlightChunks:   1,
+		}); !errors.Is(err, umaispool.ErrInvalidAppData) {
+			return fmt.Errorf("expected ErrInvalidAppData on 257-byte HELLO appData, got %v", err)
 		}
 		return nil
 	}())
@@ -704,8 +755,8 @@ func verifySignaturesSuite(fixturesDir string) suiteResult {
 	var fx struct {
 		SenderID                       string `json:"sender_id"`
 		ReceiverID                     string `json:"receiver_id"`
-		ExchangeScope                  string `json:"exchange_scope"`
 		MessageID                      string `json:"message_id"`
+		AppDataHex                     string `json:"app_data_hex"`
 		SenderSeedHex                  string `json:"sender_ed25519_seed_hex"`
 		SenderPubHex                   string `json:"sender_ed25519_public_hex"`
 		ReceiverSeedHex                string `json:"receiver_ed25519_seed_hex"`
@@ -788,11 +839,10 @@ func verifySignaturesSuite(fixturesDir string) suiteResult {
 
 		recRaw, _ := hex.DecodeString(fx.AckReceiptHex)
 		ackEnc, err := umaispool.EncodeAckFrame(umaispool.AckFrame{
-			Key: umaispool.ScopedKey{
-				SenderID:      fx.SenderID,
-				ReceiverID:    fx.ReceiverID,
-				ExchangeScope: fx.ExchangeScope,
-				MessageID:     fx.MessageID,
+			Key: umaispool.MessageKey{
+				SenderID:   fx.SenderID,
+				ReceiverID: fx.ReceiverID,
+				MessageID:  fx.MessageID,
 			},
 			DescriptorRef: ref,
 			Receipt:       recRaw,
@@ -877,14 +927,12 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 	_ = storeA.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-a",
 		PeerIdentity:  "app-b",
-		ExchangeScope: "user:conformance",
 		PrivateKey:    privA,
 		PeerPublicKey: pubB,
 	})
 	_ = storeB.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-b",
 		PeerIdentity:  "app-a",
-		ExchangeScope: "user:conformance",
 		PrivateKey:    privB,
 		PeerPublicKey: pubA,
 	})
@@ -942,14 +990,14 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 		return stB, stA, errE
 	}
 
-	// 1. Bidirectional signed delivery + oversize refusal in one mTLS 1.3 session
+	// 1. Bidirectional signed delivery + HELLO/descriptor appData + oversize refusal in one mTLS 1.3 session
 	binPrincipal := []byte{0x00, 0xff, 0xfe, 0x80, 0x41, 0x42}
 	msgAtoB, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "c0000000-0000-4000-8000-000000000001",
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "user:conformance",
-		Payload:       umaispool.EmptyPayload(),
+		ID:         "c0000000-0000-4000-8000-000000000001",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		AppData:    []byte("opaque-msg-meta-a-to-b"),
+		Payload:    umaispool.EmptyPayload(),
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "Report.bin", MediaType: "application/octet-stream", Reader: bytes.NewReader([]byte("alpha-to-beta-attachment"))},
 		},
@@ -959,22 +1007,20 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 		return res
 	}
 	_, err = storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "c0000000-0000-4000-8000-000000000002",
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "user:conformance",
-		Payload:       umaispool.BytesPayload(bytes.Repeat([]byte("X"), 8192)), // Exceeds B's 4096-byte MaxMessageBytes
+		ID:         "c0000000-0000-4000-8000-000000000002",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		Payload:    umaispool.BytesPayload(bytes.Repeat([]byte("X"), 8192)), // Exceeds B's 4096-byte MaxMessageBytes
 	})
 	if err != nil {
 		res.record("publish_oversize_a_to_b", err)
 		return res
 	}
 	msgBtoA, err := storeB.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "c0000000-0000-4000-8000-000000000003",
-		SenderID:      "app-b",
-		ReceiverID:    "app-a",
-		ExchangeScope: "user:conformance",
-		Payload:       umaispool.BytesPayload(binPrincipal),
+		ID:         "c0000000-0000-4000-8000-000000000003",
+		SenderID:   "app-b",
+		ReceiverID: "app-a",
+		Payload:    umaispool.BytesPayload(binPrincipal),
 	})
 	if err != nil {
 		res.record("publish_b_to_a", err)
@@ -988,7 +1034,7 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 	epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: "app-a",
 		PeerIdentity:  "app-b",
-		AllowedScopes: []string{"user:conformance"},
+		HelloAppData:  []byte("hello-from-a"),
 		Limits:        limitsA,
 		Source:        storeA,
 		Sink:          storeA,
@@ -996,7 +1042,7 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 	epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: "app-b",
 		PeerIdentity:  "app-a",
-		AllowedScopes: []string{"user:conformance"},
+		HelloAppData:  []byte("hello-from-b"),
 		Limits:        limitsB,
 		Source:        storeB,
 		Sink:          storeB,
@@ -1007,23 +1053,30 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 		if err != nil {
 			return err
 		}
+		if !bytes.Equal(stB.PeerHelloAppData, []byte("hello-from-a")) || !bytes.Equal(stA.PeerHelloAppData, []byte("hello-from-b")) {
+			return fmt.Errorf("PeerHelloAppData mismatch: B saw %q, A saw %q", stB.PeerHelloAppData, stA.PeerHelloAppData)
+		}
 		if len(stB.Accepted) != 1 || len(stA.Accepted) != 1 {
 			return fmt.Errorf("expected 1 accepted on each side, got B=%d A=%d", len(stB.Accepted), len(stA.Accepted))
 		}
 		if len(stA.Refusals) != 1 || stA.Refusals[0].Outcome != umaispool.OutcomeLimitExceeded || stA.Refusals[0].LimitName != "max_message_bytes" {
 			return fmt.Errorf("expected LIMIT_EXCEEDED refusal on A, got %+v", stA.Refusals)
 		}
-		gotBin, err := storeA.ReadInboxPrincipalScoped(msgBtoA.ScopedKey())
+		gotBin, err := storeA.ReadInboxPrincipalByKey(msgBtoA.MessageKey())
 		if err != nil || !bytes.Equal(gotBin, binPrincipal) {
 			return fmt.Errorf("binary principal mismatch on A: err=%v", err)
+		}
+		deliveredOnB, err := storeB.GetInboxMessageByKey(msgAtoB.MessageKey())
+		if err != nil || !bytes.Equal(deliveredOnB.AppData, []byte("opaque-msg-meta-a-to-b")) {
+			return fmt.Errorf("delivered descriptor appData mismatch on B: err=%v got=%q", err, deliveredOnB.AppData)
 		}
 		return nil
 	}())
 
 	// 2. Delete B's inbox copy, simulate unretired/restored sender copy of msgAtoB, and verify repeat ACK without re-importing
 	res.record("repeat_ack_after_inbox_deletion_and_conflict_rejection", func() error {
-		if err := storeB.DeleteInboxMessageScoped(msgAtoB.ScopedKey()); err != nil {
-			return fmt.Errorf("DeleteInboxMessageScoped: %w", err)
+		if err := storeB.DeleteInboxMessageByKey(msgAtoB.MessageKey()); err != nil {
+			return fmt.Errorf("DeleteInboxMessageByKey: %w", err)
 		}
 		dirA2, err := os.MkdirTemp("", "umai-conf-a2-*")
 		if err != nil {
@@ -1037,17 +1090,15 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 		_ = storeA2.SetSigningConfig(umaispool.SigningConfig{
 			LocalIdentity: "app-a",
 			PeerIdentity:  "app-b",
-			ExchangeScope: "user:conformance",
 			PrivateKey:    privA,
 			PeerPublicKey: pubB,
 		})
-		// Re-publish identical snapshot (lost-ACK scenario) + a conflicting payload under a second test
 		if _, err := storeA2.CreateOutbox(umaispool.OutboxRequest{
-			ID:            msgAtoB.ID,
-			SenderID:      "app-a",
-			ReceiverID:    "app-b",
-			ExchangeScope: "user:conformance",
-			Payload:       umaispool.EmptyPayload(),
+			ID:         msgAtoB.ID,
+			SenderID:   "app-a",
+			ReceiverID: "app-b",
+			AppData:    []byte("opaque-msg-meta-a-to-b"),
+			Payload:    umaispool.EmptyPayload(),
 			Attachments: []umaispool.AttachmentReader{
 				{Name: "Report.bin", MediaType: "application/octet-stream", Reader: bytes.NewReader([]byte("alpha-to-beta-attachment"))},
 			},
@@ -1058,7 +1109,6 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 		epA2, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 			LocalIdentity: "app-a",
 			PeerIdentity:  "app-b",
-			AllowedScopes: []string{"user:conformance"},
 			Limits:        limitsA,
 			Source:        storeA2,
 			Sink:          storeA2,
@@ -1075,7 +1125,7 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 			return fmt.Errorf("deleted inbox message was re-imported on repeat ACK (%d items)", len(inboxB))
 		}
 
-		// Conflicting DescriptorRef under the same ScopedKey MUST receive CONFLICT and MUST NOT retire A3's outbox
+		// Conflicting DescriptorRef under the same MessageKey MUST receive CONFLICT and MUST NOT retire A3's outbox
 		dirA3, err := os.MkdirTemp("", "umai-conf-a3-*")
 		if err != nil {
 			return err
@@ -1085,21 +1135,18 @@ func verifyLiveMTLSExchangeSuite(fixturesDir string) suiteResult {
 		_ = storeA3.SetSigningConfig(umaispool.SigningConfig{
 			LocalIdentity: "app-a",
 			PeerIdentity:  "app-b",
-			ExchangeScope: "user:conformance",
 			PrivateKey:    privA,
 			PeerPublicKey: pubB,
 		})
 		_, _ = storeA3.CreateOutbox(umaispool.OutboxRequest{
-			ID:            msgAtoB.ID,
-			SenderID:      "app-a",
-			ReceiverID:    "app-b",
-			ExchangeScope: "user:conformance",
-			Payload:       umaispool.BytesPayload([]byte("tampered-different-bytes")),
+			ID:         msgAtoB.ID,
+			SenderID:   "app-a",
+			ReceiverID: "app-b",
+			Payload:    umaispool.BytesPayload([]byte("tampered-different-bytes")),
 		})
 		epA3, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 			LocalIdentity: "app-a",
 			PeerIdentity:  "app-b",
-			AllowedScopes: []string{"user:conformance"},
 			Limits:        limitsA,
 			Source:        storeA3,
 			Sink:          storeA3,

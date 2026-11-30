@@ -11,7 +11,7 @@ UMAI connects two independent backend services across an active user's web brows
 ```text
 Backend Endpoint A                                                Backend Endpoint B
 +---------------------------------+                               +---------------------------------+
-| Application Policy & Sink/Spool |                               | Application Policy & Sink/Spool |
+| Carriage Gates & Sink/Spool     |                               | Carriage Gates & Sink/Spool     |
 | Ed25519 Sign/Verify (Mandatory) |<==== UMAI-SIG-V2 / ACK-V2 ===>| Ed25519 Sign/Verify (Mandatory) |
 | Inner mTLS 1.3 ("umai-mtls-1")  |<==== End-to-End TLS 1.3 =====>| Inner mTLS 1.3 ("umai-mtls-1")  |
 +---------------------------------+                               +---------------------------------+
@@ -29,13 +29,13 @@ Backend Endpoint A                                                Backend Endpoi
 
 | Threat / Adversary | Mitigation in UMAI 0.2 |
 |---|---|
-| **Curious or compromised browser JS inspecting messages** | All UMAI `HELLO`, `OFFER`, `GET`, `PUT`, `CHUNK`, `ACK`, and `REFUSE` frames travel inside an end-to-end **TLS 1.3** tunnel between the two backends. Message IDs, `exchangeScope`s, attachment filenames, media types, and payload bytes are encrypted before leaving the sender backend. |
-| **Browser altering, reordering, truncating, or replaying frames** | TLS 1.3 AEAD record authentication detects any bit modification, reordering, or truncation. **0-RTT / Early Data is disabled** on both ends. On any uncertain HTTP write or sequence gap (`X-UMAI-Seq`), the path closes (`409`/`410` + `PATH_CLOSE`) rather than replaying ciphertext. |
+| **Curious or compromised browser JS inspecting messages** | All UMAI `HELLO`, `OFFER`, `GET`, `PUT`, `CHUNK`, `ACK`, and `REFUSE` frames travel inside an end-to-end **TLS 1.3** tunnel between the two backends. Message IDs, `HELLO.appData`, `descriptor.appData`, attachment filenames, media types, and payload bytes are encrypted before leaving the sender backend and are invisible to the browser. |
+| **Browser altering, reordering, truncating, or replaying frames** | TLS 1.3 AEAD record authentication detects any bit modification, reordering, or truncation. **0-RTT / Early Data** and **session tickets** are disabled on both ends. On any uncertain HTTP write or sequence gap (`X-UMAI-Seq`), the path closes (`409`/`410` + `PATH_CLOSE`) rather than replaying ciphertext. |
 | **Impersonation by an unauthorized peer backend** | Inner TLS 1.3 enforces mutual X.509 authentication (`RequireAndVerifyClientCert`), chain validation against configured peer Root CAs, Extended Key Usage checks, `SessionTicketsDisabled: true`, serial / `(IssuerRaw, Serial)` / SPKI SHA-256 revocation checks, local & peer SAN URI verification (`urn:umai:endpoint:<id>`), and binding of `HELLO.EndpointID` to the TLS peer leaf SAN. Handshake failure closes the stream before any UMAI frame is sent. |
-| **Cross-user authorization & independent organizations** | `RelayConfig.ScopeResolver` is **mandatory** (fails closed if omitted; no silent username-equality default). Independent organizations without a shared IdP use `BlindCourierScopeResolver` (`"*"`)—where the authenticated browser acts strictly as a blind ciphertext courier and receiver endpoints apply `AdmissionPolicyFunc(principal, desc, descRef)` (including temporary per-session deferral via `RetryAfterBackoff`) and local recipient routing—or explicit bilateral account/group scopes. `SharedSubjectScopeResolver` (`"user:<subject>"`) MUST ONLY be used when both origins share a federated identity provider guaranteeing identical `Subject` IDs for the same person. |
-| **Relay-only / carriage-only credential reading plaintext** | Operators configuring carriage-only sessions assign `Principal{RelayOnly: true}`. `RelayOnly` principals are permitted `OpRelay` (encrypted TLS byte carriage) ONLY and receive `403 Forbidden` on all plaintext/application routes. |
-| **Memory, path-slot, or disk exhaustion** | Outer relay frames (`<= 2 MiB` default, `8 MiB` cap), per-path backend queues (`4 MiB`/direction), per-subject active path caps (`MaxPathsPerSubject = 8`), global path caps (`MaxActivePaths = 64`), idle path reaping (`IdleTimeout`), and pre-body `X-UMAI-Seq`/concurrency checks prevent resource exhaustion. Inner frame headers (`<= 64 KiB` control, `<= 256 B` `CHUNK`) are checked *before* allocation, and logical sizes are admitted via `AdmitTransfer` *before* body transfer. |
-| **Forged acceptance or premature sender deletion** | `ACK` (`0x06`) is emitted exclusively by the trusted receiver backend inside mTLS after durable commit (`accepted.ndjson` / sink commit) with a mandatory `UMAI-ACK-V2` Ed25519 receipt. Senders verify peer, scope, `(ScopedKey, DescriptorRef)`, and `UMAI-ACK-V2` before retiring outbox snapshots. |
+| **Session carriage filtering & local context isolation** | Any authenticated mTLS session between endpoints A and B may carry messages between them, subject to optional sender `OfferPolicy` and receiver `AdmissionPolicy` gates. `Principal.Context` stays strictly inside the local backend (never serialized, logged, or transmitted), while `Principal.HelloAppData` (`0..256` opaque bytes) is the explicit value sent once in `HELLO`. If `Authorizer` later returns a different `Subject` or `HelloAppData`, the relay closes the path cleanly (`410 Gone`) so a fresh session exchanges a new `HELLO`. |
+| **Unauthorized HTTP spool reads & carriage-only credentials** | Plaintext HTTP spool read routes (`GET /outbox*`, `GET /inbox*`) are governed exclusively by `Authorizer` operations (`OpOutboxList`, `OpOutboxRead`, `OpInboxRead`). Operators configuring carriage-only sessions assign `Principal{RelayOnly: true}`, permitting `OpRelay` (encrypted TLS byte carriage) ONLY and returning `403 Forbidden` on all plaintext routes. |
+| **Memory, path-slot, or disk exhaustion** | Outer relay frames (`<= 2 MiB` default, `8 MiB` cap), per-path backend queues (`4 MiB`/direction), per-subject active path caps (`MaxPathsPerSubject = 8`), global path caps (`MaxActivePaths = 64`), idle path reaping (`IdleTimeout`), and pre-body `X-UMAI-Seq`/concurrency checks prevent resource exhaustion. `appData` (`<= 256 B`) and inner frame headers (`<= 64 KiB` control, `<= 256 B` `CHUNK`) are checked *before* allocation, and logical sizes are admitted via `AdmitTransfer` *before* body transfer. |
+| **Forged acceptance or premature sender deletion** | `ACK` (`0x06`) is emitted exclusively by the trusted receiver backend inside mTLS after durable commit (`accepted.ndjson` / sink commit) with a mandatory `UMAI-ACK-V2` Ed25519 receipt. Senders verify peer, `(MessageKey, DescriptorRef)`, and `UMAI-ACK-V2` before retiring outbox snapshots. |
 
 ---
 
@@ -53,7 +53,7 @@ Backend Endpoint A                                                Backend Endpoi
 
 ### 2.2 Mandatory Standalone Object Signatures & Receipts (`UMAI-SIG-V2` / `UMAI-ACK-V2`)
 Every UMAI 0.2 message and durable acceptance receipt carries mandatory **Ed25519** signatures bound to `DescriptorRef = SHA-256("UMAI descriptor 1\x00" || canonical_descriptor_cbor)`, kept cryptographically separate from mTLS ECDSA P-256 transport keys:
-- **Object Signature (`44`-byte input):** `Ed25519.Sign(senderPriv, "UMAI-SIG-V2\x00" || DescriptorRef)`. Requires non-null 32-byte SHA-256 digests on every part (`parts[0..m]`), authenticating both metadata and every byte of content. Unsigned or unverified messages always fail closed before commit.
+- **Object Signature (`44`-byte input):** `Ed25519.Sign(senderPriv, "UMAI-SIG-V2\x00" || DescriptorRef)`. Requires non-null 32-byte SHA-256 digests on every part (`parts[0..m]`), authenticating metadata, `descriptor.appData`, and every byte of content (checked at `PUT` before commit). Note that `HELLO.appData` and, at `OFFER` time, `descriptor.appData` are authenticated by mTLS 1.3 only.
 - **Acceptance Receipt (`44`-byte input):** `Ed25519.Sign(receiverPriv, "UMAI-ACK-V2\x00" || DescriptorRef)`. Persisted in `accepted.ndjson` so repeat `ACK`s remain cryptographically verifiable even after inbox files are deleted.
 - **Ed25519 Key Rotation:**
   1. Provision the new Ed25519 key pair on the rotating endpoint.
@@ -74,7 +74,7 @@ Every UMAI 0.2 message and durable acceptance receipt carries mandatory **Ed2551
    - Enforces `data instanceof ArrayBuffer` and `1 <= data.byteLength <= maxRelayFrameBytes` before forwarding to the local backend.
 2. **Same-Origin HTTP Relay (`js/umai-spool.js` & `pkg/umaispool`):**
    - Sends `X-UMAI-CSRF: 1`, `credentials: "include"`, and `redirect: "error"` on **all** same-origin `/relay/*` calls (including `GET /relay/{path_id}/read` to prevent cross-site GET stream draining).
-   - Re-authenticates the local session (`Authorizer`) and re-checks complete scope authorization on every `/relay/open`, `/read`, `/write`, `/wake`, and `/close` request, binding each `path_id` to its authenticated owner (`Subject` + `SessionKey`).
+   - Re-authenticates the local session (`Authorizer`) on every `/relay/open`, `/read`, `/write`, `/wake`, and `/close` request, binding each `path_id` to its authenticated owner (`Subject` + `SessionKey`) and snapshotted `HelloAppData` (closing cleanly with `410 Gone` if `Subject` or `HelloAppData` changes).
    - Enforces `IdleTimeout` reaping, `MaxPathsPerSubject`, pre-body `X-UMAI-Seq` + single-writer checks, and immediate teardown on logout (`Handler.RevokeSession(sessionKey)`).
    - Browser `/read` long-polls never trigger filesystem outbox scans; outbox discovery runs on a single shared backend timer.
 3. **Filesystem Spool Safety & Untrusted Content Handling (`spool_format: 2`):**
@@ -87,7 +87,7 @@ Every UMAI 0.2 message and durable acceptance receipt carries mandatory **Ed2551
 ## 4. Backup, Restore & Residual Considerations
 
 - **Deduplication & Backup Ordering:** At-most-once receiver acceptance relies on `accepted.ndjson` (or a custom sink's durable acceptance table). Operators MUST retain acceptance records indefinitely by default (even after deleting `inbox/` files) and MUST back up/restore acceptance history at least as recently as `inbox/` and `outbox/`. Restoring a receiver without its recent acceptance history removes deduplication protection for messages accepted during that missing interval.
-- **Liveness, Traffic Analysis & Honest Preconditions:** UMAI is user-mediated: an inactive or disconnected browser halts delivery (delayed availability, never silent corruption). Although plaintext metadata and content are hidden inside TLS 1.3, a browser context can observe the timing and coarse ciphertext sizes of `ArrayBuffer` frames traversing `MessagePort`. Furthermore, `SharedSubjectScopeResolver` assumes a federated IdP across both origins; independent organizations with separate user directories MUST use `BlindCourierScopeResolver` (`"*"`) plus application-level routing/admission policies or explicit bilateral pairing tokens.
+- **Liveness & Traffic Analysis:** UMAI is user-mediated: an inactive or disconnected browser halts delivery (delayed availability, never silent corruption). Although plaintext metadata, `appData`, and content are hidden inside TLS 1.3, a browser context can observe the timing and coarse ciphertext sizes of `ArrayBuffer` frames traversing `MessagePort`.
 
 ---
 
@@ -97,9 +97,9 @@ Every UMAI 0.2 message and durable acceptance receipt carries mandatory **Ed2551
 - [ ] Provision unique ECDSA P-256 leaf certificates (`urn:umai:endpoint:<id>`) and dedicated CA trust bundles (`UMAI_TLS_CERT_FILE`, `UMAI_TLS_KEY_FILE`, `UMAI_TLS_PEER_CA_FILE`) for inner mTLS 1.3.
 - [ ] Provision unique Ed25519 keys (`UMAI_SIGNING_PRIVATE_KEY`, `UMAI_PEER_PUBLIC_KEY`) for mandatory `UMAI-SIG-V2` object signatures and `UMAI-ACK-V2` receipts (use `AdditionalPeerPublicKeys` during rotation).
 - [ ] Never pass `-demo` or `UMAI_DEMO=1` outside isolated loopback testing.
-- [ ] Configure `HandlerConfig.Authorizer`, `RelayConfig.ScopeResolver` (e.g. `BlindCourierScopeResolver` or explicit pairing/group scopes; `SharedSubjectScopeResolver` ONLY with federated SSO), and `Handler.RevokeSession(sessionID)` on logout.
+- [ ] Configure `HandlerConfig.Authorizer` (enforcing `OpOutboxList`, `OpOutboxRead`, `OpInboxRead`, and `OpRelay`, with deterministic `HelloAppData` per app session) and call `Handler.RevokeSession(sessionID)` on logout.
 - [ ] Route `/relay/*` to the owner-pinned UMAI handler instance when running behind a multi-replica load balancer.
-- [ ] Never log payload/attachment bytes, private keys, session cookies, or raw receipts.
+- [ ] Never log payload/attachment bytes, `appData`, `Principal.Context`, private keys, session cookies, or raw receipts.
 
 ---
 

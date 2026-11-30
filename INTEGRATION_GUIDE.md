@@ -1,6 +1,6 @@
 # UMAI 0.2 Integration & Operations Guide
 
-This guide covers adopting **UMAI 0.2** (`Browser Wire Version 2`) in production web applications: choosing an integration path, working with the versioned filesystem spool (`spool_format: 2`) or custom database sinks, surfacing accepted content and peer limit refusals in your UI, managing mTLS 1.3 and Ed25519 keys, and deploying behind reverse proxies and load balancers.
+This guide covers adopting **UMAI 0.2** (`Browser Wire Version 2`) in production web applications: choosing an integration path, working with the versioned filesystem spool (`spool_format: 2`) or custom database sinks, using optional carriage gates (`OfferPolicy` / `AdmissionPolicy`) and opaque `appData`, surfacing accepted content and peer limit refusals in your UI, managing mTLS 1.3 and Ed25519 keys, and deploying behind reverse proxies and load balancers.
 
 ---
 
@@ -35,13 +35,14 @@ handler, err := umaispool.NewHandler(umaispool.HandlerConfig{
     RoutePrefix: "/umai",
     ListenAddr:  "127.0.0.1:8082",
     Relay: &umaispool.RelayConfig{
-        MTLS:          mtlsCfg,
-        FixedTLSRole:  umaispool.TLSRoleHost, // "host" initiates TLS; "embedded" accepts TLS
-        Limits:        umaispool.DefaultTransferLimits(),
-        ScopeResolver: umaispool.BlindCourierScopeResolver, // Explicit: "*" blind-courier, or custom group/pairing resolver
-        AdmissionPolicy: func(p umaispool.Principal, desc umaispool.Descriptor, _ [32]byte) umaispool.AdmissionPolicyDecision {
-            // Optionally filter or temporarily defer messages for this session (RetryAfterBackoff):
-            return umaispool.AdmissionPolicyDecision{Admit: true}
+        MTLS:         mtlsCfg,
+        FixedTLSRole: umaispool.TLSRoleHost, // "host" initiates TLS; "embedded" accepts TLS
+        Limits:       umaispool.DefaultTransferLimits(),
+        // OfferPolicy and AdmissionPolicy are optional (nil means Carry every message).
+        OfferPolicy: nil,
+        AdmissionPolicy: func(local umaispool.Principal, peerHelloAppData []byte, f umaispool.OfferFacts, msgAppData []byte) umaispool.AdmissionDecision {
+            // Optional receiver carriage gate: Carry, NotThisSession, RetryAfter(d), or Refuse(code)
+            return umaispool.AdmissionCarry()
         },
         OnRefusal: func(ev umaispool.RefusalEvent) {
             log.Printf("peer refused %s: code=%s retry=%s limit=%s",
@@ -53,9 +54,15 @@ handler, err := umaispool.NewHandler(umaispool.HandlerConfig{
         if !ok {
             return umaispool.Principal{}, umaispool.ErrUnauthorized
         }
+        // Spool HTTP read routes (OpOutboxList, OpOutboxRead, OpInboxRead) are governed strictly here:
+        if (op == umaispool.OpOutboxList || op == umaispool.OpOutboxRead || op == umaispool.OpInboxRead) && !user.CanReadSpool {
+            return umaispool.Principal{}, umaispool.ErrForbidden
+        }
         return umaispool.Principal{
-            Subject:    user.ID,
-            SessionKey: sessID,
+            Subject:      user.ID,
+            SessionKey:   sessID,
+            Context:      user, // Local backend context ONLY — never serialized or sent on the wire
+            HelloAppData: nil,  // Optional deterministic 0..256 opaque bytes sent once in HELLO
         }, nil
     },
 })
@@ -72,15 +79,15 @@ umaispool.ServeClientScripts(mux, "") // Serves deterministic //go:embed /js/uma
 <script src="/js/umai.js"></script>
 <script src="/js/umai-spool.js"></script>
 <script>
-  const adapter = UMAI.createHttpRelayAdapter({ baseUrl: '/umai' });
+  const relayAdapter = UMAI.createHttpRelayAdapter({ baseUrl: '/umai' });
 
   // Host application (embeds peer in an iframe OR opens a companion window when 3P cookies are blocked)
   const relay = new UMAI.UmaiRelay({
     role: 'host',
     peerOrigin: 'https://app-a.example.org',
     iframe: document.getElementById('peer-sync-frame'), // Or pass peerWindow / call relay.setPeerWindow(win)
-    adapter,
-    onStatusChange: (state, detail) => console.log('UMAI relay state:', state, detail),
+    relay: relayAdapter,
+    onStatusChange: ({ state, detail }) => console.log('UMAI relay state:', state, detail),
   });
   relay.start();
 
@@ -91,7 +98,7 @@ umaispool.ServeClientScripts(mux, "") // Serves deterministic //go:embed /js/uma
   });
 </script>
 ```
-On the embedded/companion peer (`https://app-a.example.org`), instantiate `new UMAI.UmaiRelay({ role: 'embedded', peerOrigin: 'https://app-b.example.net', adapter })` and call `relay.start()`.
+On the embedded/companion peer (`https://app-a.example.org`), instantiate `new UMAI.UmaiRelay({ role: 'embedded', peerOrigin: 'https://app-b.example.net', relay: relayAdapter })` and call `relay.start()`.
 
 ---
 
@@ -102,12 +109,12 @@ You do **not** need the filesystem spool to use Go's mTLS 1.3 relay, framing, wo
 #### Behavioural Contracts (`pkg/umaispool/sink.go`)
 - **`MessageSource`:**
   - `SourceCapabilities() SourceCapabilities` (`CanReplayRanges: true` for seekable/re-readable blobs)
-  - `ListEligible(allowedScopes []string, cursor string, maxCount, maxBytes int) ([]OfferedMessage, string, error)` — Filter eligible messages strictly by `allowedScopes` at the query layer!
-  - `StreamRange(key ScopedKey, expectedRef [32]byte, offset, length uint64, w io.Writer) error` — Verify `DescriptorRef` still matches `expectedRef` and stream `[offset, offset+length)` across `principal || attachment_0 || ...`.
-  - `Retire(ack AckConfirmation) error` — Verify `(ack.Key, ack.DescriptorRef)` (and signed receipt if required) before marking the outbox row delivered.
+  - `ListEligible(cursor string, maxCount, maxBytes int) ([]OfferedMessage, string, error)` — Return bounded pages of pending outbox messages in deterministic order.
+  - `StreamRange(key MessageKey, expectedRef [32]byte, offset, length uint64, w io.Writer) error` — Verify `DescriptorRef` still matches `expectedRef` and stream `[offset, offset+length)` across `principal || attachment_0 || ...`.
+  - `Retire(ack AckConfirmation) error` — Verify `(ack.Key, ack.DescriptorRef)` and `UMAI-ACK-V2` before marking the outbox row delivered.
 - **`MessageSink` & `SinkAttempt`:**
-  - `SinkCapabilities() SinkCapabilities` — Set `RequiresOrderedRanges: true` if your sink streams sequentially (`AttemptCoordinator` automatically clamps `W = 1` and delivers chunks `0 .. N-1` in order on one session), or `false` if your sink writes random-access offsets across concurrent/replacement paths.
-  - `LookupAcceptance(keys []ScopedKey) (map[ScopedKey]LookupResult, error)` — Batch lookup against your durable acceptance table (`UNIQUE(sender_id, receiver_id, exchange_scope, message_id)`).
+  - `SinkCapabilities() SinkCapabilities` — Set `RequiresOrderedRanges: true` if your sink streams sequentially (`AttemptCoordinator` automatically clamps `W = 1` and delivers chunks `0 .. N-1` in order on one session), or `false` if your sink writes random-access offsets across replacement paths.
+  - `LookupAcceptance(keys []MessageKey) (map[MessageKey]LookupResult, error)` — Batch lookup against your durable acceptance table (`UNIQUE(sender_id, receiver_id, message_id)`).
   - `BeginAttempt(attemptID [16]byte, canonicalDescBytes []byte, chunkSize uint64, sigHex string) (SinkAttempt, error)` — Reserve transient staging quota (`ErrQuotaUnavailable` when full) and return a private `SinkAttempt`. Ed25519 signature verification is always enforced at the endpoint before commit (`PeerSigningPublicKey` / `PeerSigningPublicKeys` / `VerifyObjectSignature`).
   - `SinkAttempt.WriteChunk(chunkIndex uint64, r io.Reader) error`, `Commit() (CommitResult, error)`, and `Abort() error`.
 
@@ -116,7 +123,7 @@ You do **not** need the filesystem spool to use Go's mTLS 1.3 relay, framing, wo
 >
 > Your `SinkAttempt` owns private staging. **Never** trigger irreversible external side effects (sending emails, firing webhooks, mutating live business records) inside `WriteChunk`: chunks may arrive out of order, retry across reconnections, or abort on `AttemptTTL` expiry. Make the message visible to downstream business logic **only** inside `Commit()` after verifying declared byte lengths and part SHA-256 digests. If `Commit()` encounters an ambiguous database timeout, return `umaispool.ErrAcceptanceUnknown` (`ACCEPTANCE_UNKNOWN`) and reconcile durable state in `LookupAcceptance` before deleting staging or re-executing side effects.
 
-See `umaispool.NewMemorySink` in [`pkg/umaispool/sink.go`](pkg/umaispool/sink.go) and `TestEndpoint_CustomMemorySink_Parity` in [`tests/admission_and_endpoint_test.go`](tests/admission_and_endpoint_test.go) for a complete reference ordered custom sink tested alongside `Storage`.
+See `umaispool.NewMemorySink` in [`pkg/umaispool/sink.go`](pkg/umaispool/sink.go) and `TestEndpoint_ContractParity_SpoolAndMemorySink` in [`tests/admission_and_endpoint_test.go`](tests/admission_and_endpoint_test.go) for a complete reference ordered custom sink tested alongside `Storage`.
 
 ---
 
@@ -124,8 +131,8 @@ See `umaispool.NewMemorySink` in [`pkg/umaispool/sink.go`](pkg/umaispool/sink.go
 
 Teams implementing UMAI 0.2 in another language (e.g. Rust, Java, C#, Python, or Node.js) can reuse `js/umai.js` and `js/umai-spool.js` **verbatim** in the browser by implementing:
 1. The 5 same-origin HTTP byte-relay routes (`/relay/open`, `/read`, `/write`, `/wake`, `/close`) specified in [`SPEC.md` §7.3](SPEC.md);
-2. Standard TLS 1.3 (`ALPN "umai-mtls-1"`, 0-RTT disabled, mutual X.509 cert + `urn:umai:endpoint:<id>` SAN URI verification) per [`SPEC.md` §7.1](SPEC.md);
-3. Deterministic CBOR Descriptor v1 (`<= 64 KiB`) and the 5-byte length-delimited inner frames (`0x01`..`0x07`) per [`SPEC.md` §§2, 6, 8, 9](SPEC.md).
+2. Standard TLS 1.3 (`ALPN "umai-mtls-1"`, 0-RTT and session tickets disabled, mutual X.509 cert + `urn:umai:endpoint:<id>` SAN URI verification) per [`SPEC.md` §7.1](SPEC.md);
+3. Deterministic CBOR Descriptor v1 (`<= 64 KiB`, including `0..256`-byte `appData`) and the 5-byte length-delimited inner frames (`0x01`..`0x07`) per [`SPEC.md` §§2, 6, 8, 9](SPEC.md).
 
 Validate your implementation against the portable JSON test vectors in [`testdata/fixtures/`](testdata/fixtures/) and run the Go reference conformance runner as an oracle or live peer:
 ```bash
@@ -144,8 +151,8 @@ External producer processes (cron jobs, ERP exporters, document generators) and 
 ├── accepted.ndjson                   # Append-only NDJSON acceptance ledger (retained after inbox deletion!)
 ├── prepare/                          # Producer-owned temporary staging before atomic publish
 ├── outbox/
-│   └── m-<sha256_scoped_key>/        # Immutable published outgoing snapshot
-│       ├── descriptor.cbor           # Canonical CBOR Descriptor v1 bytes
+│   └── m-<sha256_message_key>/       # Immutable published outgoing snapshot
+│       ├── descriptor.cbor           # Canonical CBOR Descriptor v1 bytes (includes descriptor.appData)
 │       ├── meta.json                 # {"spool_format":2,"descriptor_ref":"...","created_at":"...","signature":"..."}
 │       └── parts/
 │           ├── part-0000.bin         # Exact raw bytes of mandatory principal payload (0 B if empty)
@@ -154,58 +161,55 @@ External producer processes (cron jobs, ERP exporters, document generators) and 
 ├── .staging/                         # Receiver-owned private uncommitted chunk staging
 ├── .committing/                      # Receiver-owned crash-recoverable commit journal
 └── inbox/
-    └── m-<sha256_scoped_key>/        # Complete verified delivered snapshot (same layout as outbox/m-*/)
+    └── m-<sha256_message_key>/       # Complete verified delivered snapshot (same layout as outbox/m-*/)
 ```
 
 ### Producer & Consumer Operational Rules
-1. **External Atomic Publication:** Prefer the standalone CLI (`cmd/umai-spool publish`), which enforces explicit payload selection (`-payload`, `-payload-file`, or `-empty-payload`), streams SHA-256 digests, signs `UMAI-SIG-V2` when configured, `fsync`s all files and directories under `<dataDir>/prepare/`, and atomically renames the completed directory to `<dataDir>/outbox/m-<hash>/`:
+1. **External Atomic Publication:** Prefer the standalone CLI (`cmd/umai-spool publish`), which enforces explicit payload selection (`-payload`, `-payload-file`, or `-empty-payload`), optional `-app-data-hex`, streams SHA-256 digests, signs `UMAI-SIG-V2`, `fsync`s all files and directories under `<dataDir>/prepare/`, and atomically renames the completed directory to `<dataDir>/outbox/m-<hash>/`:
    ```bash
    ./bin/umai-spool publish \
      -data /var/lib/umai/app-a \
-     -sender app-a -receiver app-b -scope user:alice \
+     -sender app-a -receiver app-b \
      -payload-file ./order.bin -payload-type application/octet-stream \
      -attach ./Contract.pdf -attach-type Contract.pdf=application/pdf \
      -signing-key-file /etc/umai/app-a.ed25519.hex
    ```
    The running `RelayManager` discovers external drops automatically via its **single shared periodic scan** (`OutboxScanInterval`, default `1 s`)—browser `/read` polls never scan disk.
-2. **Consuming & Removing Inbox Messages:** Once a directory appears under `<dataDir>/inbox/m-<hash>/`, all parts are verified and committed. Your consumer reads `descriptor.cbor` and `parts/part-*.bin`, imports them into your business system, and removes the whole `inbox/m-<hash>/` directory in one operation (`storage.DeleteInboxMessageScoped(key)` or atomic move out of `inbox/` + `rm -rf`). **Never edit or truncate `accepted.ndjson`**: keeping `accepted.ndjson` intact allows the receiver to re-issue valid signed `ACK`s if a previous `ACK` was lost in transit.
+2. **Consuming & Removing Inbox Messages:** Once a directory appears under `<dataDir>/inbox/m-<hash>/`, all parts are verified and committed. Your consumer reads `descriptor.cbor` and `parts/part-*.bin`, imports them into your business system, and removes the whole `inbox/m-<hash>/` directory in one operation (`storage.DeleteInboxMessageByKey(key)` or atomic move out of `inbox/` + `rm -rf`). **Never edit or truncate `accepted.ndjson`**: keeping `accepted.ndjson` intact allows the receiver to re-issue valid signed `ACK`s if a previous `ACK` was lost in transit.
 3. **Single-Owner Assumption & Ledger Scaling (`pkg/umaispool/ledger.go`):** One `Storage` process owns `<dataDir>` on a POSIX/atomic-rename local filesystem (do not share one `<dataDir>` across uncoordinated NFS/SMB writers). Acceptance commits append one JSON line (`O_APPEND` + `fsync` = **O(1)** per commit) to `accepted.ndjson` and rebuild the in-memory `acceptedRecords` map on startup (safely truncating any torn trailing line from an abrupt crash). If your deployment outgrows an in-memory map (e.g., millions of records or multi-node shared storage), implement `MessageSink` (see `pkg/umaispool/sink.go` and `pkg/umaispool/ledger.go`) backed by SQLite WAL or PostgreSQL while keeping the wire protocol unchanged.
 
 ---
 
-## 3. Frontend Content Access & Handling Peer Limit Refusals
+## 3. Carriage Gates, Application Data & Handling Peer Refusals
 
-### Accessing Accepted Content from Your Frontend
-Because `/umai/relay/*` carries **encrypted mTLS ciphertext only**, browser JavaScript never reads plaintext messages from the relay. Instead, expose accepted business records through your application's **own authenticated HTTP API** after backend commit:
-1. Subscribe to `RelayConfig.OnAccepted(key, descriptorRef)` (or poll/push via your app's own notification channel) to index newly committed `inbox/` messages into your application database under the owning user/tenant.
-2. Serve part previews or downloads from your own controller after checking application-level read permissions, setting `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment` for untrusted binary/document parts.
-3. If a user edits a received document to send a revision back, publish the edited content as a **new `messageID`** (Rule 1 immutability).
+### Optional Carriage Gates (`OfferPolicy` & `AdmissionPolicy`)
+By default (`OfferPolicy == nil` and `AdmissionPolicy == nil`), any authenticated session between A and B carries all queued messages between A and B. Applications that want session-based filtering or timed deferrals configure one or both gates:
 
-### Actionable Feedback & Manual Pickup When a Peer Declines Large Transfers
-When a receiver rejects an offered descriptor prior to body transfer (for example, `OutcomeLimitExceeded` on `max_message_bytes` or `max_chunks_per_message`), the sender endpoint invokes `OnRefusal(RefusalEvent)` without deleting the outbox item:
+- **Local vs. Wire Data Separation:**
+  - `Principal.Context` (`any`): Arbitrary local backend session object (e.g., user/group structs). Passed to your local gates; **never** serialized, logged, or transmitted by UMAI.
+  - `Principal.HelloAppData` (`[]byte`, `0..256` bytes): The exact bytes your side sends once in `HELLO` at session start. **Important:** `HelloAppData` MUST be deterministic for a given app session—if `Authorizer` returns a different `Subject` or `HelloAppData` on a later poll, UMAI cleanly closes the path (`410 Gone`) so the browser reopens a fresh session and exchanges a new `HELLO`.
+  - `OutboxRequest.AppData` / `PublishRequest.AppData` (`[]byte`, `0..256` bytes): Per-message opaque bytes stored inside `descriptor.cbor` and covered by `DescriptorRef` and `UMAI-SIG-V2`.
+- **Sender Decisions (`OfferDecision`):** `OfferCarry()`, `OfferNotThisSession()`, or `OfferRetryAfter(d)` (`1 s <= d <= 24 h`).
+- **Receiver Decisions (`AdmissionDecision`):** `AdmissionCarry()`, `AdmissionNotThisSession()`, `AdmissionRetryAfter(d)` (`1 s <= d <= 24 h`), or `AdmissionRefuse(code)` (permanent refusal). Only the sender maintains a single per-session retry timer in memory; when a `RetryAfter` deadline elapses, `OfferPolicy` and `AdmissionPolicy` are consulted afresh.
+
+### Accessing Accepted Content & Actionable Refusal Feedback
+Because `/umai/relay/*` carries **encrypted mTLS ciphertext only**, browser JavaScript never reads plaintext messages from the relay. Expose accepted business records through your application's **own authenticated HTTP API** (or govern `GET /outbox*` and `GET /inbox*` strictly via `Authorizer` operations `OpOutboxList`, `OpOutboxRead`, and `OpInboxRead`).
+
+When a receiver rejects or defers an offered descriptor prior to body transfer (e.g., `OutcomeLimitExceeded` or `OutcomePolicyRefused`), the sender invokes `OnRefusal(RefusalEvent)` without deleting the outbox item:
 - `ev.Outcome`: e.g. `LIMIT_EXCEEDED` (`3`) or `POLICY_REFUSED` (`2`)
-- `ev.Retry`: `NEVER` (`1`) or `BACKOFF` (`2`)
+- `ev.Retry`: `NEVER` (`1`), `OTHER_SESSION` (`2`), or `AFTER` (`3`, with `*ev.RetryAfterSeconds`)
 - `ev.LimitName` & `*ev.PermittedValue`: e.g. `"max_message_bytes"` = `16777216` (`16 MiB`)
-
-**Recommended UI pattern:** Record the refusal status on the outgoing business item so the sender's UI displays a clear, actionable message (*"Application B declined automatic transfer because the 42 MiB package exceeds its 16 MiB limit"*) alongside an optional authenticated manual download/pickup link on Application A—while never allowing a peer's advertised value to raise your own local limits.
 
 ---
 
-## 4. Key Provisioning, Rotation & Authorization Policies
+## 4. Key Provisioning & Rotation
 
-### Provisioning ECDSA P-256 mTLS & Ed25519 Keys
 Each endpoint requires:
 1. An **ECDSA P-256 X.509 leaf certificate** carrying Extended Key Usage `ServerAuth, ClientAuth` and a Subject Alternative Name `URI` of `urn:umai:endpoint:<localID>` (see `umaispool.GenerateP256CA` and `umaispool.IssueP256EndpointCert` in [`pkg/umaispool/mtls.go`](pkg/umaispool/mtls.go), or standard `openssl` PKI tooling).
 2. A **PEM bundle of CA root(s)** trusted to issue the peer's certificate (`UMAI_TLS_PEER_CA_FILE`).
 3. A mandatory 32-byte **Ed25519** private seed (`UMAI_SIGNING_PRIVATE_KEY`) and the peer's 32-byte Ed25519 public key (`UMAI_PEER_PUBLIC_KEY`; plus optional `AdditionalPeerPublicKeys` during rotation), kept separate from the ECDSA P-256 mTLS keys.
 
 See [`SECURITY.md` §2](SECURITY.md) for zero-downtime leaf/CA certificate rotation, `RevokedCerts` / `RevokedSPKISHA256` emergency revocation, and Ed25519 key rotation across historical receipts.
-
-### Explicit Scope Authorization & Session Policies (`ScopeResolver` + `AdmissionPolicy`)
-`RelayConfig.ScopeResolver` is mandatory (there is no silent username-equality default):
-- **Blind-Courier Mode (`BlindCourierScopeResolver` → `"*"`):** Recommended default for independent organizations with separate user directories. The authenticated user's browser carries encrypted mTLS bytes between both backends without requiring matching usernames; each receiver enforces per-session filtering or temporary deferral (`AdmissionPolicyFunc` returning `RetryAfterBackoff`) and routes accepted messages to local recipients/groups.
-- **Federated Subject Mode (`SharedSubjectScopeResolver` → `"user:<subject>"`):** Use **only** when both applications share a federated identity provider (OIDC/SAML) guaranteeing identical `Subject` IDs for the same person.
-- **Custom Pairing / Group Scopes & `RelayOnly` Credentials:** Map principals to explicit bilateral pairing tokens or group scopes (`"group:finance"`, `"pair:<id>"`). To let dedicated kiosk/carrier sessions relay encrypted mTLS traffic without reading plaintext UI routes, return `Principal{Subject: "carrier-1", RelayOnly: true}` from `Authorizer`; `Handler` blocks `RelayOnly` principals (`403 Forbidden`) from all non-relay routes automatically.
 
 ---
 
@@ -218,5 +222,5 @@ Ordinary business routes (`/dashboard`, `/cases`, SQL/S3 APIs) can scale horizon
 2. **Adopter-Managed Multi-Handler Replication:** Sites running multiple UMAI handler replicas MUST:
    - Route `/relay/{path_id}/{read,write,wake,close}` consistently to the replica that created `path_id` (via sticky path-ID prefix/cookie routing or internal RPC forwarding);
    - Re-verify local user authorization (`Authorizer`) on every request; and
-   - Back `MessageSource` / `MessageSink` with shared transactional storage so concurrent or failover replicas agree atomically on `(ScopedKey, DescriptorRef)` acceptance.
+   - Back `MessageSource` / `MessageSink` with shared transactional storage so concurrent or failover replicas agree atomically on `(MessageKey, DescriptorRef)` acceptance.
 3. **Failover & Short-Lived Platform Limits:** If a handler process restarts mid-transfer, active `/relay/{path_id}/*` polls return `410 Gone` (or disconnect), the browser closes the stale `generation` and opens a fresh mTLS 1.3 connection, `LookupAcceptance` reconciles any already-committed messages via repeat `ACK`, and unfinished transfers restart cleanly. Platforms that terminate every HTTP process after a few hundred milliseconds without any long-lived worker/durable-object owner cannot hold a live inner TLS 1.3 stream across long-polls and are outside the scope of the `umai-mtls-1` live-stream binding.

@@ -27,9 +27,9 @@ type descriptorFixtureFile struct {
 		Version           uint64 `json:"version"`
 		SenderID          string `json:"sender_id"`
 		ReceiverID        string `json:"receiver_id"`
-		ExchangeScope     string `json:"exchange_scope"`
 		MessageID         string `json:"message_id"`
 		TotalContentBytes uint64 `json:"total_content_bytes"`
+		AppDataHex        string `json:"app_data_hex"`
 		Parts             []struct {
 			ByteLength  uint64  `json:"byte_length"`
 			DisplayName *string `json:"display_name"`
@@ -87,14 +87,23 @@ func TestDescriptorV1_FixturesAndCanonicalCBOR(t *testing.T) {
 				}
 			}
 
+			var appData []byte
+			if vec.AppDataHex != "" {
+				var err error
+				appData, err = hex.DecodeString(vec.AppDataHex)
+				if err != nil {
+					t.Fatalf("invalid fixture app_data_hex: %v", err)
+				}
+			}
+
 			desc := umaispool.Descriptor{
 				Version:           vec.Version,
 				SenderID:          vec.SenderID,
 				ReceiverID:        vec.ReceiverID,
-				ExchangeScope:     vec.ExchangeScope,
 				MessageID:         vec.MessageID,
 				TotalContentBytes: vec.TotalContentBytes,
 				Parts:             parts,
+				AppData:           appData,
 			}
 
 			gotCBOR, err := umaispool.EncodeDescriptor(desc)
@@ -313,11 +322,11 @@ func TestByteMessage_PayloadSources_GeneratedPartPaths_Scopes_And_Immutability(t
 	fAtt1, _ := os.Open(attUpperPath)
 	fAtt2, _ := os.Open(attLowerPath)
 	msgBin, err := store.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "bin-multi-att-001",
-		SenderID:      "svc-a",
-		ReceiverID:    "svc-b",
-		ExchangeScope: "scope-main",
-		Payload:       umaispool.ReaderPayload(fPrin).WithMediaType("application/octet-stream"),
+		ID:         "bin-multi-att-001",
+		SenderID:   "svc-a",
+		ReceiverID: "svc-b",
+		AppData:    []byte{0x00, 0x01, 0xff},
+		Payload:    umaispool.ReaderPayload(fPrin).WithMediaType("application/octet-stream"),
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "Report.pdf", MediaType: "Application/PDF", Reader: fAtt1},
 			{Name: "report.pdf", MediaType: "", Reader: fAtt2},
@@ -338,9 +347,9 @@ func TestByteMessage_PayloadSources_GeneratedPartPaths_Scopes_And_Immutability(t
 	_ = os.Remove(attLowerPath)
 
 	// Verify on-disk layout uses generated part-0000.bin, part-0001.bin, part-0002.bin + descriptor.cbor
-	dirKey, err := umaispool.ScopedStorageDirKey(msgBin.ScopedKey())
+	dirKey, err := umaispool.MessageStorageDirKey(msgBin.MessageKey())
 	if err != nil {
-		t.Fatalf("ScopedStorageDirKey: %v", err)
+		t.Fatalf("MessageStorageDirKey: %v", err)
 	}
 	msgDir := filepath.Join(spoolDir, "outbox", dirKey)
 	for _, wantFile := range []string{
@@ -355,17 +364,17 @@ func TestByteMessage_PayloadSources_GeneratedPartPaths_Scopes_And_Immutability(t
 		}
 	}
 
-	gotPrin, err := store.ReadOutboxPrincipalScoped(msgBin.ScopedKey())
+	gotPrin, err := store.ReadOutboxPrincipalByKey(msgBin.MessageKey())
 	if err != nil || !bytes.Equal(gotPrin, nonUTF8Principal) {
 		t.Fatalf("Principal bytes mismatch after source mutation/deletion: got %x, want %x (err=%v)", gotPrin, nonUTF8Principal, err)
 	}
-	rc1, err := store.OpenOutboxPart(msgBin.ScopedKey(), 1)
+	rc1, err := store.OpenOutboxPart(msgBin.MessageKey(), 1)
 	if err != nil {
 		t.Fatalf("OpenOutboxPart(1): %v", err)
 	}
 	gotAtt1, _ := io.ReadAll(rc1)
 	_ = rc1.Close()
-	rc2, err := store.OpenOutboxPart(msgBin.ScopedKey(), 2)
+	rc2, err := store.OpenOutboxPart(msgBin.MessageKey(), 2)
 	if err != nil {
 		t.Fatalf("OpenOutboxPart(2): %v", err)
 	}
@@ -375,32 +384,30 @@ func TestByteMessage_PayloadSources_GeneratedPartPaths_Scopes_And_Immutability(t
 		t.Fatalf("Case-distinct attachments corrupted on disk: att1=%q att2=%q", string(gotAtt1), string(gotAtt2))
 	}
 
-	// 4. Two tenants/scopes using the exact same MessageID in the same spool never collide!
+	// 4. Two sender/receiver pairs using the exact same MessageID in the same spool never collide!
 	sameID := "shared-invoice-id-0001"
-	mTenant1, err := store.CreateOutbox(umaispool.OutboxRequest{
-		ID:            sameID,
-		SenderID:      "erp-svc",
-		ReceiverID:    "archive-svc",
-		ExchangeScope: "tenant-1",
-		Payload:       umaispool.BytesPayload([]byte("TENANT-1-SECRET")),
+	mPair1, err := store.CreateOutbox(umaispool.OutboxRequest{
+		ID:         sameID,
+		SenderID:   "erp-svc-1",
+		ReceiverID: "archive-svc-1",
+		Payload:    umaispool.BytesPayload([]byte("PAIR-1-SECRET")),
 	})
 	if err != nil {
-		t.Fatalf("CreateOutbox tenant-1: %v", err)
+		t.Fatalf("CreateOutbox pair-1: %v", err)
 	}
-	mTenant2, err := store.CreateOutbox(umaispool.OutboxRequest{
-		ID:            sameID,
-		SenderID:      "erp-svc",
-		ReceiverID:    "archive-svc",
-		ExchangeScope: "tenant-2",
-		Payload:       umaispool.EmptyPayload(),
+	mPair2, err := store.CreateOutbox(umaispool.OutboxRequest{
+		ID:         sameID,
+		SenderID:   "erp-svc-2",
+		ReceiverID: "archive-svc-2",
+		Payload:    umaispool.EmptyPayload(),
 	})
 	if err != nil {
-		t.Fatalf("CreateOutbox tenant-2 (same message ID, different scope): %v", err)
+		t.Fatalf("CreateOutbox pair-2 (same message ID, different endpoints): %v", err)
 	}
-	b1, _ := store.ReadOutboxPrincipalScoped(mTenant1.ScopedKey())
-	b2, _ := store.ReadOutboxPrincipalScoped(mTenant2.ScopedKey())
-	if !bytes.Equal(b1, []byte("TENANT-1-SECRET")) || len(b2) != 0 {
-		t.Fatalf("Cross-scope collision: b1=%q b2=%q", string(b1), string(b2))
+	b1, _ := store.ReadOutboxPrincipalByKey(mPair1.MessageKey())
+	b2, _ := store.ReadOutboxPrincipalByKey(mPair2.MessageKey())
+	if !bytes.Equal(b1, []byte("PAIR-1-SECRET")) || len(b2) != 0 {
+		t.Fatalf("Cross-key collision: b1=%q b2=%q", string(b1), string(b2))
 	}
 }
 
@@ -415,7 +422,6 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 	if err := sourceA.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "service-a",
 		PeerIdentity:  "service-b",
-		ExchangeScope: "bilateral-scope-1",
 		PrivateKey:    privA,
 		PeerPublicKey: pubB,
 	}); err != nil {
@@ -429,7 +435,6 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 	if err := sinkB.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "service-b",
 		PeerIdentity:  "service-a",
-		ExchangeScope: "bilateral-scope-1",
 		PrivateKey:    privB,
 		PeerPublicKey: pubA,
 	}); err != nil {
@@ -438,7 +443,7 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 
 	// Publish 3 distinct byte messages in sourceA:
 	//   (1) Explicit 0-byte empty principal + zero attachments
-	//   (2) Arbitrary non-UTF-8 binary principal + 2 attachments
+	//   (2) Arbitrary non-UTF-8 binary principal + 2 attachments + opaque appData
 	//   (3) Unparsed JSON-looking bytes with 1.0, 1e3, -0.0, and >53-bit integer + CRLF formatting
 	rawBinaryPrin := []byte{0xff, 0x00, 0x81, 0xfe, 0x42, 0x99}
 	attOne := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
@@ -454,6 +459,7 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 	}
 	mBinary, err := sourceA.CreateOutbox(umaispool.OutboxRequest{
 		ID:      "e2e-binary-principal",
+		AppData: []byte("opaque-msg-appdata"),
 		Payload: umaispool.BytesPayload(rawBinaryPrin).WithMediaType("application/octet-stream"),
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "image.png", MediaType: "image/png", Reader: bytes.NewReader(attOne)},
@@ -474,7 +480,7 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 	// --- Pass 1: Source A offers all 3 descriptors to Sink B; B accepts all 3;
 	//             we process ACK for mEmpty, deliberately DROP ACKs for mBinary & mJSONBytes,
 	//             AND delete mBinary from Sink B's inbox to test post-deletion lost-ACK reconciliation! ---
-	offeredPass1, err := sourceA.ListOutboxByScope("bilateral-scope-1")
+	offeredPass1, err := sourceA.ListOutbox()
 	if err != nil || len(offeredPass1) != 3 {
 		t.Fatalf("Expected 3 offered messages in Pass 1, got %d (err=%v)", len(offeredPass1), err)
 	}
@@ -493,7 +499,7 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 		readers := make([]io.Reader, partCount)
 		closers := make([]io.Closer, partCount)
 		for i := 0; i < partCount; i++ {
-			rc, err := sourceA.OpenOutboxPart(offered.ScopedKey(), i)
+			rc, err := sourceA.OpenOutboxPart(offered.MessageKey(), i)
 			if err != nil {
 				t.Fatalf("OpenOutboxPart(%s, %d): %v", offered.ID, i, err)
 			}
@@ -512,7 +518,7 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 		if offered.ID == mEmpty.ID {
 			refBytes, _ := committed.DescriptorRefBytes()
 			if err := sourceA.AcknowledgeOutbox([]umaispool.AckConfirmation{{
-				Key:           committed.ScopedKey(),
+				Key:           committed.MessageKey(),
 				DescriptorRef: refBytes,
 				AckReceipt:    committed.AckReceipt,
 			}}); err != nil {
@@ -522,38 +528,38 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 	}
 
 	// Verify byte-identical delivery in Sink B BEFORE inbox deletion!
-	gotEmptyPrin, err := sinkB.ReadInboxPrincipalScoped(mEmpty.ScopedKey())
+	gotEmptyPrin, err := sinkB.ReadInboxPrincipalByKey(mEmpty.MessageKey())
 	if err != nil || len(gotEmptyPrin) != 0 {
 		t.Fatalf("Expected 0-byte principal for mEmpty on Sink B, got len=%d err=%v", len(gotEmptyPrin), err)
 	}
-	gotBinPrin, err := sinkB.ReadInboxPrincipalScoped(mBinary.ScopedKey())
+	gotBinPrin, err := sinkB.ReadInboxPrincipalByKey(mBinary.MessageKey())
 	if err != nil || !bytes.Equal(gotBinPrin, rawBinaryPrin) {
 		t.Fatalf("Binary principal mismatch on Sink B: got %x, want %x (err=%v)", gotBinPrin, rawBinaryPrin, err)
 	}
-	rcAtt1, _ := sinkB.OpenInboxPart(mBinary.ScopedKey(), 1)
+	rcAtt1, _ := sinkB.OpenInboxPart(mBinary.MessageKey(), 1)
 	gotAtt1, _ := io.ReadAll(rcAtt1)
 	_ = rcAtt1.Close()
-	rcAtt2, _ := sinkB.OpenInboxPart(mBinary.ScopedKey(), 2)
+	rcAtt2, _ := sinkB.OpenInboxPart(mBinary.MessageKey(), 2)
 	gotAtt2, _ := io.ReadAll(rcAtt2)
 	_ = rcAtt2.Close()
 	if !bytes.Equal(gotAtt1, attOne) || !bytes.Equal(gotAtt2, attTwo) {
 		t.Fatalf("Attachment bytes mismatch on Sink B")
 	}
-	gotJSONPrin, err := sinkB.ReadInboxPrincipalScoped(mJSONBytes.ScopedKey())
+	gotJSONPrin, err := sinkB.ReadInboxPrincipalByKey(mJSONBytes.MessageKey())
 	if err != nil || !bytes.Equal(gotJSONPrin, jsonLookingBytes) {
 		t.Fatalf("JSON-looking bytes mutated in transit!\ngot : %q\nwant: %q", string(gotJSONPrin), string(jsonLookingBytes))
 	}
 
 	// Simulate application consumer deleting mBinary from Sink B's inbox while its initial ACK was lost!
-	if err := sinkB.DeleteInboxMessageScoped(mBinary.ScopedKey()); err != nil {
-		t.Fatalf("DeleteInboxMessageScoped(mBinary): %v", err)
+	if err := sinkB.DeleteInboxMessageByKey(mBinary.MessageKey()); err != nil {
+		t.Fatalf("DeleteInboxMessageByKey(mBinary): %v", err)
 	}
-	if _, err := sinkB.GetInboxMessageScoped(mBinary.ScopedKey()); !errors.Is(err, umaispool.ErrNotFound) {
+	if _, err := sinkB.GetInboxMessageByKey(mBinary.MessageKey()); !errors.Is(err, umaispool.ErrNotFound) {
 		t.Fatalf("Expected mBinary inbox content to be deleted, got %v", err)
 	}
 
 	// Source A still holds the 2 unacknowledged messages (mBinary and mJSONBytes)
-	offeredPass2, err := sourceA.ListOutboxByScope("bilateral-scope-1")
+	offeredPass2, err := sourceA.ListOutbox()
 	if err != nil || len(offeredPass2) != 2 {
 		t.Fatalf("Expected 2 remaining unacknowledged messages in Source A, got %d (err=%v)", len(offeredPass2), err)
 	}
@@ -562,20 +568,20 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 	bogusRef := sha256.Sum256([]byte("conflicting-descriptor-ref"))
 	bogusReceipt, _ := umaispool.SignDescriptorReceipt(privB, bogusRef)
 	if err := sourceA.AcknowledgeOutbox([]umaispool.AckConfirmation{{
-		Key:           mBinary.ScopedKey(),
+		Key:           mBinary.MessageKey(),
 		DescriptorRef: bogusRef,
 		AckReceipt:    bogusReceipt,
 	}}); !errors.Is(err, umaispool.ErrConflictingDuplicate) {
 		t.Fatalf("Expected ErrConflictingDuplicate when ACK DescriptorRef mismatches outbox snapshot, got %v", err)
 	}
 
-	// Negative safety check on Sink B: offering a DIFFERENT descriptor under already-accepted mBinary's ScopedKey -> ErrConflictingDuplicate!
+	// Negative safety check on Sink B: offering a DIFFERENT descriptor under already-accepted mBinary's MessageKey -> ErrConflictingDuplicate!
 	conflictingDesc := mBinary.Descriptor
 	conflictingDesc.TotalContentBytes = 0
 	conflictingDesc.Parts = []umaispool.PartDescriptor{{ByteLength: 0}}
 	conflictingCBOR, _ := umaispool.EncodeDescriptor(conflictingDesc)
 	if _, err := sinkB.CheckOffer(conflictingCBOR); !errors.Is(err, umaispool.ErrConflictingDuplicate) {
-		t.Fatalf("Expected ErrConflictingDuplicate on Sink B when re-offered same ScopedKey with different DescriptorRef, got %v", err)
+		t.Fatalf("Expected ErrConflictingDuplicate on Sink B when re-offered same MessageKey with different DescriptorRef, got %v", err)
 	}
 
 	// --- Pass 2: Lost-ACK Reconciliation without re-transferring content ---
@@ -589,7 +595,7 @@ func TestIncrement1_LocalSourceToSink_EndToEnd_And_LostACKReconciliation(t *test
 			t.Fatalf("Pass 2 expected Sink B to recognize %s as already accepted without re-transfer!", reoffered.ID)
 		}
 		repeatAcks = append(repeatAcks, umaispool.AckConfirmation{
-			Key:           reoffered.ScopedKey(),
+			Key:           reoffered.MessageKey(),
 			DescriptorRef: lookup.DescriptorRef,
 			AckReceipt:    lookup.AckReceipt,
 		})

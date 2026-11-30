@@ -100,9 +100,8 @@ func TestSpoolHandler_AuthorizerGating_And_ReadRoutes(t *testing.T) {
 	var authMode string
 	var seenOps []umaispool.Operation
 	h, err := umaispool.NewHandler(umaispool.HandlerConfig{
-		Storage:          store,
-		AppScopeResolver: umaispool.BlindCourierScopeResolver,
-		RoutePrefix:      "/",
+		Storage:     store,
+		RoutePrefix: "/",
 		Authorizer: func(r *http.Request, op umaispool.Operation) (umaispool.Principal, error) {
 			seenOps = append(seenOps, op)
 			switch authMode {
@@ -208,7 +207,6 @@ func TestSpoolHandler_CustomIdentities_RoutePrefix_CSRF_And_OctetStreamDownloads
 	handlerCRM, err := umaispool.NewHandler(umaispool.HandlerConfig{
 		Storage:              storeCRM,
 		Authorizer:           allowAll,
-		AppScopeResolver:     umaispool.BlindCourierScopeResolver,
 		RoutePrefix:          "/umai-spool",
 		AllowedServerOrigins: []string{"https://crm.example.com"},
 	})

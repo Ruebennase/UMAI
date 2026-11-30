@@ -15,7 +15,7 @@ import (
 	"github.com/umai-protocol/umai/pkg/umaispool"
 )
 
-func signTestDescriptor(t *testing.T, priv []byte, sender, receiver, scope, id string, prin []byte, prinMedia string, attName string, attBody []byte, attMedia string) ([]byte, string) {
+func signTestDescriptor(t *testing.T, priv []byte, sender, receiver, id string, prin []byte, prinMedia string, attName string, attBody []byte, attMedia string) ([]byte, string) {
 	t.Helper()
 	p0Sum := sha256.Sum256(prin)
 	var mPtr *string
@@ -49,7 +49,6 @@ func signTestDescriptor(t *testing.T, priv []byte, sender, receiver, scope, id s
 		Version:           umaispool.DescriptorVersionV1,
 		SenderID:          sender,
 		ReceiverID:        receiver,
-		ExchangeScope:     scope,
 		MessageID:         id,
 		TotalContentBytes: total,
 		Parts:             parts,
@@ -225,7 +224,7 @@ func TestStorage_ServerRestartPersistence(t *testing.T) {
 
 	inPrin := []byte{0x00, 0xff, 0x42}
 	inAtt := []byte{0x01, 0x02, 0x03, 0x04}
-	_, inSig := signTestDescriptor(t, privB, "app-b", "app-a", umaispool.DefaultExchangeScope, "msg-incoming-42", inPrin, "", "data.bin", inAtt, "")
+	_, inSig := signTestDescriptor(t, privB, "app-b", "app-a", "msg-incoming-42", inPrin, "", "data.bin", inAtt, "")
 	_, err = store1.AcceptSignedMessage("msg-incoming-42", umaispool.BytesPayload(inPrin), []umaispool.AttachmentReader{
 		{Name: "data.bin", Reader: bytes.NewReader(inAtt)},
 	}, inSig)
@@ -281,7 +280,7 @@ func TestStorage_CrashRecoveryAndFailClosedAck(t *testing.T) {
 		PeerPublicKey: pubB,
 	})
 
-	_, crashSig := signTestDescriptor(t, privB, "app-b", "app-a", umaispool.DefaultExchangeScope, "msg-crash-99", nil, "", "", nil, "")
+	_, crashSig := signTestDescriptor(t, privB, "app-b", "app-a", "msg-crash-99", nil, "", "", nil, "")
 	_, err = store1.AcceptSignedMessage("msg-crash-99", umaispool.EmptyPayload(), nil, crashSig)
 	if err != nil {
 		t.Fatalf("AcceptSignedMessage: %v", err)
@@ -339,11 +338,11 @@ func TestStorage_CrashRecoveryAndFailClosedAck(t *testing.T) {
 	if _, err := docs2.SaveDocument("contract.tmp-final.txt", bytes.NewReader([]byte("important contract"))); err != nil {
 		t.Fatalf("SaveDocument(contract.tmp-final.txt): %v", err)
 	}
-	_, sigTmp1 := signTestDescriptor(t, privB, "app-b", "app-a", umaispool.DefaultExchangeScope, ".tmp-1", nil, "", "", nil, "")
+	_, sigTmp1 := signTestDescriptor(t, privB, "app-b", "app-a", ".tmp-1", nil, "", "", nil, "")
 	if _, err := store2.AcceptSignedMessage(".tmp-1", umaispool.EmptyPayload(), nil, sigTmp1); err != nil {
 		t.Fatalf("AcceptSignedMessage(.tmp-1): %v", err)
 	}
-	_, sigTmp2 := signTestDescriptor(t, privB, "app-b", "app-a", umaispool.DefaultExchangeScope, "legit.tmp-message", nil, "", "", nil, "")
+	_, sigTmp2 := signTestDescriptor(t, privB, "app-b", "app-a", "legit.tmp-message", nil, "", "", nil, "")
 	if _, err := store2.AcceptSignedMessage("legit.tmp-message", umaispool.EmptyPayload(), nil, sigTmp2); err != nil {
 		t.Fatalf("AcceptSignedMessage(legit.tmp-message): %v", err)
 	}
@@ -402,7 +401,7 @@ func TestStorage_IndexWriteFailure_CommitRecovery_And_HotFolderDeletion(t *testi
 	msgID := "msg-idx-atomic-1"
 	prinBytes := []byte(`{"doc":"atomic-index"}`)
 	attBytes := []byte("attachment payload")
-	_, sigHex := signTestDescriptor(t, privA, "app-a", "app-b", umaispool.DefaultExchangeScope, msgID, prinBytes, "application/json", "doc.bin", attBytes, "")
+	_, sigHex := signTestDescriptor(t, privA, "app-a", "app-b", msgID, prinBytes, "application/json", "doc.bin", attBytes, "")
 
 	// 1. Obstruct accepted.ndjson with a non-empty directory so append fails
 	acceptedPath := filepath.Join(tmpDir, "accepted.ndjson")
@@ -485,18 +484,17 @@ func TestStorage_IndexWriteFailure_CommitRecovery_And_HotFolderDeletion(t *testi
 		t.Fatalf("Expected forged signature on already-archived message ID to be rejected")
 	}
 
-	// 4. Simulate crash between accepted.json commit and final rename from .committing/ into inbox/
+	// 4. Simulate crash between accepted.ndjson commit and final rename from .committing/ into inbox/
 	crashID := "msg-crash-after-index"
-	crashKey := umaispool.ScopedKey{
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: umaispool.DefaultExchangeScope,
-		MessageID:     crashID,
+	crashKey := umaispool.MessageKey{
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		MessageID:  crashID,
 	}
-	crashDirKey, _ := umaispool.ScopedStorageDirKey(crashKey)
+	crashDirKey, _ := umaispool.MessageStorageDirKey(crashKey)
 	commPath := filepath.Join(tmpDir, ".committing", crashDirKey)
 	_ = os.MkdirAll(filepath.Join(commPath, "parts"), 0700)
-	crashDescBytes, _ := signTestDescriptor(t, privA, "app-a", "app-b", umaispool.DefaultExchangeScope, crashID, nil, "", "", nil, "")
+	crashDescBytes, _ := signTestDescriptor(t, privA, "app-a", "app-b", crashID, nil, "", "", nil, "")
 	crashRef, _ := umaispool.ComputeDescriptorRef(crashDescBytes)
 	crashRefHex := hex.EncodeToString(crashRef[:])
 	crashAcceptedAt := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
@@ -516,7 +514,6 @@ func TestStorage_IndexWriteFailure_CommitRecovery_And_HotFolderDeletion(t *testi
 	line2, _ := json.Marshal(umaispool.AcceptedRecord{
 		SenderID:      crashKey.SenderID,
 		ReceiverID:    crashKey.ReceiverID,
-		ExchangeScope: crashKey.ExchangeScope,
 		MessageID:     crashKey.MessageID,
 		DescriptorRef: crashRefHex,
 		AcceptedAt:    crashAcceptedAt,
@@ -569,7 +566,7 @@ func TestStorage_FailedDataDirSync_KeepsMessageUnconfirmedAndOutOfInbox(t *testi
 	msgID := "msg-sync-fault-1"
 	prinBytes := []byte("durability-flush-principal")
 	attBytes := []byte("important binary content")
-	descBytes, sigHex := signTestDescriptor(t, privA, "app-a", "app-b", umaispool.DefaultExchangeScope, msgID, prinBytes, "", "evidence.bin", attBytes, "")
+	descBytes, sigHex := signTestDescriptor(t, privA, "app-a", "app-b", msgID, prinBytes, "", "evidence.bin", attBytes, "")
 	expectedRef, _ := umaispool.ComputeDescriptorRef(descBytes)
 
 	store.SetSyncDirForTesting(func(dirPath string) error {
@@ -655,7 +652,7 @@ func TestStorage_CaseInsensitiveIDCollisions_And_WindowsProblematicIDs(t *testin
 
 	for _, tc := range cases {
 		prin := []byte(tc.id)
-		_, sig := signTestDescriptor(t, privA, "app-a", "app-b", umaispool.DefaultExchangeScope, tc.id, prin, "", "body.bin", tc.content, "")
+		_, sig := signTestDescriptor(t, privA, "app-a", "app-b", tc.id, prin, "", "body.bin", tc.content, "")
 		if _, err := store.AcceptSignedMessage(tc.id, umaispool.BytesPayload(prin), []umaispool.AttachmentReader{
 			{Name: "body.bin", Reader: bytes.NewReader(tc.content)},
 		}, sig); err != nil {

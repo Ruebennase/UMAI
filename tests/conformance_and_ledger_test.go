@@ -216,7 +216,7 @@ func TestExternalProducerCLI_Publish_LiveHTTPMTLSRelay_And_PostDeleteRepeatACK(t
 		"-id", msgID,
 		"-sender", "app-a",
 		"-receiver", "app-b",
-		"-scope", "user:alice",
+		"-app-data-hex", hex.EncodeToString([]byte("cli-appdata")),
 		"-payload-file", payloadFile,
 		"-payload-type", "application/octet-stream",
 		"-attach", attachFile,
@@ -242,14 +242,12 @@ func TestExternalProducerCLI_Publish_LiveHTTPMTLSRelay_And_PostDeleteRepeatACK(t
 	_ = storeA.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-a",
 		PeerIdentity:  "app-b",
-		ExchangeScope: "user:alice",
 		PrivateKey:    privA,
 		PeerPublicKey: pubB,
 	})
 	_ = storeB.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-b",
 		PeerIdentity:  "app-a",
-		ExchangeScope: "user:alice",
 		PrivateKey:    privB,
 		PeerPublicKey: pubA,
 	})
@@ -265,7 +263,6 @@ func TestExternalProducerCLI_Publish_LiveHTTPMTLSRelay_And_PostDeleteRepeatACK(t
 			Relay: &umaispool.RelayConfig{
 				MTLS:               mtls,
 				FixedTLSRole:       role,
-				ScopeResolver:      umaispool.SharedSubjectScopeResolver,
 				OutboxScanInterval: 50 * time.Millisecond,
 				PollTimeout:        40 * time.Millisecond,
 			},
@@ -289,22 +286,21 @@ func TestExternalProducerCLI_Publish_LiveHTTPMTLSRelay_And_PostDeleteRepeatACK(t
 	hEmbA := newRelayMux(storeA, mtlsEmbA, umaispool.TLSRoleEmbedded)
 	hHostB := newRelayMux(storeB, mtlsHostB, umaispool.TLSRoleHost)
 
-	key := umaispool.ScopedKey{
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "user:alice",
-		MessageID:     msgID,
+	key := umaispool.MessageKey{
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		MessageID:  msgID,
 	}
 
 	pumpHTTPByteBridge(t, hHostB, hEmbA, map[string]string{"X-Test-User": "alice"}, map[string]string{"X-Test-User": "alice"}, 8*time.Second, func() bool {
 		outA, _ := storeA.ListOutbox()
-		return storeB.IsAcceptedScoped(key) && len(outA) == 0
+		return storeB.IsAcceptedKey(key) && len(outA) == 0
 	})
 
 	// Verify byte-identical principal and attachment on B
-	gotPrincipal, err := storeB.ReadInboxPrincipalScoped(key)
+	gotPrincipal, err := storeB.ReadInboxPrincipalByKey(key)
 	if err != nil || !bytes.Equal(gotPrincipal, principalBytes) {
-		t.Fatalf("ReadInboxPrincipalScoped mismatch: err=%v got=%x want=%x", err, gotPrincipal, principalBytes)
+		t.Fatalf("ReadInboxPrincipalByKey mismatch: err=%v got=%x want=%x", err, gotPrincipal, principalBytes)
 	}
 	rcAtt, err := storeB.OpenInboxPart(key, 1)
 	if err != nil {
@@ -317,8 +313,8 @@ func TestExternalProducerCLI_Publish_LiveHTTPMTLSRelay_And_PostDeleteRepeatACK(t
 	}
 
 	// 3. Consumer removes B's inbox directory; external CLI re-publishes identical message into fresh sender A2 (lost-ACK / backup restore)
-	if err := storeB.DeleteInboxMessageScoped(key); err != nil {
-		t.Fatalf("DeleteInboxMessageScoped: %v", err)
+	if err := storeB.DeleteInboxMessageByKey(key); err != nil {
+		t.Fatalf("DeleteInboxMessageByKey: %v", err)
 	}
 	dirA2 := t.TempDir()
 	rePubCmd := exec.Command("go", "run", "../cmd/umai-spool", "publish",
@@ -326,7 +322,7 @@ func TestExternalProducerCLI_Publish_LiveHTTPMTLSRelay_And_PostDeleteRepeatACK(t
 		"-id", msgID,
 		"-sender", "app-a",
 		"-receiver", "app-b",
-		"-scope", "user:alice",
+		"-app-data-hex", hex.EncodeToString([]byte("cli-appdata")),
 		"-payload-file", payloadFile,
 		"-payload-type", "application/octet-stream",
 		"-attach", attachFile,
@@ -340,7 +336,6 @@ func TestExternalProducerCLI_Publish_LiveHTTPMTLSRelay_And_PostDeleteRepeatACK(t
 	_ = storeA2.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-a",
 		PeerIdentity:  "app-b",
-		ExchangeScope: "user:alice",
 		PrivateKey:    privA,
 		PeerPublicKey: pubB,
 	})
@@ -375,7 +370,6 @@ func TestAcceptedLedgerGrowth_And_CommitLatency_ReferenceWorkload(t *testing.T) 
 	_ = storeScale.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-b",
 		PeerIdentity:  "app-a",
-		ExchangeScope: "user:bench",
 		PrivateKey:    privB,
 		PeerPublicKey: pubA,
 	})
@@ -397,7 +391,6 @@ func TestAcceptedLedgerGrowth_And_CommitLatency_ReferenceWorkload(t *testing.T) 
 			Version:           1,
 			SenderID:          "app-a",
 			ReceiverID:        "app-b",
-			ExchangeScope:     "user:bench",
 			MessageID:         msgID,
 			TotalContentBytes: uint64(len(payload)),
 			Parts: []umaispool.PartDescriptor{
@@ -419,7 +412,7 @@ func TestAcceptedLedgerGrowth_And_CommitLatency_ReferenceWorkload(t *testing.T) 
 		}
 		durations = append(durations, time.Since(t0))
 		// Remove inbox body immediately to confirm ledger grows strictly with acceptance metadata, not content retention
-		_ = storeScale.DeleteInboxMessageScoped(desc.ScopedKey())
+		_ = storeScale.DeleteInboxMessageByKey(desc.MessageKey())
 	}
 
 	fi, err := os.Stat(filepath.Join(dirScale, "accepted.ndjson"))
@@ -444,7 +437,6 @@ func TestAcceptedLedgerGrowth_And_CommitLatency_ReferenceWorkload(t *testing.T) 
 	_ = storeFsync.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-b",
 		PeerIdentity:  "app-a",
-		ExchangeScope: "user:bench",
 		PrivateKey:    privB,
 		PeerPublicKey: pubA,
 	})
@@ -457,7 +449,6 @@ func TestAcceptedLedgerGrowth_And_CommitLatency_ReferenceWorkload(t *testing.T) 
 			Version:           1,
 			SenderID:          "app-a",
 			ReceiverID:        "app-b",
-			ExchangeScope:     "user:bench",
 			MessageID:         msgID,
 			TotalContentBytes: uint64(len(payload)),
 			Parts: []umaispool.PartDescriptor{

@@ -27,15 +27,15 @@ import (
 // -----------------------------------------------------------------------------
 
 type customRecSink struct {
-	mu               sync.Mutex
-	ordered          bool
-	commitDelay      time.Duration
-	accepted         map[string]umaispool.AcceptedRecord
-	commitCalls      atomic.Int32
-	writeChunkCalls  atomic.Int32
-	curWriters       map[uint64]int
-	maxConcurrentWr  atomic.Int32
-	deliveredBodies  map[string][]byte
+	mu              sync.Mutex
+	ordered         bool
+	commitDelay     time.Duration
+	accepted        map[string]umaispool.AcceptedRecord
+	commitCalls     atomic.Int32
+	writeChunkCalls atomic.Int32
+	curWriters      map[uint64]int
+	maxConcurrentWr atomic.Int32
+	deliveredBodies map[string][]byte
 }
 
 func newCustomRecSink(ordered bool, commitDelay time.Duration) *customRecSink {
@@ -52,10 +52,10 @@ func (s *customRecSink) SinkCapabilities() umaispool.SinkCapabilities {
 	return umaispool.SinkCapabilities{RequiresOrderedRanges: s.ordered}
 }
 
-func (s *customRecSink) LookupAcceptance(keys []umaispool.ScopedKey) (map[umaispool.ScopedKey]umaispool.LookupResult, error) {
+func (s *customRecSink) LookupAcceptance(keys []umaispool.MessageKey) (map[umaispool.MessageKey]umaispool.LookupResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make(map[umaispool.ScopedKey]umaispool.LookupResult, len(keys))
+	out := make(map[umaispool.MessageKey]umaispool.LookupResult, len(keys))
 	for _, k := range keys {
 		if rec, ok := s.accepted[k.CanonicalString()]; ok {
 			var ref [32]byte
@@ -107,12 +107,12 @@ type customRecAttempt struct {
 	written    map[uint64]bool
 }
 
-func (a *customRecAttempt) AttemptID() [16]byte          { return a.attemptID }
+func (a *customRecAttempt) AttemptID() [16]byte             { return a.attemptID }
 func (a *customRecAttempt) Descriptor() umaispool.Descriptor { return a.desc }
-func (a *customRecAttempt) DescriptorBytes() []byte      { return a.descBytes }
-func (a *customRecAttempt) DescriptorRef() [32]byte      { return a.descRef }
-func (a *customRecAttempt) ChunkSize() uint64            { return a.chunkSize }
-func (a *customRecAttempt) TotalChunks() uint64          { return a.totalChunk }
+func (a *customRecAttempt) DescriptorBytes() []byte         { return a.descBytes }
+func (a *customRecAttempt) DescriptorRef() [32]byte         { return a.descRef }
+func (a *customRecAttempt) ChunkSize() uint64               { return a.chunkSize }
+func (a *customRecAttempt) TotalChunks() uint64             { return a.totalChunk }
 
 func (a *customRecAttempt) WriteChunk(chunkIndex uint64, r io.Reader) error {
 	a.sink.writeChunkCalls.Add(1)
@@ -165,7 +165,7 @@ func (a *customRecAttempt) Commit() (umaispool.CommitResult, error) {
 		time.Sleep(a.sink.commitDelay)
 	}
 	now := time.Now().UTC()
-	canon := a.desc.ScopedKey().CanonicalString()
+	canon := a.desc.MessageKey().CanonicalString()
 	a.sink.mu.Lock()
 	defer a.sink.mu.Unlock()
 	if existing, ok := a.sink.accepted[canon]; ok {
@@ -174,7 +174,6 @@ func (a *customRecAttempt) Commit() (umaispool.CommitResult, error) {
 	a.sink.accepted[canon] = umaispool.AcceptedRecord{
 		SenderID:      a.desc.SenderID,
 		ReceiverID:    a.desc.ReceiverID,
-		ExchangeScope: a.desc.ExchangeScope,
 		MessageID:     a.desc.MessageID,
 		DescriptorRef: hex.EncodeToString(a.descRef[:]),
 		AcceptedAt:    now,
@@ -186,36 +185,28 @@ func (a *customRecAttempt) Commit() (umaispool.CommitResult, error) {
 func (a *customRecAttempt) Abort() error { return nil }
 
 type recordingCustomSource struct {
-	mu           sync.Mutex
-	items        []umaispool.OfferedMessage
-	bodies       map[string][]byte
-	retireCalls  []umaispool.AckConfirmation
+	mu          sync.Mutex
+	items       []umaispool.OfferedMessage
+	bodies      map[string][]byte
+	retireCalls []umaispool.AckConfirmation
 }
 
 func (s *recordingCustomSource) SourceCapabilities() umaispool.SourceCapabilities {
 	return umaispool.SourceCapabilities{CanReplayRanges: true}
 }
 
-func (s *recordingCustomSource) ListEligible(allowedScopes []string, cursor string, _ int, _ int) ([]umaispool.OfferedMessage, string, error) {
+func (s *recordingCustomSource) ListEligible(cursor string, _ int, _ int) ([]umaispool.OfferedMessage, string, error) {
 	if cursor != "" {
 		return nil, "", nil
 	}
-	allowed := make(map[string]bool, len(allowedScopes))
-	for _, sc := range allowedScopes {
-		allowed[sc] = true
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []umaispool.OfferedMessage
-	for _, it := range s.items {
-		if allowed[it.Key.ExchangeScope] {
-			out = append(out, it)
-		}
-	}
+	out := make([]umaispool.OfferedMessage, len(s.items))
+	copy(out, s.items)
 	return out, "", nil
 }
 
-func (s *recordingCustomSource) StreamRange(key umaispool.ScopedKey, _ [32]byte, offset, length uint64, w io.Writer) error {
+func (s *recordingCustomSource) StreamRange(key umaispool.MessageKey, _ [32]byte, offset, length uint64, w io.Writer) error {
 	s.mu.Lock()
 	b := s.bodies[key.CanonicalString()]
 	s.mu.Unlock()
@@ -248,7 +239,6 @@ func TestPass1_1_1_CustomSinkSignaturePolicy_ValidMissingInvalidAndFailClosed(t 
 			Version:           1,
 			SenderID:          "app-a",
 			ReceiverID:        "app-b",
-			ExchangeScope:     "user:alice",
 			MessageID:         msgID,
 			TotalContentBytes: uint64(len(payload)),
 			Parts:             []umaispool.PartDescriptor{{ByteLength: uint64(len(payload)), SHA256: &sha}},
@@ -259,7 +249,7 @@ func TestPass1_1_1_CustomSinkSignaturePolicy_ValidMissingInvalidAndFailClosed(t 
 		}
 		ref, _ := umaispool.ComputeDescriptorRef(raw)
 		return umaispool.OfferedMessage{
-			Key:             desc.ScopedKey(),
+			Key:             desc.MessageKey(),
 			Descriptor:      desc,
 			DescriptorBytes: raw,
 			DescriptorRef:   ref,
@@ -267,7 +257,7 @@ func TestPass1_1_1_CustomSinkSignaturePolicy_ValidMissingInvalidAndFailClosed(t 
 		}
 	}
 
-	// Subtest A: RequireSignedMessages=true on custom sink with NO verifier configured -> MUST fail closed!
+	// Subtest A: Custom sink with NO verifier configured -> MUST fail closed!
 	validOffer := makeOffer("custom-sig-001", "")
 	validSig, err := umaispool.SignDescriptor(privA, validOffer.DescriptorBytes)
 	if err != nil {
@@ -283,15 +273,12 @@ func TestPass1_1_1_CustomSinkSignaturePolicy_ValidMissingInvalidAndFailClosed(t 
 	epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: "app-a",
 		PeerIdentity:  "app-b",
-		AllowedScopes: []string{"user:alice"},
 		Source:        srcA,
 	})
 	epBFailClosed, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: "app-b",
 		PeerIdentity:  "app-a",
-		AllowedScopes: []string{"user:alice"},
 		Sink:          sinkFailClosed,
-		// No PeerSigningPublicKey or VerifyObjectSignature -> always fails closed!
 	})
 	stA, _, err := umaispool.SyncPair(context.Background(), epA, epBFailClosed)
 	if err != nil {
@@ -320,13 +307,11 @@ func TestPass1_1_1_CustomSinkSignaturePolicy_ValidMissingInvalidAndFailClosed(t 
 	epAMix, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: "app-a",
 		PeerIdentity:  "app-b",
-		AllowedScopes: []string{"user:alice"},
 		Source:        srcMix,
 	})
 	epBVerified, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity:        "app-b",
 		PeerIdentity:         "app-a",
-		AllowedScopes:        []string{"user:alice"},
 		Sink:                 sinkVerified,
 		PeerSigningPublicKey: pubA,
 	})
@@ -344,10 +329,10 @@ func TestPass1_1_1_CustomSinkSignaturePolicy_ValidMissingInvalidAndFailClosed(t 
 }
 
 // -----------------------------------------------------------------------------
-// Finding 1.2: Enforce Partial Permission Revocation
+// Finding 1.2: HelloAppData Change Closes Old Path Cleanly (410 Gone); Fresh Path Works
 // -----------------------------------------------------------------------------
 
-func TestPass1_1_2_PartialScopeRevocation_ClosesOldPath_NewPathWorks(t *testing.T) {
+func TestPass1_1_2_HelloAppDataChange_ClosesOldPath_NewPathWorks(t *testing.T) {
 	fx := loadTLSFixtures(t)
 	epAFix := fx.Endpoints["app-a"]
 	epBFix := fx.Endpoints["app-b"]
@@ -362,15 +347,10 @@ func TestPass1_1_2_PartialScopeRevocation_ClosesOldPath_NewPathWorks(t *testing.
 	mtlsHostB, _ := umaispool.ParseMTLSConfigFromPEM("app-b", "app-a", []byte(epBFix.CertPEM), []byte(epBFix.KeyPEM), []byte(fx.CACertPEM))
 	mtlsEmbA, _ := umaispool.ParseMTLSConfigFromPEM("app-a", "app-b", []byte(epAFix.CertPEM), []byte(epAFix.KeyPEM), []byte(fx.CACertPEM))
 
-	var scopeMu sync.RWMutex
-	carolScopes := []string{"exchange:A", "exchange:B"}
-	getScopes := func(_ umaispool.Principal, _ string) ([]string, error) {
-		scopeMu.RLock()
-		defer scopeMu.RUnlock()
-		return append([]string(nil), carolScopes...), nil
-	}
+	var helloMu sync.RWMutex
+	carolHello := []byte("exchange:A,exchange:B")
 
-	makeRelayServer := func(st *umaispool.Storage, mtls umaispool.MTLSConfig, role umaispool.TLSRole) *umaispool.Handler {
+	makeRelayServer := func(st *umaispool.Storage, mtls umaispool.MTLSConfig, role umaispool.TLSRole, offerGate umaispool.OfferPolicyFunc) *umaispool.Handler {
 		h, err := umaispool.NewHandler(umaispool.HandlerConfig{
 			Storage:     st,
 			RoutePrefix: "/umai",
@@ -378,13 +358,20 @@ func TestPass1_1_2_PartialScopeRevocation_ClosesOldPath_NewPathWorks(t *testing.
 			Relay: &umaispool.RelayConfig{
 				MTLS:               mtls,
 				FixedTLSRole:       role,
-				ScopeResolver:      getScopes,
+				OfferPolicy:        offerGate,
 				OutboxScanInterval: 40 * time.Millisecond,
 				PollTimeout:        40 * time.Millisecond,
 			},
 			Authorizer: func(r *http.Request, _ umaispool.Operation) (umaispool.Principal, error) {
 				if r.Header.Get("X-User") == "carol" {
-					return umaispool.Principal{Subject: "carol", SessionKey: "sess-carol"}, nil
+					helloMu.RLock()
+					hd := append([]byte(nil), carolHello...)
+					helloMu.RUnlock()
+					return umaispool.Principal{
+						Subject:      "carol",
+						SessionKey:   "sess-carol",
+						HelloAppData: hd,
+					}, nil
 				}
 				return umaispool.Principal{}, umaispool.ErrUnauthorized
 			},
@@ -396,22 +383,27 @@ func TestPass1_1_2_PartialScopeRevocation_ClosesOldPath_NewPathWorks(t *testing.
 		return h
 	}
 
-	hA := makeRelayServer(storeA, mtlsEmbA, umaispool.TLSRoleEmbedded)
-	hB := makeRelayServer(storeB, mtlsHostB, umaispool.TLSRoleHost)
+	offerGateA := func(local umaispool.Principal, _ []byte, _ umaispool.OfferFacts, msgAppData []byte) umaispool.OfferDecision {
+		if bytes.Contains(local.HelloAppData, msgAppData) {
+			return umaispool.OfferCarry()
+		}
+		return umaispool.OfferNotThisSession()
+	}
 
-	// Open Path 1 authorized for [exchange:A, exchange:B] and verify exchange:A works initially
+	hA := makeRelayServer(storeA, mtlsEmbA, umaispool.TLSRoleEmbedded, offerGateA)
+	hB := makeRelayServer(storeB, mtlsHostB, umaispool.TLSRoleHost, nil)
+
 	msgA1, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "rev-a-001",
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "exchange:A",
-		Payload:       umaispool.BytesPayload([]byte("exchange-A-before-revoke")),
+		ID:         "rev-a-001",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		AppData:    []byte("exchange:A"),
+		Payload:    umaispool.BytesPayload([]byte("exchange-A-before-revoke")),
 	})
 	if err != nil {
 		t.Fatalf("CreateOutbox A1: %v", err)
 	}
 
-	// Open raw path ID to directly assert 403 revocation on Path 1
 	openPath := func(h http.Handler, role string) string {
 		req := httptest.NewRequest(http.MethodPost, "/umai/relay/open", bytes.NewReader([]byte(`{"role":"`+role+`"}`)))
 		req.Header.Set("X-User", "carol")
@@ -429,43 +421,42 @@ func TestPass1_1_2_PartialScopeRevocation_ClosesOldPath_NewPathWorks(t *testing.
 	}
 
 	pathA1 := openPath(hA, "embedded")
-	_ = msgA1
 
-	// Withdraw exchange:A while retaining exchange:B!
-	scopeMu.Lock()
-	carolScopes = []string{"exchange:B"}
-	scopeMu.Unlock()
+	// Change Carol's HelloAppData to drop exchange:A and retain only exchange:B!
+	helloMu.Lock()
+	carolHello = []byte("exchange:B")
+	helloMu.Unlock()
 
-	// Existing Path 1 MUST be rejected with 403 Forbidden and closed on the very next request!
+	// Existing Path 1 MUST close cleanly with 410 Gone on the very next request so the browser reopens with a fresh HELLO!
 	reqWake := httptest.NewRequest(http.MethodPost, "/umai/relay/"+pathA1+"/wake", nil)
 	reqWake.Header.Set("X-User", "carol")
 	reqWake.Header.Set("X-UMAI-CSRF", "1")
 	recWake := httptest.NewRecorder()
 	hA.ServeHTTP(recWake, reqWake)
-	if recWake.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden after partial scope revocation on old path, got %d (%s)", recWake.Code, recWake.Body.String())
+	if recWake.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone after HelloAppData change on old path, got %d (%s)", recWake.Code, recWake.Body.String())
 	}
 	if hA.Relay().ActivePathCount() != 0 {
-		t.Fatalf("expected revoked path to be closed immediately, active paths=%d", hA.Relay().ActivePathCount())
+		t.Fatalf("expected stale path to be closed immediately, active paths=%d", hA.Relay().ActivePathCount())
 	}
 
-	// Fresh Path 2 authorized ONLY for exchange:B MUST deliver exchange:B and MUST NOT deliver exchange:A!
+	// Fresh Path 2 with HelloAppData="exchange:B" MUST deliver exchange:B and MUST NOT deliver exchange:A!
 	msgB1, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "rev-b-001",
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "exchange:B",
-		Payload:       umaispool.BytesPayload([]byte("exchange-B-still-authorized")),
+		ID:         "rev-b-001",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		AppData:    []byte("exchange:B"),
+		Payload:    umaispool.BytesPayload([]byte("exchange-B-still-authorized")),
 	})
 	if err != nil {
 		t.Fatalf("CreateOutbox B1: %v", err)
 	}
 	hdrCarol := map[string]string{"X-User": "carol"}
 	pumpHTTPByteBridge(t, hB, hA, hdrCarol, hdrCarol, 5*time.Second, func() bool {
-		return storeB.IsAcceptedScoped(msgB1.ScopedKey())
+		return storeB.IsAcceptedKey(msgB1.MessageKey())
 	})
-	if storeB.IsAcceptedScoped(msgA1.ScopedKey()) {
-		t.Fatalf("revoked exchange:A message must NOT be delivered on newly authorized exchange:B path")
+	if storeB.IsAcceptedKey(msgA1.MessageKey()) {
+		t.Fatalf("exchange:A message must NOT be delivered on path whose snapshot only permits exchange:B")
 	}
 }
 
@@ -474,7 +465,6 @@ func TestPass1_1_2_PartialScopeRevocation_ClosesOldPath_NewPathWorks(t *testing.
 // -----------------------------------------------------------------------------
 
 func TestPass1_1_3_AttemptAndGrantOwnership_DisconnectedAndHealthySlowWriter(t *testing.T) {
-	// 1. Unowned session sending PUT or CHUNK -> ErrWireProtocol before touching SinkAttempt
 	sink := newCustomRecSink(false, 0)
 	coord := umaispool.NewAttemptCoordinator(umaispool.CoordinatorConfig{
 		Sink:             sink,
@@ -488,7 +478,6 @@ func TestPass1_1_3_AttemptAndGrantOwnership_DisconnectedAndHealthySlowWriter(t *
 		Version:           1,
 		SenderID:          "app-a",
 		ReceiverID:        "app-b",
-		ExchangeScope:     "user:bob",
 		MessageID:         "grant-check-001",
 		TotalContentBytes: uint64(len(body)),
 		Parts:             []umaispool.PartDescriptor{{ByteLength: uint64(len(body)), SHA256: &sha}},
@@ -544,7 +533,7 @@ func TestPass1_1_3_AttemptAndGrantOwnership_DisconnectedAndHealthySlowWriter(t *
 
 	// 2. Healthy slow writer on chunk 0 crossing the 60ms OwnerIdleTimeout (~160ms total trickle) while sess2 tries to take over!
 	_, len0, _ := umaispool.ExpectedChunkRange(desc.TotalContentBytes, chunkSize, 0)
-	slowReader := &trickleReader{data: body[:len0], stepBytes: 4096, stepDelay: 20 * time.Millisecond} // 8 * 20ms = 160ms > 60ms OwnerIdleTimeout!
+	slowReader := &trickleReader{data: body[:len0], stepBytes: 4096, stepDelay: 20 * time.Millisecond}
 	sess2 := coord.AllocateSessionID()
 
 	var wg sync.WaitGroup
@@ -561,8 +550,6 @@ func TestPass1_1_3_AttemptAndGrantOwnership_DisconnectedAndHealthySlowWriter(t *
 		}, slowReader, 1)
 	}()
 
-	// After 90ms (> 60ms OwnerIdleTimeout), sess2 offers the same message! Because sess1 is making active progress,
-	// single-owner coordinator MUST return ErrAttemptBusy rather than stealing chunk 0 concurrently!
 	time.Sleep(90 * time.Millisecond)
 	_, _, _, busyErr := coord.AcquireOrResumeOffer(sess2, rawDesc, desc, descRef, chunkSize, chunkSize, 1)
 	if !errors.Is(busyErr, umaispool.ErrAttemptBusy) {
@@ -587,7 +574,7 @@ func TestPass1_1_3_AttemptAndGrantOwnership_DisconnectedAndHealthySlowWriter(t *
 		AttemptID:     nextGrant1.AttemptID,
 		ChunkIndex:    1,
 		ChunkByteLen:  len1,
-	}, bytes.NewReader(body[chunkSize:chunkSize+1024]), 1) // Truncated mid-chunk!
+	}, bytes.NewReader(body[chunkSize:chunkSize+1024]), 1)
 	if !errors.Is(dropErr, io.ErrUnexpectedEOF) {
 		t.Fatalf("expected ErrUnexpectedEOF on disconnected writer, got %v", dropErr)
 	}
@@ -618,7 +605,7 @@ func TestPass1_1_3_AttemptAndGrantOwnership_DisconnectedAndHealthySlowWriter(t *
 	if _, err := coord.FinalizeCommit(ma); err != nil {
 		t.Fatalf("FinalizeCommit: %v", err)
 	}
-	if !bytes.Equal(sink.deliveredBodies[desc.ScopedKey().CanonicalString()], body) {
+	if !bytes.Equal(sink.deliveredBodies[desc.MessageKey().CanonicalString()], body) {
 		t.Fatalf("final committed body mismatch after slow-writer + disconnect resume")
 	}
 }
@@ -660,7 +647,6 @@ func TestPass1_1_4_AckAuthorityBeforeSourceRetire_And_LostAckRecovery(t *testing
 		Version:           1,
 		SenderID:          "app-a",
 		ReceiverID:        "app-b",
-		ExchangeScope:     "user:alice",
 		MessageID:         "ack-auth-001",
 		TotalContentBytes: uint64(len(payload)),
 		Parts:             []umaispool.PartDescriptor{{ByteLength: uint64(len(payload)), SHA256: &sha}},
@@ -668,7 +654,7 @@ func TestPass1_1_4_AckAuthorityBeforeSourceRetire_And_LostAckRecovery(t *testing
 	rawDesc, _ := umaispool.EncodeDescriptor(desc)
 	descRef, _ := umaispool.ComputeDescriptorRef(rawDesc)
 	offered := umaispool.OfferedMessage{
-		Key:             desc.ScopedKey(),
+		Key:             desc.MessageKey(),
 		Descriptor:      desc,
 		DescriptorBytes: rawDesc,
 		DescriptorRef:   descRef,
@@ -684,28 +670,28 @@ func TestPass1_1_4_AckAuthorityBeforeSourceRetire_And_LostAckRecovery(t *testing
 		{
 			name: "unsolicited_message_id",
 			ack: umaispool.AckFrame{
-				Key:           umaispool.ScopedKey{SenderID: "app-a", ReceiverID: "app-b", ExchangeScope: "user:alice", MessageID: "never-offered-999"},
+				Key:           umaispool.MessageKey{SenderID: "app-a", ReceiverID: "app-b", MessageID: "never-offered-999"},
 				DescriptorRef: descRef,
 			},
 		},
 		{
-			name: "wrong_exchange_scope",
+			name: "wrong_sender_identity",
 			ack: umaispool.AckFrame{
-				Key:           umaispool.ScopedKey{SenderID: "app-a", ReceiverID: "app-b", ExchangeScope: "user:other", MessageID: "ack-auth-001"},
+				Key:           umaispool.MessageKey{SenderID: "app-x", ReceiverID: "app-b", MessageID: "ack-auth-001"},
 				DescriptorRef: descRef,
 			},
 		},
 		{
 			name: "wrong_descriptor_ref",
 			ack: umaispool.AckFrame{
-				Key:           desc.ScopedKey(),
+				Key:           desc.MessageKey(),
 				DescriptorRef: wrongRef,
 			},
 		},
 		{
 			name: "wrong_receiver_identity",
 			ack: umaispool.AckFrame{
-				Key:           umaispool.ScopedKey{SenderID: "app-a", ReceiverID: "app-c", ExchangeScope: "user:alice", MessageID: "ack-auth-001"},
+				Key:           umaispool.MessageKey{SenderID: "app-a", ReceiverID: "app-c", MessageID: "ack-auth-001"},
 				DescriptorRef: descRef,
 			},
 		},
@@ -720,7 +706,6 @@ func TestPass1_1_4_AckAuthorityBeforeSourceRetire_And_LostAckRecovery(t *testing
 			epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 				LocalIdentity: "app-a",
 				PeerIdentity:  "app-b",
-				AllowedScopes: []string{"user:alice"},
 				Source:        recSrc,
 			})
 			cA, cRogueB := duplexStreamPair()
@@ -736,14 +721,12 @@ func TestPass1_1_4_AckAuthorityBeforeSourceRetire_And_LostAckRecovery(t *testing
 				WireVersion:         2,
 				ProfileID:           umaispool.ProfileUMAIMTLS1,
 				EndpointID:          "app-b",
-				Scopes:              []string{"user:alice"},
 				MaxMessageBytes:     10 << 20,
 				MaxChunkBytes:       4 << 20,
 				MaxChunksPerMessage: 16,
 				MaxInFlightChunks:   1,
 			})
 			_, _ = cRogueB.Write(helloB)
-			// Read A's HELLO + OFFER
 			if ft, _, err := umaispool.ReadFrameHeader(cRogueB); err != nil || ft != umaispool.FrameHello {
 				t.Fatalf("reading A HELLO: ft=%v err=%v", ft, err)
 			}
@@ -773,10 +756,9 @@ func TestPass1_1_4_AckAuthorityBeforeSourceRetire_And_LostAckRecovery(t *testing
 	receiptB, _ := umaispool.SignDescriptorReceipt(privB, descRef)
 
 	sinkB := newCustomRecSink(false, 0)
-	sinkB.accepted[desc.ScopedKey().CanonicalString()] = umaispool.AcceptedRecord{
+	sinkB.accepted[desc.MessageKey().CanonicalString()] = umaispool.AcceptedRecord{
 		SenderID:      "app-a",
 		ReceiverID:    "app-b",
-		ExchangeScope: "user:alice",
 		MessageID:     "ack-auth-001",
 		DescriptorRef: hex.EncodeToString(descRef[:]),
 		AcceptedAt:    time.Now().UTC(),
@@ -789,13 +771,11 @@ func TestPass1_1_4_AckAuthorityBeforeSourceRetire_And_LostAckRecovery(t *testing
 	epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: "app-a",
 		PeerIdentity:  "app-b",
-		AllowedScopes: []string{"user:alice"},
 		Source:        recSrcOK,
 	})
 	epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity:        "app-b",
 		PeerIdentity:         "app-a",
-		AllowedScopes:        []string{"user:alice"},
 		Sink:                 sinkB,
 		PeerSigningPublicKey: pubA,
 	})
@@ -812,7 +792,7 @@ func TestPass1_1_4_AckAuthorityBeforeSourceRetire_And_LostAckRecovery(t *testing
 // -----------------------------------------------------------------------------
 
 func TestPass1_1_5_SingleFinalizer_ConcurrentEmptyMessage_And_CancelOverlap(t *testing.T) {
-	sink := newCustomRecSink(false, 40*time.Millisecond) // Deliberate 40ms commit window to force concurrency overlap!
+	sink := newCustomRecSink(false, 40*time.Millisecond)
 	coord := umaispool.NewAttemptCoordinator(umaispool.CoordinatorConfig{
 		Sink:             sink,
 		OwnerIdleTimeout: 5 * time.Second,
@@ -823,7 +803,6 @@ func TestPass1_1_5_SingleFinalizer_ConcurrentEmptyMessage_And_CancelOverlap(t *t
 		Version:           1,
 		SenderID:          "app-a",
 		ReceiverID:        "app-b",
-		ExchangeScope:     "user:empty",
 		MessageID:         "empty-race-001",
 		TotalContentBytes: 0,
 		Parts:             []umaispool.PartDescriptor{{ByteLength: 0}},
@@ -857,12 +836,10 @@ func TestPass1_1_5_SingleFinalizer_ConcurrentEmptyMessage_And_CancelOverlap(t *t
 		results[0], errs[0] = coord.FinalizeCommit(managed)
 	}()
 
-	// Wait until Commit() is actively in flight
 	for sink.commitCalls.Load() == 0 {
 		time.Sleep(2 * time.Millisecond)
 	}
 
-	// Launch concurrent observers re-offering the same message + overlapping AbortAttempt/AbortAll!
 	for i := 0; i < numObservers; i++ {
 		wg.Add(1)
 		go func(idx int) {
@@ -925,7 +902,6 @@ func TestPass1_2_1_CrashRecovery_PreservesCommittingOnReadError_And_PublishesOnc
 	_ = store1.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-b",
 		PeerIdentity:  "app-a",
-		ExchangeScope: "user:alice",
 		PrivateKey:    privB,
 		PeerPublicKey: pubA,
 	})
@@ -936,7 +912,6 @@ func TestPass1_2_1_CrashRecovery_PreservesCommittingOnReadError_And_PublishesOnc
 		Version:           1,
 		SenderID:          "app-a",
 		ReceiverID:        "app-b",
-		ExchangeScope:     "user:alice",
 		MessageID:         "crash-preserve-001",
 		TotalContentBytes: uint64(len(payload)),
 		Parts:             []umaispool.PartDescriptor{{ByteLength: uint64(len(payload)), SHA256: &sha}},
@@ -944,26 +919,22 @@ func TestPass1_2_1_CrashRecovery_PreservesCommittingOnReadError_And_PublishesOnc
 	rawDesc, _ := umaispool.EncodeDescriptor(desc)
 	sigHex, _ := umaispool.SignDescriptor(privA, rawDesc)
 
-	// Commit normally first, then simulate an interrupted inbox publication by moving inbox/m-* back into .committing/m-*
-	// while accepted.json already records acceptance!
 	if _, err := store1.AcceptDescriptorMessage(rawDesc, []io.Reader{bytes.NewReader(payload)}, sigHex); err != nil {
 		t.Fatalf("AcceptDescriptorMessage: %v", err)
 	}
-	dirKey, _ := umaispool.ScopedStorageDirKey(desc.ScopedKey())
+	dirKey, _ := umaispool.MessageStorageDirKey(desc.MessageKey())
 	inboxPath := filepath.Join(dataDir, "inbox", dirKey)
 	commPath := filepath.Join(dataDir, ".committing", dirKey)
 	if err := os.Rename(inboxPath, commPath); err != nil {
 		t.Fatalf("simulating interrupted inbox publish rename: %v", err)
 	}
 
-	// Inject temporary read error on .committing/<dir>/descriptor.cbor
 	descFile := filepath.Join(commPath, "descriptor.cbor")
 	if err := os.Chmod(descFile, 0000); err != nil {
 		t.Fatalf("chmod 0000: %v", err)
 	}
 	defer os.Chmod(descFile, 0600)
 
-	// Restart #1 MUST return a recovery error AND preserve .committing/<dir> intact!
 	if _, err := umaispool.NewStorage(dataDir, 16<<20); err == nil {
 		t.Fatalf("expected NewStorage restart #1 to report recovery error on unreadable .committing snapshot")
 	}
@@ -971,7 +942,6 @@ func TestPass1_2_1_CrashRecovery_PreservesCommittingOnReadError_And_PublishesOnc
 		t.Fatalf(".committing snapshot was deleted during failed recovery! statErr=%v", statErr)
 	}
 
-	// Clear temporary read error and restart #2 -> MUST publish original content into inbox/ exactly once!
 	if err := os.Chmod(descFile, 0600); err != nil {
 		t.Fatalf("chmod 0600: %v", err)
 	}
@@ -979,7 +949,7 @@ func TestPass1_2_1_CrashRecovery_PreservesCommittingOnReadError_And_PublishesOnc
 	if err != nil {
 		t.Fatalf("NewStorage restart #2 failed after restoring readability: %v", err)
 	}
-	gotBytes, err := store2.ReadInboxPrincipalScoped(desc.ScopedKey())
+	gotBytes, err := store2.ReadInboxPrincipalByKey(desc.MessageKey())
 	if err != nil || !bytes.Equal(gotBytes, payload) {
 		t.Fatalf("recovered inbox payload mismatch: err=%v got=%q", err, string(gotBytes))
 	}
@@ -987,18 +957,17 @@ func TestPass1_2_1_CrashRecovery_PreservesCommittingOnReadError_And_PublishesOnc
 		t.Fatalf("expected .committing snapshot to be published out of .committing, statErr=%v", statErr)
 	}
 
-	// Deliberate deletion of published inbox message MUST still work and preserve accepted.json!
-	if err := store2.DeleteInboxMessageScoped(desc.ScopedKey()); err != nil {
-		t.Fatalf("DeleteInboxMessageScoped: %v", err)
+	if err := store2.DeleteInboxMessageByKey(desc.MessageKey()); err != nil {
+		t.Fatalf("DeleteInboxMessageByKey: %v", err)
 	}
 	store3, err := umaispool.NewStorage(dataDir, 16<<20)
 	if err != nil {
 		t.Fatalf("NewStorage restart #3 after deliberate deletion: %v", err)
 	}
-	if !store3.IsAcceptedScoped(desc.ScopedKey()) {
+	if !store3.IsAcceptedKey(desc.MessageKey()) {
 		t.Fatalf("accepted record lost after deliberate inbox deletion")
 	}
-	if _, err := store3.GetInboxMessageScoped(desc.ScopedKey()); !errors.Is(err, umaispool.ErrNotFound) {
+	if _, err := store3.GetInboxMessageByKey(desc.MessageKey()); !errors.Is(err, umaispool.ErrNotFound) {
 		t.Fatalf("deleted inbox message unexpectedly reappeared: err=%v", err)
 	}
 }
@@ -1014,18 +983,15 @@ func TestPass1_2_2_MandatorySignedReceipt_And_Ed25519KeyRotation(t *testing.T) {
 	pubB2, privB2, _ := ed25519.GenerateKey(rand.Reader)
 	_, privRogue, _ := ed25519.GenerateKey(rand.Reader)
 
-	// Publish a signed outbox message (signing is always mandatory!)
 	msg, err := umaispool.Publish(umaispool.PublishRequest{
-		DataDir:       dataDir,
-		ID:            "signed-rot-001",
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "user:alice",
-		Payload:       umaispool.BytesPayload([]byte("signed-body-bytes")),
+		DataDir:    dataDir,
+		ID:         "signed-rot-001",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		Payload:    umaispool.BytesPayload([]byte("signed-body-bytes")),
 		Signing: &umaispool.SigningConfig{
 			LocalIdentity:            "app-a",
 			PeerIdentity:             "app-b",
-			ExchangeScope:            "user:alice",
 			PrivateKey:               privA,
 			PeerPublicKey:            pubB1,
 			AdditionalPeerPublicKeys: []ed25519.PublicKey{pubB2},
@@ -1045,7 +1011,6 @@ func TestPass1_2_2_MandatorySignedReceipt_And_Ed25519KeyRotation(t *testing.T) {
 	_ = storeA.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity:            "app-a",
 		PeerIdentity:             "app-b",
-		ExchangeScope:            "user:alice",
 		PrivateKey:               privA,
 		PeerPublicKey:            pubB1,
 		AdditionalPeerPublicKeys: []ed25519.PublicKey{pubB2},
@@ -1059,15 +1024,15 @@ func TestPass1_2_2_MandatorySignedReceipt_And_Ed25519KeyRotation(t *testing.T) {
 	rotatedReceipt, _ := umaispool.SignDescriptorReceipt(privB2, ref)
 
 	// 1. Missing receipt -> MUST fail and keep message in outbox
-	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.ScopedKey(), DescriptorRef: ref, AckReceipt: ""}}); err == nil {
+	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.MessageKey(), DescriptorRef: ref, AckReceipt: ""}}); err == nil {
 		t.Fatalf("expected missing required receipt to fail")
 	}
 	// 2. Invalid/rogue receipt -> MUST fail and keep message in outbox
-	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.ScopedKey(), DescriptorRef: ref, AckReceipt: rogueReceipt}}); err == nil {
+	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.MessageKey(), DescriptorRef: ref, AckReceipt: rogueReceipt}}); err == nil {
 		t.Fatalf("expected rogue receipt to fail")
 	}
 	// 3. Valid receipt for ANOTHER descriptor -> MUST fail and keep message in outbox
-	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.ScopedKey(), DescriptorRef: ref, AckReceipt: otherReceipt}}); err == nil {
+	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.MessageKey(), DescriptorRef: ref, AckReceipt: otherReceipt}}); err == nil {
 		t.Fatalf("expected receipt for different descriptorRef to fail")
 	}
 	outStill, _ := storeA.ListOutbox()
@@ -1076,7 +1041,7 @@ func TestPass1_2_2_MandatorySignedReceipt_And_Ed25519KeyRotation(t *testing.T) {
 	}
 
 	// 4. Valid UMAI-ACK-V2 receipt signed by rotated secondary key (pubB2) -> MUST retire message!
-	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.ScopedKey(), DescriptorRef: ref, AckReceipt: rotatedReceipt}}); err != nil {
+	if err := storeA.AcknowledgeOutbox([]umaispool.AckConfirmation{{Key: msg.MessageKey(), DescriptorRef: ref, AckReceipt: rotatedReceipt}}); err != nil {
 		t.Fatalf("valid rotated-key receipt must retire outbox message: %v", err)
 	}
 	outAfter, _ := storeA.ListOutbox()

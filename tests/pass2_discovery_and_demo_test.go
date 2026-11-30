@@ -21,7 +21,7 @@ import (
 )
 
 // -----------------------------------------------------------------------------
-// Finding 2.3: Fair Shared Discovery Across Pages/Scopes & Shared Filesystem Enumerations
+// Finding 2.3: Fair Shared Discovery Across Offer Pages & Shared Filesystem Enumerations
 // -----------------------------------------------------------------------------
 
 func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *testing.T) {
@@ -42,14 +42,12 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 	_ = storeA.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-a",
 		PeerIdentity:  "app-b",
-		ExchangeScope: "user:alice",
 		PrivateKey:    privA,
 		PeerPublicKey: pubB,
 	})
 	_ = storeB.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-b",
 		PeerIdentity:  "app-a",
-		ExchangeScope: "user:alice",
 		PrivateKey:    privB,
 		PeerPublicKey: pubA,
 	})
@@ -57,18 +55,18 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 	mtlsEmbA, _ := umaispool.ParseMTLSConfigFromPEM("app-a", "app-b", []byte(epAFix.CertPEM), []byte(epAFix.KeyPEM), []byte(fx.CACertPEM))
 	mtlsHostB, _ := umaispool.ParseMTLSConfigFromPEM("app-b", "app-a", []byte(epBFix.CertPEM), []byte(epBFix.KeyPEM), []byte(fx.CACertPEM))
 
-	// Populate MORE than a full offer page (MaxOfferPageCount = 64 -> create 70 older entries for user:alice)
-	// that remain in the outbox (refused by B's admission policy for alice so they stay in outboxDir!).
-	const aliceOldCount = umaispool.MaxOfferPageCount + 6
-	for i := 0; i < aliceOldCount; i++ {
+	// Populate MORE than a full offer page (MaxOfferPageCount = 64 -> create 70 older entries)
+	// that remain in the outbox (held back via AdmissionNotThisSession so they stay in outboxDir!).
+	const oldHoldCount = umaispool.MaxOfferPageCount + 6
+	for i := 0; i < oldHoldCount; i++ {
 		if _, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-			ID:            fmt.Sprintf("alice-old-%03d", i),
-			SenderID:      "app-a",
-			ReceiverID:    "app-b",
-			ExchangeScope: "user:alice",
-			Payload:       umaispool.BytesPayload([]byte("older-alice-entry")),
+			ID:         fmt.Sprintf("alice-old-%03d", i),
+			SenderID:   "app-a",
+			ReceiverID: "app-b",
+			AppData:    []byte("hold"),
+			Payload:    umaispool.BytesPayload([]byte("older-held-entry")),
 		}); err != nil {
-			t.Fatalf("CreateOutbox alice %d: %v", i, err)
+			t.Fatalf("CreateOutbox old %d: %v", i, err)
 		}
 	}
 
@@ -81,7 +79,11 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 		if sess == "" {
 			sess = "sess-" + user
 		}
-		return umaispool.Principal{Subject: user, SessionKey: sess}, nil
+		return umaispool.Principal{
+			Subject:      user,
+			SessionKey:   sess,
+			HelloAppData: []byte("user:" + user),
+		}, nil
 	}
 
 	hA, err := umaispool.NewHandler(umaispool.HandlerConfig{
@@ -91,7 +93,6 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 		Relay: &umaispool.RelayConfig{
 			MTLS:               mtlsEmbA,
 			FixedTLSRole:       umaispool.TLSRoleEmbedded,
-			ScopeResolver:      umaispool.SharedSubjectScopeResolver,
 			OutboxScanInterval: 40 * time.Millisecond,
 			PollTimeout:        40 * time.Millisecond,
 		},
@@ -102,7 +103,7 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 	}
 	t.Cleanup(func() { _ = hA.Close() })
 
-	// B refuses user:alice (keeping alice's 70 old messages in A's outbox) while admitting user:bob!
+	// B defers "hold" messages and carries "bob" messages only when Bob's session is active!
 	hB, err := umaispool.NewHandler(umaispool.HandlerConfig{
 		Storage:     storeB,
 		RoutePrefix: "/umai",
@@ -110,14 +111,16 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 		Relay: &umaispool.RelayConfig{
 			MTLS:               mtlsHostB,
 			FixedTLSRole:       umaispool.TLSRoleHost,
-			ScopeResolver:      umaispool.SharedSubjectScopeResolver,
 			OutboxScanInterval: 40 * time.Millisecond,
 			PollTimeout:        40 * time.Millisecond,
-			AdmissionPolicy: func(_ umaispool.Principal, desc umaispool.Descriptor, _ [32]byte) umaispool.AdmissionPolicyDecision {
-				if desc.ExchangeScope == "user:alice" {
-					return umaispool.AdmissionPolicyDecision{Admit: false, Outcome: umaispool.OutcomePolicyRefused}
+			AdmissionPolicy: func(local umaispool.Principal, _ []byte, _ umaispool.OfferFacts, msgAppData []byte) umaispool.AdmissionDecision {
+				if bytes.Equal(msgAppData, []byte("hold")) {
+					return umaispool.AdmissionNotThisSession()
 				}
-				return umaispool.AdmissionPolicyDecision{Admit: true}
+				if bytes.Equal(msgAppData, []byte("for:bob")) && local.Subject != "bob" {
+					return umaispool.AdmissionNotThisSession()
+				}
+				return umaispool.AdmissionCarry()
 			},
 		},
 		Authorizer: authFromHeader,
@@ -127,7 +130,6 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 	}
 	t.Cleanup(func() { _ = hB.Close() })
 
-	// Helper to run a persistent in-memory HTTP byte-stream bridge representing one open browser tab.
 	startTab := func(user, sess string) func() {
 		hdr := map[string]string{"X-User": user, "X-Sess": sess}
 		doReq := func(h http.Handler, method, path string, body []byte) (int, []byte) {
@@ -204,7 +206,6 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 		}
 	}
 
-	// Open 4 simultaneous tabs: 2 for user:alice and 2 for user:bob!
 	stop1 := startTab("alice", "tab-a1")
 	defer stop1()
 	stop2 := startTab("alice", "tab-a2")
@@ -214,7 +215,6 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 	stop4 := startTab("bob", "tab-b2")
 	defer stop4()
 
-	// Wait for all 4 paths to complete mTLS + HELLO + initial wave.
 	deadlineOpen := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadlineOpen) {
 		if hA.Relay().ActivePathCount() == 4 && hA.Relay().ScanCount() >= 2 {
@@ -226,38 +226,35 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 		t.Fatalf("expected 4 active relay paths on A, got %d", hA.Relay().ActivePathCount())
 	}
 
-	// Measure actual filesystem outbox enumerations vs shared scanner ticks across 4 open tabs!
 	time.Sleep(100 * time.Millisecond)
 	enumsBefore := storeA.OutboxEnumCount()
 	scansBefore := hA.Relay().ScanCount()
 
-	// Sleep slightly so CreatedAt is strictly newer than all 70 older user:alice entries (placing bob on page 2!).
 	time.Sleep(15 * time.Millisecond)
 	bobMsg, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "bob-behind-full-page-001",
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "user:bob",
-		Payload:       umaispool.BytesPayload([]byte("hello-bob-on-page-2")),
+		ID:         "bob-behind-full-page-001",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		AppData:    []byte("for:bob"),
+		Payload:    umaispool.BytesPayload([]byte("hello-bob-on-page-2")),
 	})
 	if err != nil {
 		t.Fatalf("CreateOutbox bob: %v", err)
 	}
 
-	// WITHOUT calling NotifyOutboxReady(), the fair periodic scanner MUST advance past page 1 of alice's
+	// WITHOUT calling NotifyOutboxReady(), the fair periodic scanner MUST advance past page 1 of the
 	// 70 older entries, discover bob's new message on page 2, and deliver it on bob's already-open path!
 	deadlineDeliver := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadlineDeliver) {
-		if storeB.IsAcceptedScoped(bobMsg.ScopedKey()) {
+		if storeB.IsAcceptedKey(bobMsg.MessageKey()) {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if !storeB.IsAcceptedScoped(bobMsg.ScopedKey()) {
-		t.Fatalf("bob's new message behind %d older alice entries was starved (never discovered/delivered)", aliceOldCount)
+	if !storeB.IsAcceptedKey(bobMsg.MessageKey()) {
+		t.Fatalf("bob's new message behind %d older held entries was starved (never discovered/delivered)", oldHoldCount)
 	}
 
-	// Verify actual filesystem enumerations (os.ReadDir) did NOT multiply by the 4 open tabs!
 	enumsDelta := storeA.OutboxEnumCount() - enumsBefore
 	scansDelta := hA.Relay().ScanCount() - scansBefore
 	if enumsDelta == 0 {
@@ -268,14 +265,14 @@ func TestPass2_2_3_FairSharedDiscoveryAcrossPages_And_SharedEnumerationCount(t *
 			enumsDelta, scansDelta)
 	}
 	t.Logf("Fair shared discovery across 4 tabs + %d older entries: os.ReadDir delta=%d, shared scans delta=%d",
-		aliceOldCount, enumsDelta, scansDelta)
+		oldHoldCount, enumsDelta, scansDelta)
 }
 
 // -----------------------------------------------------------------------------
-// Finding 4.1 (& 2.4 residual): Demo Carriage-Only Restriction & User-Scoped Status/Deletion
+// Finding 4.1: Demo Carriage-Only Restriction & Status/Outbox Deletion
 // -----------------------------------------------------------------------------
 
-func TestPass2_4_1_DemoRelayOnlyRestriction_And_UserScopedStatusAndDeletion(t *testing.T) {
+func TestPass2_4_1_DemoRelayOnlyRestriction_And_StatusAndDeletion(t *testing.T) {
 	cfg := demoapp.DefaultConfig("app-a")
 	cfg.AllowDemoDefaults = true
 	cfg.DataDir = t.TempDir()
@@ -288,73 +285,58 @@ func TestPass2_4_1_DemoRelayOnlyRestriction_And_UserScopedStatusAndDeletion(t *t
 	t.Cleanup(func() { _ = srv.Close() })
 
 	srv.Auth().AddUser("alice", "alice-pass")
-	srv.Auth().AddUser("bob", "bob-pass")
 	srv.Auth().AddUser("relay-worker", "worker-pass")
 
 	aliceSess, ok := srv.Auth().Authenticate("alice", "alice-pass")
 	if !ok {
 		t.Fatalf("auth alice failed")
 	}
-	bobSess, ok := srv.Auth().Authenticate("bob", "bob-pass")
-	if !ok {
-		t.Fatalf("auth bob failed")
-	}
 	workerSess, ok := srv.Auth().Authenticate("relay-worker", "worker-pass")
 	if !ok {
 		t.Fatalf("auth relay-worker failed")
 	}
 
-	// Save a plaintext document and create outbox messages for alice & bob using the SAME message ID!
-	if _, err := srv.Docs().SaveDocument("secret.txt", strings.NewReader("top-secret-plaintext")); err != nil {
-		t.Fatalf("SaveDocument: %v", err)
+	if _, err := srv.Docs().SaveDocumentForUser("alice", "secret.txt", strings.NewReader("top-secret-plaintext")); err != nil {
+		t.Fatalf("SaveDocumentForUser: %v", err)
 	}
-	sharedID := "shared-msg-001"
-	msgAliceOut, err := srv.Storage().CreateOutbox(umaispool.OutboxRequest{
-		ID:            sharedID,
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "user:alice",
-		Payload:       umaispool.BytesPayload([]byte("alice-outbox")),
+	msgOut1, err := srv.Storage().CreateOutbox(umaispool.OutboxRequest{
+		ID:         "out-msg-001",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		Payload:    umaispool.BytesPayload([]byte("outbox-1")),
 	})
 	if err != nil {
-		t.Fatalf("CreateOutbox alice: %v", err)
+		t.Fatalf("CreateOutbox 1: %v", err)
 	}
-	if _, err := srv.Storage().CreateOutbox(umaispool.OutboxRequest{
-		ID:            sharedID,
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "user:bob",
-		Payload:       umaispool.BytesPayload([]byte("bob-outbox")),
-	}); err != nil {
-		t.Fatalf("CreateOutbox bob: %v", err)
+	msgOut2, err := srv.Storage().CreateOutbox(umaispool.OutboxRequest{
+		ID:         "out-msg-002",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		Payload:    umaispool.BytesPayload([]byte("outbox-2")),
+	})
+	if err != nil {
+		t.Fatalf("CreateOutbox 2: %v", err)
 	}
 
-	// Also accept incoming messages for BOTH alice and bob under the SAME message ID, then delete alice's inbox file!
+	// Accept an incoming message and then delete its inbox file while keeping its accepted ledger record!
 	_, privB := demoapp.DeriveDemoKeyPair("app-b")
-	acceptFor := func(scope, text string) umaispool.ScopedKey {
-		b := []byte(text)
-		sha := sha256.Sum256(b)
-		desc := umaispool.Descriptor{
-			Version:           1,
-			SenderID:          "app-b",
-			ReceiverID:        "app-a",
-			ExchangeScope:     scope,
-			MessageID:         "shared-in-001",
-			TotalContentBytes: uint64(len(b)),
-			Parts:             []umaispool.PartDescriptor{{ByteLength: uint64(len(b)), SHA256: &sha}},
-		}
-		raw, _ := umaispool.EncodeDescriptor(desc)
-		sig, _ := umaispool.SignDescriptor(privB, raw)
-		if _, err := srv.Storage().AcceptDescriptorMessage(raw, []io.Reader{bytes.NewReader(b)}, sig); err != nil {
-			t.Fatalf("AcceptDescriptorMessage(%s): %v", scope, err)
-		}
-		return desc.ScopedKey()
+	b := []byte("incoming-secret")
+	sha := sha256.Sum256(b)
+	desc := umaispool.Descriptor{
+		Version:           1,
+		SenderID:          "app-b",
+		ReceiverID:        "app-a",
+		MessageID:         "in-msg-001",
+		TotalContentBytes: uint64(len(b)),
+		Parts:             []umaispool.PartDescriptor{{ByteLength: uint64(len(b)), SHA256: &sha}},
 	}
-	aliceInKey := acceptFor("user:alice", "alice-secret-in")
-	_ = acceptFor("user:bob", "bob-secret-in")
-	// Alice deletes her delivered inbox file; her accepted record stays, while bob's inbox stays untouched!
-	if err := srv.Storage().DeleteInboxMessageScoped(aliceInKey); err != nil {
-		t.Fatalf("DeleteInboxMessageScoped alice: %v", err)
+	raw, _ := umaispool.EncodeDescriptor(desc)
+	sig, _ := umaispool.SignDescriptor(privB, raw)
+	if _, err := srv.Storage().AcceptDescriptorMessage(raw, []io.Reader{bytes.NewReader(b)}, sig); err != nil {
+		t.Fatalf("AcceptDescriptorMessage: %v", err)
+	}
+	if err := srv.Storage().DeleteInboxMessageByKey(desc.MessageKey()); err != nil {
+		t.Fatalf("DeleteInboxMessageByKey: %v", err)
 	}
 
 	doCookieReq := func(method, path, sessID string, body []byte) *httptest.ResponseRecorder {
@@ -384,7 +366,7 @@ func TestPass2_4_1_DemoRelayOnlyRestriction_And_UserScopedStatusAndDeletion(t *t
 	_ = json.NewDecoder(recOpen.Body).Decode(&openOut)
 	_ = doCookieReq(http.MethodPost, "/api/relay/"+openOut.PathID+"/close", workerSess, nil)
 
-	// 2. Carriage-only principal MUST get 403 Forbidden on ALL plaintext document & outbox management routes!
+	// 2. Carriage-only principal MUST get 403 Forbidden on ALL plaintext document & outbox/inbox routes!
 	for _, tc := range []struct {
 		method string
 		path   string
@@ -395,7 +377,7 @@ func TestPass2_4_1_DemoRelayOnlyRestriction_And_UserScopedStatusAndDeletion(t *t
 		{http.MethodDelete, "/api/docs/secret.txt", nil},
 		{http.MethodPost, "/api/outbox", []byte(`{"payload":{"x":1}}`)},
 		{http.MethodGet, "/api/outbox/refusals", nil},
-		{http.MethodDelete, "/api/outbox/" + msgAliceOut.ID, nil},
+		{http.MethodDelete, "/api/outbox/" + msgOut1.ID, nil},
 		{http.MethodGet, "/api/outbox", nil},
 		{http.MethodGet, "/api/inbox", nil},
 	} {
@@ -422,34 +404,22 @@ func TestPass2_4_1_DemoRelayOnlyRestriction_And_UserScopedStatusAndDeletion(t *t
 		t.Fatalf("carriage-only /api/status leaked accepted_ids")
 	}
 
-	// 4. Scoped /api/status: Alice sees inbox_count=0 (she deleted hers!), accepted_count=1, outbox_count=1;
-	// Bob sees inbox_count=1 (his is intact!), accepted_count=1, outbox_count=1!
+	// 4. Authenticated non-RelayOnly user sees inbox_count=0 (deleted), accepted_count=1, outbox_count=2!
 	recAliceStatus := doCookieReq(http.MethodGet, "/api/status", aliceSess, nil)
 	var aliceStatus map[string]any
 	_ = json.NewDecoder(recAliceStatus.Body).Decode(&aliceStatus)
-	if aliceStatus["inbox_count"] != float64(0) || aliceStatus["accepted_count"] != float64(1) || aliceStatus["outbox_count"] != float64(1) {
-		t.Fatalf("alice /api/status not strictly user-scoped: %+v", aliceStatus)
+	if aliceStatus["inbox_count"] != float64(0) || aliceStatus["accepted_count"] != float64(1) || aliceStatus["outbox_count"] != float64(2) {
+		t.Fatalf("unexpected /api/status counts: %+v", aliceStatus)
 	}
 
-	recBobStatus := doCookieReq(http.MethodGet, "/api/status", bobSess, nil)
-	var bobStatus map[string]any
-	_ = json.NewDecoder(recBobStatus.Body).Decode(&bobStatus)
-	if bobStatus["inbox_count"] != float64(1) || bobStatus["accepted_count"] != float64(1) || bobStatus["outbox_count"] != float64(1) {
-		t.Fatalf("bob /api/status not strictly user-scoped: %+v", bobStatus)
-	}
-
-	// 5. Alice cancelling DELETE /api/outbox/shared-msg-001 MUST remove ONLY alice's outbox message, leaving bob's intact!
-	recDel := doCookieReq(http.MethodDelete, "/api/outbox/"+sharedID, aliceSess, nil)
+	// 5. Cancelling DELETE /api/outbox/out-msg-001 removes ONLY out-msg-001, leaving out-msg-002 intact!
+	recDel := doCookieReq(http.MethodDelete, "/api/outbox/"+msgOut1.ID, aliceSess, nil)
 	if recDel.Code != http.StatusOK {
-		t.Fatalf("alice DELETE /api/outbox/%s failed: %d (%s)", sharedID, recDel.Code, recDel.Body.String())
+		t.Fatalf("DELETE /api/outbox/%s failed: %d (%s)", msgOut1.ID, recDel.Code, recDel.Body.String())
 	}
-	bobOutbox, _ := srv.Storage().ListOutboxByScope("user:bob")
-	if len(bobOutbox) != 1 || bobOutbox[0].ID != sharedID {
-		t.Fatalf("alice deleting shared message ID removed bob's outbox message! bobOutbox=%+v", bobOutbox)
-	}
-	aliceOutbox, _ := srv.Storage().ListOutboxByScope("user:alice")
-	if len(aliceOutbox) != 0 {
-		t.Fatalf("expected alice outbox empty after delete, got %d", len(aliceOutbox))
+	remOutbox, _ := srv.Storage().ListOutbox()
+	if len(remOutbox) != 1 || remOutbox[0].ID != msgOut2.ID {
+		t.Fatalf("expected only %s remaining in outbox, got %+v", msgOut2.ID, remOutbox)
 	}
 }
 
@@ -461,8 +431,6 @@ func TestPass2_4_2_BundledMTLSRequiresExplicitDemoAndLoopback(t *testing.T) {
 	_, privA, _ := ed25519.GenerateKey(rand.Reader)
 	pubB, _, _ := ed25519.GenerateKey(rand.Reader)
 
-	// 1. Loopback launch WITHOUT -demo, WITH custom password AND custom Ed25519 keys,
-	//    but WITHOUT configured mTLS credentials -> MUST FAIL CLOSED!
 	cfg := demoapp.DefaultConfig("app-a")
 	cfg.AllowDemoDefaults = false
 	cfg.DataDir = t.TempDir()
@@ -477,7 +445,6 @@ func TestPass2_4_2_BundledMTLSRequiresExplicitDemoAndLoopback(t *testing.T) {
 		t.Fatalf("expected loopback launch without -demo and without mTLS credentials to fail closed even with custom password & Ed25519 keys")
 	}
 
-	// 2. Non-loopback launch WITH -demo and WITHOUT mTLS credentials -> MUST ALSO FAIL CLOSED!
 	nonLocal := cfg
 	nonLocal.AllowDemoDefaults = true
 	nonLocal.PeerOrigin = "https://remote-peer.example.net"
@@ -485,7 +452,6 @@ func TestPass2_4_2_BundledMTLSRequiresExplicitDemoAndLoopback(t *testing.T) {
 		t.Fatalf("expected non-loopback launch with -demo and without mTLS credentials to fail closed")
 	}
 
-	// 3. Production loopback launch WITHOUT -demo passing bundled demo/fixture CA -> MUST FAIL CLOSED!
 	fx := loadTLSFixtures(t)
 	epAFix := fx.Endpoints["app-a"]
 	demoMTLSCfg, err := umaispool.ParseMTLSConfigFromPEM("app-a", "app-b", []byte(epAFix.CertPEM), []byte(epAFix.KeyPEM), []byte(fx.CACertPEM))
@@ -498,7 +464,6 @@ func TestPass2_4_2_BundledMTLSRequiresExplicitDemoAndLoopback(t *testing.T) {
 		t.Fatalf("expected production launch with bundled demo/test CA certificate to fail closed")
 	}
 
-	// 4. Production loopback launch WITHOUT -demo SUCCEEDS once dedicated non-demo mTLS credentials ARE provided!
 	prodCA, prodCAKey, prodCAPEM, err := umaispool.GenerateP256CA("Production Test CA")
 	if err != nil {
 		t.Fatalf("GenerateP256CA: %v", err)

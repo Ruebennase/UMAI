@@ -118,7 +118,6 @@ func TestMultiChunk_OneChunkVsMultiChunk_SpoolAndOrderedMemorySink(t *testing.T)
 	const (
 		senderID   = "app-a"
 		receiverID = "app-b"
-		scope      = "multi-chunk-compare"
 	)
 
 	// Construct odd-sized parts so chunk boundaries (32 KiB) slice right across every part boundary!
@@ -136,7 +135,6 @@ func TestMultiChunk_OneChunkVsMultiChunk_SpoolAndOrderedMemorySink(t *testing.T)
 		_ = st.SetSigningConfig(umaispool.SigningConfig{
 			LocalIdentity: receiverID,
 			PeerIdentity:  senderID,
-			ExchangeScope: scope,
 			PrivateKey:    privB,
 			PeerPublicKey: pubA,
 		})
@@ -152,18 +150,16 @@ func TestMultiChunk_OneChunkVsMultiChunk_SpoolAndOrderedMemorySink(t *testing.T)
 		if err := st.SetSigningConfig(umaispool.SigningConfig{
 			LocalIdentity: senderID,
 			PeerIdentity:  receiverID,
-			ExchangeScope: scope,
 			PrivateKey:    privA,
 			PeerPublicKey: pubB,
 		}); err != nil {
 			t.Fatalf("SetSigningConfig: %v", err)
 		}
 		msg, err := st.CreateOutbox(umaispool.OutboxRequest{
-			ID:            "44000000-0000-4000-8000-000000000001",
-			SenderID:      senderID,
-			ReceiverID:    receiverID,
-			ExchangeScope: scope,
-			Payload:       umaispool.BytesPayload(prin).WithMediaType("application/octet-stream"),
+			ID:         "44000000-0000-4000-8000-000000000001",
+			SenderID:   senderID,
+			ReceiverID: receiverID,
+			Payload:    umaispool.BytesPayload(prin).WithMediaType("application/octet-stream"),
 			Attachments: []umaispool.AttachmentReader{
 				{Name: "alpha.bin", MediaType: "application/octet-stream", Reader: bytes.NewReader(att1)},
 				{Name: "tiny.json", MediaType: "application/json", Reader: bytes.NewReader(att2)},
@@ -185,8 +181,8 @@ func TestMultiChunk_OneChunkVsMultiChunk_SpoolAndOrderedMemorySink(t *testing.T)
 		MaxChunksPerMessage: 1,
 		MaxInFlightChunks:   1,
 	}
-	epTxOne, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, AllowedScopes: []string{scope}, Limits: limOne, Source: txOne})
-	epRxOne, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, AllowedScopes: []string{scope}, Limits: limOne, Sink: rxOne})
+	epTxOne, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, Limits: limOne, Source: txOne})
+	epRxOne, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, Limits: limOne, Sink: rxOne})
 	stTxOne, _, err := umaispool.SyncPair(context.Background(), epTxOne, epRxOne)
 	if err != nil {
 		t.Fatalf("SyncPair 1-chunk: %v", err)
@@ -204,8 +200,8 @@ func TestMultiChunk_OneChunkVsMultiChunk_SpoolAndOrderedMemorySink(t *testing.T)
 		MaxChunksPerMessage: 16,
 		MaxInFlightChunks:   3,
 	}
-	epTxMulti, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, AllowedScopes: []string{scope}, Limits: limMulti, Source: txMulti})
-	epRxMulti, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, AllowedScopes: []string{scope}, Limits: limMulti, Sink: rxMulti})
+	epTxMulti, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, Limits: limMulti, Source: txMulti})
+	epRxMulti, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, Limits: limMulti, Sink: rxMulti})
 	stTxMulti, _, err := umaispool.SyncPair(context.Background(), epTxMulti, epRxMulti)
 	if err != nil {
 		t.Fatalf("SyncPair multi-chunk spool: %v", err)
@@ -222,8 +218,8 @@ func TestMultiChunk_OneChunkVsMultiChunk_SpoolAndOrderedMemorySink(t *testing.T)
 		ReceiptPrivateKey: privB,
 		PeerPublicKey:     pubA,
 	})
-	epTxOrd, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, AllowedScopes: []string{scope}, Limits: limMulti, Source: txOrd})
-	epRxOrd, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, AllowedScopes: []string{scope}, Limits: limMulti, Sink: rxMem})
+	epTxOrd, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, Limits: limMulti, Source: txOrd})
+	epRxOrd, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, Limits: limMulti, Sink: rxMem})
 	stTxOrd, stRxOrd, err := umaispool.SyncPair(context.Background(), epTxOrd, epRxOrd)
 	if err != nil {
 		t.Fatalf("SyncPair multi-chunk ordered MemorySink: %v", err)
@@ -239,9 +235,9 @@ func TestMultiChunk_OneChunkVsMultiChunk_SpoolAndOrderedMemorySink(t *testing.T)
 			msgOne.DescriptorRef, msgMulti.DescriptorRef, msgOrd.DescriptorRef)
 	}
 
-	key := msgOne.ScopedKey()
-	pOne, _ := rxOne.ReadInboxPrincipalScoped(key)
-	pMulti, _ := rxMulti.ReadInboxPrincipalScoped(key)
+	key := msgOne.MessageKey()
+	pOne, _ := rxOne.ReadInboxPrincipalByKey(key)
+	pMulti, _ := rxMulti.ReadInboxPrincipalByKey(key)
 	memDelivered, ok := rxMem.GetMessage(key)
 	if !ok || !bytes.Equal(pOne, prin) || !bytes.Equal(pMulti, prin) || !bytes.Equal(memDelivered.Principal.Data, prin) {
 		t.Fatalf("principal mismatch across 1-chunk vs multi-chunk deliveries")
@@ -272,7 +268,6 @@ func TestMultiChunk_MidChunkDropAcrossFileBoundary_SingleChunkRetry_Expiry_And_R
 	const (
 		senderID   = "app-a"
 		receiverID = "app-b"
-		scope      = "user:bill"
 		chunkSize  = 64 * 1024 // 64 KiB -> 4 chunks for 256 KiB total
 	)
 
@@ -286,10 +281,10 @@ func TestMultiChunk_MidChunkDropAcrossFileBoundary_SingleChunkRetry_Expiry_And_R
 	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
 	pubB, privB, _ := ed25519.GenerateKey(rand.Reader)
 	signTx := func(st *umaispool.Storage) {
-		_ = st.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: senderID, PeerIdentity: receiverID, ExchangeScope: scope, PrivateKey: privA, PeerPublicKey: pubB})
+		_ = st.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: senderID, PeerIdentity: receiverID, PrivateKey: privA, PeerPublicKey: pubB})
 	}
 	signRx := func(st *umaispool.Storage) {
-		_ = st.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: receiverID, PeerIdentity: senderID, ExchangeScope: scope, PrivateKey: privB, PeerPublicKey: pubA})
+		_ = st.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: receiverID, PeerIdentity: senderID, PrivateKey: privB, PeerPublicKey: pubA})
 	}
 
 	// -------------------------------------------------------------------------
@@ -301,11 +296,10 @@ func TestMultiChunk_MidChunkDropAcrossFileBoundary_SingleChunkRetry_Expiry_And_R
 	signRx(rxStore)
 
 	msg, err := txStore.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "55000000-0000-4000-8000-000000000001",
-		SenderID:      senderID,
-		ReceiverID:    receiverID,
-		ExchangeScope: scope,
-		Payload:       umaispool.BytesPayload(prin),
+		ID:         "55000000-0000-4000-8000-000000000001",
+		SenderID:   senderID,
+		ReceiverID: receiverID,
+		Payload:    umaispool.BytesPayload(prin),
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "boundary-cross.bin", Reader: bytes.NewReader(att1)},
 		},
@@ -326,8 +320,8 @@ func TestMultiChunk_MidChunkDropAcrossFileBoundary_SingleChunkRetry_Expiry_And_R
 		MaxInFlightChunks:   1,
 	}
 
-	epTx1, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, AllowedScopes: []string{scope}, Limits: lim, Source: txStore})
-	epRx1, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, AllowedScopes: []string{scope}, Limits: lim, Sink: rxStore, Coordinator: sharedCoord})
+	epTx1, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, Limits: lim, Source: txStore})
+	epRx1, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, Limits: lim, Sink: rxStore, Coordinator: sharedCoord})
 
 	// Sever A->B after Chunk 0 (64 KiB) + Chunk 1 (64 KiB) + 24 KiB into Chunk 2 (right past the 140 KiB file boundary!)
 	cA1, cB1 := newByteCutoffPipe(64*1024 + 64*1024 + 24*1024)
@@ -346,14 +340,14 @@ func TestMultiChunk_MidChunkDropAcrossFileBoundary_SingleChunkRetry_Expiry_And_R
 	wg.Wait()
 
 	// Verify Chunks 0 and 1 survived in AttemptCoordinator while interrupted Chunk 2 did NOT!
-	survived, active := sharedCoord.CompletedChunksSnapshot(msg.ScopedKey())
+	survived, active := sharedCoord.CompletedChunksSnapshot(msg.MessageKey())
 	if !active || len(survived) != 2 || survived[0] != 0 || survived[1] != 1 {
 		t.Fatalf("expected survived verified chunks [0, 1] after mid-chunk drop on Chunk 2, got active=%v survived=%v", active, survived)
 	}
 
 	// Open Second Authorized Connection -> MUST request and transmit ONLY Chunk 2 and Chunk 3 (0 re-send of Chunks 0 & 1)!
-	epTx2, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, AllowedScopes: []string{scope}, Limits: lim, Source: txStore})
-	epRx2, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, AllowedScopes: []string{scope}, Limits: lim, Sink: rxStore, Coordinator: sharedCoord})
+	epTx2, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, Limits: lim, Source: txStore})
+	epRx2, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, Limits: lim, Sink: rxStore, Coordinator: sharedCoord})
 
 	stTx2, stRx2, err := umaispool.SyncPair(context.Background(), epTx2, epRx2)
 	if err != nil {
@@ -369,8 +363,8 @@ func TestMultiChunk_MidChunkDropAcrossFileBoundary_SingleChunkRetry_Expiry_And_R
 		t.Fatalf("expected ResumedAttemptCount > 0 after handover")
 	}
 
-	gotPrin, _ := rxStore.ReadInboxPrincipalScoped(msg.ScopedKey())
-	rcAtt, _ := rxStore.OpenInboxPart(msg.ScopedKey(), 1)
+	gotPrin, _ := rxStore.ReadInboxPrincipalByKey(msg.MessageKey())
+	rcAtt, _ := rxStore.OpenInboxPart(msg.MessageKey(), 1)
 	gotAtt1, _ := io.ReadAll(rcAtt)
 	_ = rcAtt.Close()
 	if !bytes.Equal(gotPrin, prin) || !bytes.Equal(gotAtt1, att1) {
@@ -385,19 +379,18 @@ func TestMultiChunk_MidChunkDropAcrossFileBoundary_SingleChunkRetry_Expiry_And_R
 	signTx(txExp)
 	signRx(rxExp)
 	_, _ = txExp.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "55000000-0000-4000-8000-000000000002",
-		SenderID:      senderID,
-		ReceiverID:    receiverID,
-		ExchangeScope: scope,
-		Payload:       umaispool.BytesPayload(prin),
+		ID:         "55000000-0000-4000-8000-000000000002",
+		SenderID:   senderID,
+		ReceiverID: receiverID,
+		Payload:    umaispool.BytesPayload(prin),
 	})
 	shortTTLCoord := umaispool.NewAttemptCoordinator(umaispool.CoordinatorConfig{
 		Sink:             rxExp,
 		OwnerIdleTimeout: 40 * time.Millisecond,
 		AttemptTTL:       60 * time.Millisecond,
 	})
-	epTxExp, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, AllowedScopes: []string{scope}, Limits: lim, Source: txExp})
-	epRxExp, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, AllowedScopes: []string{scope}, Limits: lim, Sink: rxExp, Coordinator: shortTTLCoord})
+	epTxExp, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, Limits: lim, Source: txExp})
+	epRxExp, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, Limits: lim, Sink: rxExp, Coordinator: shortTTLCoord})
 
 	cAE, cBE := newByteCutoffPipe(70 * 1024) // Completes Chunk 0, drops inside Chunk 1
 	wg.Add(2)
@@ -431,17 +424,16 @@ func TestMultiChunk_MidChunkDropAcrossFileBoundary_SingleChunkRetry_Expiry_And_R
 	signRx(rxRestartB1)
 
 	msgRestart, _ := txRestartA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "55000000-0000-4000-8000-000000000003",
-		SenderID:      senderID,
-		ReceiverID:    receiverID,
-		ExchangeScope: scope,
-		Payload:       umaispool.BytesPayload(prin),
-		Attachments:   []umaispool.AttachmentReader{{Name: "restart.bin", Reader: bytes.NewReader(att1)}},
+		ID:          "55000000-0000-4000-8000-000000000003",
+		SenderID:    senderID,
+		ReceiverID:  receiverID,
+		Payload:     umaispool.BytesPayload(prin),
+		Attachments: []umaispool.AttachmentReader{{Name: "restart.bin", Reader: bytes.NewReader(att1)}},
 	})
 
 	coordB1 := umaispool.NewAttemptCoordinator(umaispool.CoordinatorConfig{Sink: rxRestartB1})
-	epRestartA1, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, AllowedScopes: []string{scope}, Limits: lim, Source: txRestartA})
-	epRestartB1, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, AllowedScopes: []string{scope}, Limits: lim, Sink: rxRestartB1, Coordinator: coordB1})
+	epRestartA1, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, Limits: lim, Source: txRestartA})
+	epRestartB1, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, Limits: lim, Sink: rxRestartB1, Coordinator: coordB1})
 
 	cAR, cBR := newByteCutoffPipe(80 * 1024) // Drops mid-Chunk 1
 	wg.Add(2)
@@ -472,8 +464,8 @@ func TestMultiChunk_MidChunkDropAcrossFileBoundary_SingleChunkRetry_Expiry_And_R
 		t.Fatalf("fresh mTLS 1.3 handshake after restart failed: %v / %v", hsErr1, hsErr2)
 	}
 
-	epRestartA2, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, AllowedScopes: []string{scope}, Limits: lim, Source: txRestartA})
-	epRestartB2, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, AllowedScopes: []string{scope}, Limits: lim, Sink: rxRestartB2})
+	epRestartA2, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, Limits: lim, Source: txRestartA})
+	epRestartB2, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, Limits: lim, Sink: rxRestartB2})
 
 	wg.Add(2)
 	go func() { defer wg.Done(); defer tlsEmb.Close(); _, _ = epRestartA2.RunSyncSession(context.Background(), tlsEmb) }()
@@ -483,7 +475,7 @@ func TestMultiChunk_MidChunkDropAcrossFileBoundary_SingleChunkRetry_Expiry_And_R
 	if len(rxRestartB2.ListAcceptedRecords()) != 1 {
 		t.Fatalf("expected exactly 1 durable acceptance after backend restart & mTLS reauthorization")
 	}
-	gotRestartPrin, _ := rxRestartB2.ReadInboxPrincipalScoped(msgRestart.ScopedKey())
+	gotRestartPrin, _ := rxRestartB2.ReadInboxPrincipalByKey(msgRestart.MessageKey())
 	if !bytes.Equal(gotRestartPrin, prin) {
 		t.Fatalf("principal mismatch after backend restart recovery")
 	}
@@ -497,28 +489,26 @@ func TestMultiChunk_OutOfOrderCompletion_DuplicateWork_And_RepeatableACKs(t *tes
 	const (
 		senderID   = "app-a"
 		receiverID = "app-b"
-		scope      = "ooo-scope"
 		chunkSize  = 16 * 1024
 	)
 
 	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
 	pubB, privB, _ := ed25519.GenerateKey(rand.Reader)
 	txStore, _ := umaispool.NewStorage(t.TempDir(), 16<<20)
-	_ = txStore.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: senderID, PeerIdentity: receiverID, ExchangeScope: scope, PrivateKey: privA, PeerPublicKey: pubB})
+	_ = txStore.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: senderID, PeerIdentity: receiverID, PrivateKey: privA, PeerPublicKey: pubB})
 	rxStore, _ := umaispool.NewStorage(t.TempDir(), 16<<20)
-	_ = rxStore.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: receiverID, PeerIdentity: senderID, ExchangeScope: scope, PrivateKey: privB, PeerPublicKey: pubA})
+	_ = rxStore.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: receiverID, PeerIdentity: senderID, PrivateKey: privB, PeerPublicKey: pubA})
 
 	p0 := deterministicBytes(25*1024, 0xaa)
 	p1 := deterministicBytes(39*1024, 0xbb) // Total = 64 KiB -> 4 chunks of 16 KiB
 	fullContiguous := append(append([]byte(nil), p0...), p1...)
 
 	msg, err := txStore.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "66000000-0000-4000-8000-000000000001",
-		SenderID:      senderID,
-		ReceiverID:    receiverID,
-		ExchangeScope: scope,
-		Payload:       umaispool.BytesPayload(p0),
-		Attachments:   []umaispool.AttachmentReader{{Name: "second.bin", Reader: bytes.NewReader(p1)}},
+		ID:          "66000000-0000-4000-8000-000000000001",
+		SenderID:    senderID,
+		ReceiverID:  receiverID,
+		Payload:     umaispool.BytesPayload(p0),
+		Attachments: []umaispool.AttachmentReader{{Name: "second.bin", Reader: bytes.NewReader(p1)}},
 	})
 	if err != nil {
 		t.Fatalf("CreateOutbox: %v", err)
@@ -598,8 +588,8 @@ func TestMultiChunk_OutOfOrderCompletion_DuplicateWork_And_RepeatableACKs(t *tes
 
 	// Subsequent SyncPair reconciliation issues repeatable ACK with 0 chunk transfers and retires txStore!
 	lim := umaispool.DefaultTransferLimits()
-	epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, AllowedScopes: []string{scope}, Limits: lim, Source: txStore})
-	epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, AllowedScopes: []string{scope}, Limits: lim, Sink: rxStore})
+	epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: senderID, PeerIdentity: receiverID, Limits: lim, Source: txStore})
+	epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{LocalIdentity: receiverID, PeerIdentity: senderID, Limits: lim, Sink: rxStore})
 	stA, _, err := umaispool.SyncPair(context.Background(), epA, epB)
 	if err != nil || stA.ChunkFramesSent != 0 || len(stA.Retired) != 1 {
 		t.Fatalf("expected repeatable ACK with 0 chunks and retirement, got stA=%+v err=%v", stA, err)
@@ -619,9 +609,9 @@ func TestMultiChunk_50MiBSingleChunk_Small16KiBRelayFrames_PeakMemory_And_MidChu
 	pubB, privB, _ := ed25519.GenerateKey(rand.Reader)
 
 	storeA, _ := umaispool.NewStorage(t.TempDir(), 64<<20)
-	_ = storeA.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: "app-a", PeerIdentity: "app-b", ExchangeScope: "user:alice", PrivateKey: privA, PeerPublicKey: pubB})
+	_ = storeA.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: "app-a", PeerIdentity: "app-b", PrivateKey: privA, PeerPublicKey: pubB})
 	storeB, _ := umaispool.NewStorage(t.TempDir(), 64<<20)
-	_ = storeB.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: "app-b", PeerIdentity: "app-a", ExchangeScope: "user:alice", PrivateKey: privB, PeerPublicKey: pubA})
+	_ = storeB.SetSigningConfig(umaispool.SigningConfig{LocalIdentity: "app-b", PeerIdentity: "app-a", PrivateKey: privB, PeerPublicKey: pubA})
 
 	const (
 		prinSize   = 30 * 1024 * 1024
@@ -631,9 +621,8 @@ func TestMultiChunk_50MiBSingleChunk_Small16KiBRelayFrames_PeakMemory_And_MidChu
 	)
 
 	msg50, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "77000000-0000-4000-8000-000000000050",
-		ExchangeScope: "user:alice",
-		Payload:       newFastBlockPayload(prinSize, 0x31),
+		ID:      "77000000-0000-4000-8000-000000000050",
+		Payload: newFastBlockPayload(prinSize, 0x31),
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "20mib.bin", MediaType: "application/octet-stream", Reader: newFastBlockReader(attSize, 0x72)},
 		},
@@ -648,7 +637,7 @@ func TestMultiChunk_50MiBSingleChunk_Small16KiBRelayFrames_PeakMemory_And_MidChu
 		MaxChunksPerMessage: 1,
 		MaxInFlightChunks:   1,
 	}
-	acceptedCh := make(chan umaispool.ScopedKey, 1)
+	acceptedCh := make(chan umaispool.MessageKey, 1)
 	hA, _ := umaispool.NewHandler(umaispool.HandlerConfig{
 		Storage: storeA,
 		Authorizer: func(r *http.Request, _ umaispool.Operation) (umaispool.Principal, error) {
@@ -658,7 +647,6 @@ func TestMultiChunk_50MiBSingleChunk_Small16KiBRelayFrames_PeakMemory_And_MidChu
 			MTLS:                   mtlsA,
 			FixedTLSRole:           umaispool.TLSRoleEmbedded,
 			Limits:                 oneChunk50Lim,
-			ScopeResolver:          umaispool.SharedSubjectScopeResolver,
 			MaxRelayFrameBytes:     smallFrame,
 			MaxBufferedBytesPerDir: 64 * 1024,
 			PollTimeout:            50 * time.Millisecond,
@@ -676,12 +664,11 @@ func TestMultiChunk_50MiBSingleChunk_Small16KiBRelayFrames_PeakMemory_And_MidChu
 			MTLS:                   mtlsB,
 			FixedTLSRole:           umaispool.TLSRoleHost,
 			Limits:                 oneChunk50Lim,
-			ScopeResolver:          umaispool.SharedSubjectScopeResolver,
 			MaxRelayFrameBytes:     smallFrame,
 			MaxBufferedBytesPerDir: 64 * 1024,
 			PollTimeout:            50 * time.Millisecond,
 			OutboxScanInterval:     100 * time.Millisecond,
-			OnAccepted: func(k umaispool.ScopedKey, _ [32]byte) {
+			OnAccepted: func(k umaispool.MessageKey, _ [32]byte) {
 				select {
 				case acceptedCh <- k:
 				default:
@@ -701,7 +688,7 @@ func TestMultiChunk_50MiBSingleChunk_Small16KiBRelayFrames_PeakMemory_And_MidChu
 
 	// Run 1: Drop browser relay path midway (~22 MiB = ~1,400 small 16 KiB frames) through the 50 MiB chunk!
 	stats1 := runBoundedSmallFrameBridge(t, peerB, "s1", peerA, "s1", 22*1024*1024, nil)
-	if storeB.IsAcceptedScoped(msg50.ScopedKey()) {
+	if storeB.IsAcceptedKey(msg50.MessageKey()) {
 		t.Fatalf("message must not be accepted when single 50 MiB chunk dropped at 22 MiB")
 	}
 
@@ -721,7 +708,7 @@ func TestMultiChunk_50MiBSingleChunk_Small16KiBRelayFrames_PeakMemory_And_MidChu
 	stats2 := runBoundedSmallFrameBridge(t, peerB, "s2", peerA, "s2", 0, doneRun2)
 	stopMem()
 
-	if !storeB.IsAcceptedScoped(msg50.ScopedKey()) {
+	if !storeB.IsAcceptedKey(msg50.MessageKey()) {
 		t.Fatalf("expected 50 MiB message accepted on B after retry")
 	}
 	if out, _ := storeA.ListOutbox(); len(out) != 0 {
@@ -767,7 +754,7 @@ func TestMultiChunk_5GiBTransfer_Vs_64MiBControl_BenchmarkAndMetrics(t *testing.
 
 	runTransferBenchmark := func(label string, prinLen, attLen uint64) (elapsed time.Duration, peakHeap uint64, progIdxBytes int64, chunksSent uint64) {
 		pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
-		src := newSyntheticLargeSource("app-a", "app-b", "bench", prinLen, attLen, privA)
+		src := newSyntheticLargeSource("app-a", "app-b", prinLen, attLen, privA)
 		sink := newStreamingVerifySink(prinLen, attLen)
 		coord := umaispool.NewAttemptCoordinator(umaispool.CoordinatorConfig{Sink: sink})
 
@@ -783,14 +770,12 @@ func TestMultiChunk_5GiBTransfer_Vs_64MiBControl_BenchmarkAndMetrics(t *testing.
 		epSender, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 			LocalIdentity: "app-a",
 			PeerIdentity:  "app-b",
-			AllowedScopes: []string{"bench"},
 			Limits:        lim,
 			Source:        src,
 		})
 		epReceiver, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 			LocalIdentity:        "app-b",
 			PeerIdentity:         "app-a",
-			AllowedScopes:        []string{"bench"},
 			Limits:               lim,
 			Sink:                 sink,
 			Coordinator:          coord,
@@ -1182,7 +1167,7 @@ func sha256OfPrecomputedRange(offset, length uint64) [32]byte {
 	return sum
 }
 
-func newSyntheticLargeSource(sender, receiver, scope string, prinLen, attLen uint64, signingKey ed25519.PrivateKey) *syntheticLargeSource {
+func newSyntheticLargeSource(sender, receiver string, prinLen, attLen uint64, signingKey ed25519.PrivateKey) *syntheticLargeSource {
 	attName := "beyond-32bit-part.bin"
 	mt := "application/octet-stream"
 	prinSHA := sha256OfPrecomputedRange(0, prinLen)
@@ -1191,7 +1176,6 @@ func newSyntheticLargeSource(sender, receiver, scope string, prinLen, attLen uin
 		Version:           1,
 		SenderID:          sender,
 		ReceiverID:        receiver,
-		ExchangeScope:     scope,
 		MessageID:         "88000000-0000-4000-8000-000000005000",
 		TotalContentBytes: prinLen + attLen,
 		Parts: []umaispool.PartDescriptor{
@@ -1211,7 +1195,7 @@ func newSyntheticLargeSource(sender, receiver, scope string, prinLen, attLen uin
 	return &syntheticLargeSource{
 		prinLen: prinLen,
 		offered: umaispool.OfferedMessage{
-			Key:             desc.ScopedKey(),
+			Key:             desc.MessageKey(),
 			Descriptor:      desc,
 			DescriptorBytes: rawDesc,
 			DescriptorRef:   ref,
@@ -1224,21 +1208,16 @@ func (s *syntheticLargeSource) SourceCapabilities() umaispool.SourceCapabilities
 	return umaispool.SourceCapabilities{CanReplayRanges: true}
 }
 
-func (s *syntheticLargeSource) ListEligible(allowedScopes []string, cursor string, _ int, _ int) ([]umaispool.OfferedMessage, string, error) {
+func (s *syntheticLargeSource) ListEligible(cursor string, _ int, _ int) ([]umaispool.OfferedMessage, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.retired || cursor != "" {
 		return nil, "", nil
 	}
-	for _, sc := range allowedScopes {
-		if sc == s.offered.Key.ExchangeScope {
-			return []umaispool.OfferedMessage{s.offered}, "", nil
-		}
-	}
-	return nil, "", nil
+	return []umaispool.OfferedMessage{s.offered}, "", nil
 }
 
-func (s *syntheticLargeSource) StreamRange(key umaispool.ScopedKey, expectedRef [32]byte, offset, length uint64, w io.Writer) error {
+func (s *syntheticLargeSource) StreamRange(key umaispool.MessageKey, expectedRef [32]byte, offset, length uint64, w io.Writer) error {
 	if key != s.offered.Key || expectedRef != s.offered.DescriptorRef {
 		return umaispool.ErrConflictingDuplicate
 	}
@@ -1292,10 +1271,10 @@ func (v *streamingVerifySink) SinkCapabilities() umaispool.SinkCapabilities {
 	return umaispool.SinkCapabilities{RequiresOrderedRanges: false}
 }
 
-func (v *streamingVerifySink) LookupAcceptance(keys []umaispool.ScopedKey) (map[umaispool.ScopedKey]umaispool.LookupResult, error) {
+func (v *streamingVerifySink) LookupAcceptance(keys []umaispool.MessageKey) (map[umaispool.MessageKey]umaispool.LookupResult, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	out := make(map[umaispool.ScopedKey]umaispool.LookupResult, len(keys))
+	out := make(map[umaispool.MessageKey]umaispool.LookupResult, len(keys))
 	for _, k := range keys {
 		rec, ok := v.accepted[k.CanonicalString()]
 		if !ok {
@@ -1410,12 +1389,11 @@ func (a *streamingVerifyAttempt) Commit() (umaispool.CommitResult, error) {
 		return umaispool.CommitResult{}, umaispool.ErrLengthMismatch
 	}
 	now := time.Now().UTC()
-	k := a.desc.ScopedKey()
+	k := a.desc.MessageKey()
 	a.sink.mu.Lock()
 	a.sink.accepted[k.CanonicalString()] = umaispool.AcceptedRecord{
 		SenderID:      k.SenderID,
 		ReceiverID:    k.ReceiverID,
-		ExchangeScope: k.ExchangeScope,
 		MessageID:     k.MessageID,
 		DescriptorRef: hex.EncodeToString(a.descRef[:]),
 		AcceptedAt:    now,

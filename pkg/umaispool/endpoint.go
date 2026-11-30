@@ -8,35 +8,37 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 var (
 	ErrPeerIdentityMismatch = errors.New("peer endpoint identity does not match expected identity")
 	ErrUnsupportedProfile   = errors.New("unsupported UMAI wire version or profile")
-	ErrNoCommonScope        = errors.New("endpoints share no permitted exchange scopes")
 )
 
 // EndpointConfig configures a bilateral UMAI 0.2 endpoint over an authenticated stream.
 type EndpointConfig struct {
 	LocalIdentity         string
-	PeerIdentity          string // Expected peer endpoint identity (mandatory when non-empty)
-	AllowedScopes         []string
-	SessionPrincipal      Principal // Optional local HTTP/application session context passed to AdmissionPolicy
+	PeerIdentity          string    // Expected peer endpoint identity (mandatory when non-empty)
+	HelloAppData          []byte    // Optional 0..256 opaque bytes sent in HELLO; defaults to SessionPrincipal.HelloAppData when nil
+	SessionPrincipal      Principal // Optional local session snapshot passed to OfferPolicy and AdmissionPolicy
 	Limits                TransferLimits
 	Source                MessageSource
 	Sink                  MessageSink
 	Coordinator           *AttemptCoordinator // Optional shared coordinator across connections for resume
-	AdmissionPolicy       AdmissionPolicyFunc
+	OfferPolicy           OfferPolicyFunc     // Optional sender gate before each OFFER (nil = OfferCarry)
+	AdmissionPolicy       AdmissionPolicyFunc // Optional receiver gate before GET (nil = AdmissionCarry)
 	PeerSigningPublicKey  ed25519.PublicKey   // Primary Ed25519 public key for peer object signature verification
 	PeerSigningPublicKeys []ed25519.PublicKey // Optional additional peer Ed25519 public keys for zero-downtime key rotation
 	VerifyObjectSignature func(desc Descriptor, canonicalDescBytes []byte, sigHex string) error
 	OfferPageMaxCount     int
 	OfferPageMaxBytes     int
 	OnRefusal             func(RefusalEvent)
-	OnAccepted            func(ScopedKey, [32]byte)
-	OnRetired             func(ScopedKey, [32]byte)
+	OnAccepted            func(MessageKey, [32]byte)
+	OnRetired             func(MessageKey, [32]byte)
 }
 
 func (c EndpointConfig) allPeerSigningPublicKeys() []ed25519.PublicKey {
@@ -54,20 +56,20 @@ func (c EndpointConfig) allPeerSigningPublicKeys() []ed25519.PublicKey {
 
 // SessionStats summarizes frames and outcomes observed by one Endpoint during a session.
 type SessionStats struct {
-	PeerIdentity    string
-	AgreedScopes    []string
-	Accepted        []ScopedKey
-	Retired         []ScopedKey
-	Refusals        []RefusalEvent // Refusals received from peer for our offered messages
-	SentRefusals    []RefusalEvent // Refusals we sent to peer before or during attempts
-	GetFramesSent   uint64
-	PutFramesSent   uint64
-	ChunkFramesSent uint64
-	ChunkBytesSent  uint64
+	PeerIdentity     string
+	PeerHelloAppData []byte
+	Accepted         []MessageKey
+	Retired          []MessageKey
+	Refusals         []RefusalEvent // Refusals received from peer for our offered messages
+	SentRefusals     []RefusalEvent // Refusals we sent to peer before or during attempts
+	GetFramesSent    uint64
+	PutFramesSent    uint64
+	ChunkFramesSent  uint64
+	ChunkBytesSent   uint64
 }
 
-// Endpoint executes the UMAI 0.2 inner wire state machine (HELLO, paged OFFER, batched scoped
-// acceptance lookup, pre-body admission/REFUSE, streamed PUT/CHUNK, atomic Commit -> ACK, and Retire).
+// Endpoint executes the UMAI 0.2 inner wire state machine (HELLO, paged OFFER with sender/receiver gates,
+// batched acceptance lookup, pre-body admission/REFUSE, streamed PUT/CHUNK, atomic Commit -> ACK, and Retire).
 type Endpoint struct {
 	cfg         EndpointConfig
 	coord       *AttemptCoordinator
@@ -87,24 +89,19 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 			return nil, ErrInvalidIdentity
 		}
 	}
-	if len(cfg.AllowedScopes) == 0 {
-		return nil, fmt.Errorf("%w: AllowedScopes must contain at least one explicit scope (or %q for blind-courier mode)", ErrInvalidScope, BlindCourierScope)
+	if err := ValidateAppData(cfg.SessionPrincipal.HelloAppData); err != nil {
+		return nil, err
 	}
-	if len(cfg.AllowedScopes) > MaxScopesPerHello {
-		return nil, fmt.Errorf("%w: too many scopes", ErrInvalidScope)
+	helloData := cfg.HelloAppData
+	if helloData == nil {
+		helloData = cfg.SessionPrincipal.HelloAppData
 	}
-	seenScopes := make(map[string]struct{}, len(cfg.AllowedScopes))
-	dedupScopes := make([]string, 0, len(cfg.AllowedScopes))
-	for _, sc := range cfg.AllowedScopes {
-		if err := ValidateExchangeScope(sc); err != nil {
-			return nil, err
-		}
-		if _, dup := seenScopes[sc]; !dup {
-			seenScopes[sc] = struct{}{}
-			dedupScopes = append(dedupScopes, sc)
-		}
+	if err := ValidateAppData(helloData); err != nil {
+		return nil, err
 	}
-	cfg.AllowedScopes = dedupScopes
+	cfg.HelloAppData = cloneAppData(helloData)
+	cfg.SessionPrincipal.HelloAppData = cloneAppData(cfg.SessionPrincipal.HelloAppData)
+
 	cfg.Limits = cfg.Limits.Normalize()
 	if cfg.OfferPageMaxCount <= 0 || cfg.OfferPageMaxCount > MaxOfferPageCount {
 		cfg.OfferPageMaxCount = MaxOfferPageCount
@@ -134,61 +131,67 @@ type refusedAttemptDrain struct {
 	grantedChunks map[uint64]bool
 }
 
+type senderDeferral struct {
+	skipRestOfSession bool      // true for OfferNotThisSession, RetryNever, and RetryOtherSession
+	retryAt           time.Time // non-zero when waiting until retryAt before consulting OfferPolicy again
+}
+
 type endpointSession struct {
-	ep             *Endpoint
-	coordSessID    uint64
-	ctx            context.Context
-	conn           io.ReadWriteCloser
-	writeMu        sync.Mutex
-	stateMu        sync.Mutex
-	sendCh         chan sendTask
-	doneCheckCh    chan struct{}
-	peerHello      HelloFrame
-	peerLimits     TransferLimits
-	agreedScopes   []string
-	scopeSet       map[string]struct{}
-
-	// Outgoing tracking
-	liveMode        bool
-	sentFinalOffer  bool
-	nextLocalPage   uint64
-	offeredByRef    map[[32]byte]OfferedMessage
-	pendingOutcomes map[string][32]byte // canonKey -> DescriptorRef awaiting ACK or REFUSE
-	settledRefusals map[[32]byte]RetryClass
-	inFlightFulfill int
-
-	// Incoming tracking
+	ep                 *Endpoint
+	coordSessID        uint64
+	ctx                context.Context
+	conn               io.ReadWriteCloser
+	writeMu            sync.Mutex
+	stateMu            sync.Mutex
+	sendCh             chan sendTask
+	doneCheckCh        chan struct{}
+	retryTimerWakeCh   chan struct{}
+	peerHello          HelloFrame
+	peerLimits         TransferLimits
+	liveMode           bool
+	sentFinalOffer     bool
 	peerSentFinalOffer bool
 	nextPeerOfferPage  uint64
+	inFlightFulfill    int
+	offeredByRef       map[[32]byte]OfferedMessage
+	pendingOutcomes    map[string][32]byte
+	deferrals          map[[32]byte]senderDeferral
 	incomingAttempts   map[[16]byte]*managedAttempt
 	watchingAttempts   map[[16]byte]bool
 	refusedAttempts    map[[16]byte]*refusedAttemptDrain
-
-	// Session metrics
-	stats           SessionStats
-	getSentAtomic   atomic.Uint64
-	putSentAtomic   atomic.Uint64
-	chunkSentAtomic atomic.Uint64
-	bytesSentAtomic atomic.Uint64
+	stats              SessionStats
+	getSentAtomic      atomic.Uint64
+	putSentAtomic      atomic.Uint64
+	chunkSentAtomic    atomic.Uint64
+	bytesSentAtomic    atomic.Uint64
 }
 
-// SyncPair runs a complete bilateral synchronization session between epA and epB over an in-memory
-// synchronous pipe (useful for deterministic endpoint contract tests and local harness checks).
+// RunSyncSession executes a single bounded bilateral exchange session over conn and returns when quiescent.
+func (e *Endpoint) RunSyncSession(ctx context.Context, conn io.ReadWriteCloser) (SessionStats, error) {
+	return e.runSession(ctx, conn, false, nil)
+}
+
+// RunLiveSession executes a persistent bilateral relay session over conn, emitting initial OFFER pages
+// after HELLO, waking on wakeCh for newly published outbox items, and arming a single per-session timer
+// for timed RetryAfter deferrals.
+func (e *Endpoint) RunLiveSession(ctx context.Context, conn io.ReadWriteCloser, wakeCh <-chan struct{}) (SessionStats, error) {
+	return e.runSession(ctx, conn, true, wakeCh)
+}
+
+// SyncPair runs two Endpoints concurrently over an in-memory bidirectional byte pipe (convenience helper for tests).
 func SyncPair(ctx context.Context, epA, epB *Endpoint) (SessionStats, SessionStats, error) {
-	cA, cB := netPipeCloser()
+	connA, connB := netPipeCloser()
 	var statsA, statsB SessionStats
 	var errA, errB error
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		defer cA.Close()
-		statsA, errA = epA.RunSyncSession(ctx, cA)
+		statsA, errA = epA.RunSyncSession(ctx, connA)
 	}()
 	go func() {
 		defer wg.Done()
-		defer cB.Close()
-		statsB, errB = epB.RunSyncSession(ctx, cB)
+		statsB, errB = epB.RunSyncSession(ctx, connB)
 	}()
 	wg.Wait()
 	if errA != nil {
@@ -197,39 +200,26 @@ func SyncPair(ctx context.Context, epA, epB *Endpoint) (SessionStats, SessionSta
 	return statsA, statsB, errB
 }
 
-// RunSyncSession executes a full bilateral synchronization wave on conn:
-// exchanges HELLO, scans and pages all eligible Source descriptors, processes all peer OFFERs,
-// fulfills admitted GETs with streamed PUT/CHUNKs, commits incoming attempts, reconciles ACKs/REFUSEs,
-// and returns once both directions have settled all offered descriptors (aborting any unfinished attempts on error).
-func (ep *Endpoint) RunSyncSession(ctx context.Context, conn io.ReadWriteCloser) (SessionStats, error) {
-	return ep.runSessionInternal(ctx, conn, false, nil, nil)
-}
-
-// RunLiveSession runs a persistent bidirectional UMAI 0.2 session on conn (such as an inner mTLS 1.3
-// relay stream). It performs an initial OFFER scan after HELLO, stays open across idle periods, and
-// emits new OFFER waves whenever signaled on wakeCh until ctx cancels or conn closes.
-func (ep *Endpoint) RunLiveSession(ctx context.Context, conn io.ReadWriteCloser, wakeCh <-chan struct{}, onHello func(agreedScopes []string)) (SessionStats, error) {
-	return ep.runSessionInternal(ctx, conn, true, wakeCh, onHello)
-}
-
-func (ep *Endpoint) runSessionInternal(ctx context.Context, conn io.ReadWriteCloser, liveMode bool, wakeCh <-chan struct{}, onHello func(agreedScopes []string)) (SessionStats, error) {
+func (e *Endpoint) runSession(ctx context.Context, conn io.ReadWriteCloser, liveMode bool, wakeCh <-chan struct{}) (SessionStats, error) {
 	var coordSessID uint64
-	if ep.coord != nil {
-		coordSessID = ep.coord.AllocateSessionID()
-		ep.coord.RegisterSessionCloser(coordSessID, func() { _ = conn.Close() })
-		defer ep.coord.UnregisterSession(coordSessID)
+	if e.coord != nil {
+		coordSessID = e.coord.AllocateSessionID()
+		e.coord.RegisterSessionCloser(coordSessID, func() { _ = conn.Close() })
+		defer e.coord.UnregisterSession(coordSessID)
 	}
+
 	sess := &endpointSession{
-		ep:               ep,
+		ep:               e,
 		coordSessID:      coordSessID,
 		ctx:              ctx,
 		conn:             conn,
-		liveMode:         liveMode,
 		sendCh:           make(chan sendTask, 256),
 		doneCheckCh:      make(chan struct{}, 1),
+		retryTimerWakeCh: make(chan struct{}, 1),
+		liveMode:         liveMode,
 		offeredByRef:     make(map[[32]byte]OfferedMessage),
 		pendingOutcomes:  make(map[string][32]byte),
-		settledRefusals:  make(map[[32]byte]RetryClass),
+		deferrals:        make(map[[32]byte]senderDeferral),
 		incomingAttempts: make(map[[16]byte]*managedAttempt),
 		watchingAttempts: make(map[[16]byte]bool),
 		refusedAttempts:  make(map[[16]byte]*refusedAttemptDrain),
@@ -239,12 +229,6 @@ func (ep *Endpoint) runSessionInternal(ctx context.Context, conn io.ReadWriteClo
 	if err := sess.exchangeHello(); err != nil {
 		_ = conn.Close()
 		return sess.snapshotStats(), err
-	}
-	if onHello != nil {
-		sess.stateMu.Lock()
-		agreedCopy := append([]string(nil), sess.agreedScopes...)
-		sess.stateMu.Unlock()
-		onHello(agreedCopy)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -269,11 +253,41 @@ func (ep *Endpoint) runSessionInternal(ctx context.Context, conn io.ReadWriteClo
 			offerErrCh <- err
 			return
 		}
-		if wakeCh == nil {
-			offerErrCh <- nil
-			return
+
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		stopTimer := func() {
+			if timer != nil {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			}
+			timerCh = nil
 		}
+		defer stopTimer()
+
 		for {
+			stopTimer()
+			if dl := sess.earliestRetryDeadline(); !dl.IsZero() {
+				wait := time.Until(dl)
+				if wait <= 0 {
+					if err := sess.emitAllOfferPages(runCtx); err != nil {
+						offerErrCh <- err
+						return
+					}
+					continue
+				}
+				if timer == nil {
+					timer = time.NewTimer(wait)
+				} else {
+					timer.Reset(wait)
+				}
+				timerCh = timer.C
+			}
+
 			select {
 			case <-runCtx.Done():
 				offerErrCh <- nil
@@ -283,6 +297,14 @@ func (ep *Endpoint) runSessionInternal(ctx context.Context, conn io.ReadWriteClo
 					offerErrCh <- nil
 					return
 				}
+				if err := sess.emitAllOfferPages(runCtx); err != nil {
+					offerErrCh <- err
+					return
+				}
+			case <-sess.retryTimerWakeCh:
+				// Re-arm timer to earliestRetryDeadline() at top of loop without polling outbox early.
+			case <-timerCh:
+				timerCh = nil
 				if err := sess.emitAllOfferPages(runCtx); err != nil {
 					offerErrCh <- err
 					return
@@ -359,6 +381,39 @@ func (s *endpointSession) notifyProgress() {
 	}
 }
 
+func (s *endpointSession) notifyRetryTimer() {
+	select {
+	case s.retryTimerWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *endpointSession) earliestRetryDeadline() time.Time {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	var earliest time.Time
+	for _, d := range s.deferrals {
+		if !d.skipRestOfSession && !d.retryAt.IsZero() {
+			if earliest.IsZero() || d.retryAt.Before(earliest) {
+				earliest = d.retryAt
+			}
+		}
+	}
+	return earliest
+}
+
+const maxDeferralsPerSession = 4096
+
+func (s *endpointSession) recordDeferralLocked(ref [32]byte, def senderDeferral) {
+	if _, exists := s.deferrals[ref]; !exists && len(s.deferrals) >= maxDeferralsPerSession {
+		for k := range s.deferrals {
+			delete(s.deferrals, k)
+			break
+		}
+	}
+	s.deferrals[ref] = def
+}
+
 func (s *endpointSession) isQuiescent(peerEOF bool) bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
@@ -396,16 +451,16 @@ func (s *endpointSession) snapshotStats() SessionStats {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	out := SessionStats{
-		PeerIdentity:    s.stats.PeerIdentity,
-		AgreedScopes:    append([]string(nil), s.stats.AgreedScopes...),
-		Accepted:        append([]ScopedKey(nil), s.stats.Accepted...),
-		Retired:         append([]ScopedKey(nil), s.stats.Retired...),
-		Refusals:        append([]RefusalEvent(nil), s.stats.Refusals...),
-		SentRefusals:    append([]RefusalEvent(nil), s.stats.SentRefusals...),
-		GetFramesSent:   s.getSentAtomic.Load(),
-		PutFramesSent:   s.putSentAtomic.Load(),
-		ChunkFramesSent: s.chunkSentAtomic.Load(),
-		ChunkBytesSent:  s.bytesSentAtomic.Load(),
+		PeerIdentity:     s.stats.PeerIdentity,
+		PeerHelloAppData: cloneAppData(s.stats.PeerHelloAppData),
+		Accepted:         append([]MessageKey(nil), s.stats.Accepted...),
+		Retired:          append([]MessageKey(nil), s.stats.Retired...),
+		Refusals:         append([]RefusalEvent(nil), s.stats.Refusals...),
+		SentRefusals:     append([]RefusalEvent(nil), s.stats.SentRefusals...),
+		GetFramesSent:    s.getSentAtomic.Load(),
+		PutFramesSent:    s.putSentAtomic.Load(),
+		ChunkFramesSent:  s.chunkSentAtomic.Load(),
+		ChunkBytesSent:   s.bytesSentAtomic.Load(),
 	}
 	return out
 }
@@ -416,7 +471,7 @@ func (s *endpointSession) exchangeHello() error {
 		WireVersion:         BrowserWireVersionV2,
 		ProfileID:           ProfileUMAIMTLS1,
 		EndpointID:          s.ep.cfg.LocalIdentity,
-		Scopes:              s.ep.cfg.AllowedScopes,
+		AppData:             s.ep.cfg.HelloAppData,
 		MaxMessageBytes:     lim.MaxMessageBytes,
 		MaxChunkBytes:       lim.MaxChunkBytes,
 		MaxChunksPerMessage: lim.MaxChunksPerMessage,
@@ -463,55 +518,6 @@ func (s *endpointSession) exchangeHello() error {
 		}
 	}
 
-	localScopeSet := make(map[string]struct{}, len(s.ep.cfg.AllowedScopes))
-	for _, sc := range s.ep.cfg.AllowedScopes {
-		localScopeSet[sc] = struct{}{}
-	}
-	peerScopeSet := make(map[string]struct{}, len(peerHello.Scopes))
-	for _, sc := range peerHello.Scopes {
-		peerScopeSet[sc] = struct{}{}
-	}
-	_, localWild := localScopeSet[BlindCourierScope]
-	_, peerWild := peerScopeSet[BlindCourierScope]
-
-	var agreed []string
-	agreedSet := make(map[string]struct{})
-	switch {
-	case localWild && peerWild:
-		agreed = []string{BlindCourierScope}
-		agreedSet[BlindCourierScope] = struct{}{}
-	case localWild:
-		for _, sc := range peerHello.Scopes {
-			if sc == BlindCourierScope {
-				continue
-			}
-			if _, dup := agreedSet[sc]; !dup {
-				agreed = append(agreed, sc)
-				agreedSet[sc] = struct{}{}
-			}
-		}
-	case peerWild:
-		for _, sc := range s.ep.cfg.AllowedScopes {
-			if sc == BlindCourierScope {
-				continue
-			}
-			if _, dup := agreedSet[sc]; !dup {
-				agreed = append(agreed, sc)
-				agreedSet[sc] = struct{}{}
-			}
-		}
-	default:
-		for _, sc := range s.ep.cfg.AllowedScopes {
-			if _, ok := peerScopeSet[sc]; ok {
-				agreed = append(agreed, sc)
-				agreedSet[sc] = struct{}{}
-			}
-		}
-	}
-	if len(agreed) == 0 {
-		return ErrNoCommonScope
-	}
-
 	s.stateMu.Lock()
 	s.peerHello = peerHello
 	s.peerLimits = TransferLimits{
@@ -520,23 +526,25 @@ func (s *endpointSession) exchangeHello() error {
 		MaxChunksPerMessage: peerHello.MaxChunksPerMessage,
 		MaxInFlightChunks:   peerHello.MaxInFlightChunks,
 	}
-	s.agreedScopes = agreed
-	s.scopeSet = agreedSet
 	s.stats.PeerIdentity = peerHello.EndpointID
-	s.stats.AgreedScopes = append([]string(nil), agreed...)
+	s.stats.PeerHelloAppData = cloneAppData(peerHello.AppData)
 	s.stateMu.Unlock()
 	return nil
 }
 
 func (s *endpointSession) emitAllOfferPages(ctx context.Context) error {
 	if s.ep.cfg.Source == nil {
-		raw, err := EncodeOfferFrame(OfferFrame{PageIndex: 0, HasMore: false, Descriptors: nil})
+		s.stateMu.Lock()
+		alreadySent := s.sentFinalOffer
+		s.sentFinalOffer = true
+		s.stateMu.Unlock()
+		if alreadySent {
+			return nil
+		}
+		raw, err := EncodeOfferFrame(OfferFrame{PageIndex: 0, HasMore: false})
 		if err != nil {
 			return err
 		}
-		s.stateMu.Lock()
-		s.sentFinalOffer = true
-		s.stateMu.Unlock()
 		if err := s.enqueueRaw(ctx, raw); err != nil {
 			return err
 		}
@@ -545,8 +553,8 @@ func (s *endpointSession) emitAllOfferPages(ctx context.Context) error {
 	}
 
 	s.stateMu.Lock()
-	scopes := append([]string(nil), s.agreedScopes...)
 	peerID := s.peerHello.EndpointID
+	peerHelloAppData := cloneAppData(s.peerHello.AppData)
 	s.stateMu.Unlock()
 
 	cursor := ""
@@ -589,7 +597,7 @@ func (s *endpointSession) emitAllOfferPages(ctx context.Context) error {
 	maxBytes := s.ep.cfg.OfferPageMaxBytes
 
 	for {
-		fetched, nextCursor, err := s.ep.cfg.Source.ListEligible(scopes, cursor, maxCnt, maxBytes)
+		fetched, nextCursor, err := s.ep.cfg.Source.ListEligible(cursor, maxCnt, maxBytes)
 		if err != nil {
 			return err
 		}
@@ -597,17 +605,69 @@ func (s *endpointSession) emitAllOfferPages(ctx context.Context) error {
 			if item.Descriptor.SenderID != s.ep.cfg.LocalIdentity || item.Descriptor.ReceiverID != peerID {
 				continue
 			}
-			if s.liveMode {
-				s.stateMu.Lock()
-				_, alreadyInFlight := s.pendingOutcomes[item.Key.CanonicalString()]
-				_, wasRefused := s.settledRefusals[item.DescriptorRef]
-				s.stateMu.Unlock()
-				// Do not spam a refused descriptor again within the SAME live session (whether RetryNever
-				// or temporary RetryAfterBackoff); a fresh or different session may offer RetryAfterBackoff again.
-				if alreadyInFlight || wasRefused {
+
+			s.stateMu.Lock()
+			_, alreadyInFlight := s.pendingOutcomes[item.Key.CanonicalString()]
+			skipForDeferral := false
+			if !alreadyInFlight {
+				if def, hasDef := s.deferrals[item.DescriptorRef]; hasDef {
+					if def.skipRestOfSession {
+						skipForDeferral = true
+					} else if !def.retryAt.IsZero() {
+						if time.Now().Before(def.retryAt) {
+							skipForDeferral = true
+						} else {
+							// Deadline passed: clear deferral and consult OfferPolicy afresh below.
+							delete(s.deferrals, item.DescriptorRef)
+						}
+					}
+				}
+			}
+			s.stateMu.Unlock()
+			if alreadyInFlight || skipForDeferral {
+				continue
+			}
+
+			if s.ep.cfg.OfferPolicy != nil {
+				dec := s.ep.cfg.OfferPolicy(
+					s.ep.cfg.SessionPrincipal,
+					cloneAppData(peerHelloAppData),
+					OfferFacts{
+						Key:        item.Key,
+						Ref:        item.DescriptorRef,
+						TotalBytes: item.Descriptor.TotalContentBytes,
+						Parts:      len(item.Descriptor.Parts),
+					},
+					cloneAppData(item.Descriptor.AppData),
+				)
+				switch dec.kind {
+				case offerKindCarry:
+					// Proceed to offer.
+				case offerKindNotThisSession:
+					if s.liveMode {
+						s.stateMu.Lock()
+						s.recordDeferralLocked(item.DescriptorRef, senderDeferral{skipRestOfSession: true})
+						s.stateMu.Unlock()
+					}
+					continue
+				case offerKindRetryAfter:
+					if s.liveMode {
+						s.stateMu.Lock()
+						s.recordDeferralLocked(item.DescriptorRef, senderDeferral{retryAt: time.Now().Add(dec.retryAfter)})
+						s.stateMu.Unlock()
+					}
+					continue
+				default:
+					log.Printf("umaispool: unexpected OfferDecision kind %d; treating as NotThisSession", dec.kind)
+					if s.liveMode {
+						s.stateMu.Lock()
+						s.recordDeferralLocked(item.DescriptorRef, senderDeferral{skipRestOfSession: true})
+						s.stateMu.Unlock()
+					}
 					continue
 				}
 			}
+
 			cost := len(item.DescriptorBytes) + 5
 			if len(pendingBatch) >= maxCnt || (len(pendingBatch) > 0 && pendingBatchBytes+cost > maxBytes) {
 				if err := flushPage(pendingBatch, true); err != nil {
@@ -886,6 +946,7 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 	}
 	s.nextPeerOfferPage++
 	peerID := s.peerHello.EndpointID
+	peerHelloAppData := cloneAppData(s.peerHello.AppData)
 	peerLim := s.peerLimits
 	s.stateMu.Unlock()
 
@@ -893,11 +954,11 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 		desc Descriptor
 		raw  []byte
 		ref  [32]byte
-		key  ScopedKey
+		key  MessageKey
 	}
 
 	parsed := make([]parsedOffer, 0, len(f.Descriptors))
-	keys := make([]ScopedKey, 0, len(f.Descriptors))
+	keys := make([]MessageKey, 0, len(f.Descriptors))
 
 	for _, rawDesc := range f.Descriptors {
 		desc, err := DecodeDescriptor(rawDesc)
@@ -908,18 +969,9 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 			return fmt.Errorf("%w: offered descriptor sender/receiver (%s -> %s) violates authenticated channel (%s -> %s)",
 				ErrWireProtocol, desc.SenderID, desc.ReceiverID, peerID, s.ep.cfg.LocalIdentity)
 		}
-		s.stateMu.Lock()
-		_, scopeOK := s.scopeSet[desc.ExchangeScope]
-		if !scopeOK {
-			_, scopeOK = s.scopeSet[BlindCourierScope]
-		}
-		s.stateMu.Unlock()
-		if !scopeOK {
-			return fmt.Errorf("%w: offered descriptor scope %q outside agreed scopes", ErrWireProtocol, desc.ExchangeScope)
-		}
 
 		ref := computeDescriptorRefUnchecked(rawDesc)
-		k := desc.ScopedKey()
+		k := desc.MessageKey()
 		parsed = append(parsed, parsedOffer{desc: desc, raw: rawDesc, ref: ref, key: k})
 		keys = append(keys, k)
 	}
@@ -944,20 +996,21 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 		return nil
 	}
 
-	// Batched scoped acceptance lookup across all offered descriptors on this page.
-	var lookupMap map[ScopedKey]LookupResult
+	// Batched acceptance lookup across all offered descriptors on this page.
+	var lookupMap map[MessageKey]LookupResult
 	if len(keys) > 0 {
 		var err error
 		lookupMap, err = s.ep.cfg.Sink.LookupAcceptance(keys)
 		if err != nil {
 			outCode := ClassifyOutcome(err)
-			retry := DefaultRetryClass(outCode)
+			retry, retrySecs := DefaultRefusalRetry(outCode)
 			for _, po := range parsed {
 				if rErr := s.sendRefuse(ctx, RefuseFrame{
-					Key:           po.key,
-					DescriptorRef: po.ref,
-					Outcome:       outCode,
-					Retry:         retry,
+					Key:               po.key,
+					DescriptorRef:     po.ref,
+					Outcome:           outCode,
+					Retry:             retry,
+					RetryAfterSeconds: retrySecs,
 				}); rErr != nil {
 					return rErr
 				}
@@ -1006,34 +1059,73 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 			continue
 		}
 
-		// Pre-body application admission policy check (supports temporary RetryAfterBackoff deferral!).
-		var appCeiling uint64
+		// Pre-body receiver carriage gate (keeps zero receiver timer state).
 		if s.ep.cfg.AdmissionPolicy != nil {
-			dec := s.ep.cfg.AdmissionPolicy(s.ep.cfg.SessionPrincipal, po.desc, po.ref)
-			if !dec.Admit {
-				code := dec.Outcome
+			dec := s.ep.cfg.AdmissionPolicy(
+				s.ep.cfg.SessionPrincipal,
+				cloneAppData(peerHelloAppData),
+				OfferFacts{
+					Key:        po.key,
+					Ref:        po.ref,
+					TotalBytes: po.desc.TotalContentBytes,
+					Parts:      len(po.desc.Parts),
+				},
+				cloneAppData(po.desc.AppData),
+			)
+			switch dec.kind {
+			case admissionKindCarry:
+				// Proceed to limit and attempt checks.
+			case admissionKindNotThisSession:
+				if err := s.sendRefuse(ctx, RefuseFrame{
+					Key:           po.key,
+					DescriptorRef: po.ref,
+					Outcome:       OutcomePolicyRefused,
+					Retry:         RetryOtherSession,
+				}); err != nil {
+					return err
+				}
+				continue
+			case admissionKindRetryAfter:
+				secs := durationToWireRetrySeconds(dec.retryAfter)
+				if err := s.sendRefuse(ctx, RefuseFrame{
+					Key:               po.key,
+					DescriptorRef:     po.ref,
+					Outcome:           OutcomePolicyRefused,
+					Retry:             RetryAfter,
+					RetryAfterSeconds: &secs,
+				}); err != nil {
+					return err
+				}
+				continue
+			case admissionKindRefuse:
+				code := dec.outcome
 				if code == OutcomeOK {
 					code = OutcomePolicyRefused
-				}
-				retry := dec.Retry
-				if retry == 0 {
-					retry = DefaultRetryClass(code)
 				}
 				if err := s.sendRefuse(ctx, RefuseFrame{
 					Key:           po.key,
 					DescriptorRef: po.ref,
 					Outcome:       code,
-					Retry:         retry,
+					Retry:         RetryNever,
+				}); err != nil {
+					return err
+				}
+				continue
+			default:
+				if err := s.sendRefuse(ctx, RefuseFrame{
+					Key:           po.key,
+					DescriptorRef: po.ref,
+					Outcome:       OutcomePolicyRefused,
+					Retry:         RetryOtherSession,
 				}); err != nil {
 					return err
 				}
 				continue
 			}
-			appCeiling = dec.MaxMessageBytes
 		}
 
 		// Pre-body transfer limit admission check (max_message_bytes, max_chunk_bytes, max_chunks_per_message).
-		adm := AdmitTransfer(po.desc.TotalContentBytes, peerLim, s.ep.cfg.Limits, appCeiling)
+		adm := AdmitTransfer(po.desc.TotalContentBytes, peerLim, s.ep.cfg.Limits, 0)
 		if !adm.Admitted {
 			if err := s.sendRefuse(ctx, RefuseFrame{
 				Key:            po.key,
@@ -1088,6 +1180,7 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 		)
 		if beginErr != nil {
 			code := ClassifyOutcome(beginErr)
+			retry, retrySecs := DefaultRefusalRetry(code)
 			var limName string
 			var permVal *uint64
 			if errors.Is(beginErr, ErrFileTooLarge) {
@@ -1098,12 +1191,13 @@ func (s *endpointSession) handleOffer(ctx context.Context, f OfferFrame) error {
 				}
 			}
 			if err := s.sendRefuse(ctx, RefuseFrame{
-				Key:            po.key,
-				DescriptorRef:  po.ref,
-				Outcome:        code,
-				Retry:          DefaultRetryClass(code),
-				LimitName:      limName,
-				PermittedValue: permVal,
+				Key:               po.key,
+				DescriptorRef:     po.ref,
+				Outcome:           code,
+				Retry:             retry,
+				RetryAfterSeconds: retrySecs,
+				LimitName:         limName,
+				PermittedValue:    permVal,
 			}); err != nil {
 				return err
 			}
@@ -1188,13 +1282,15 @@ func (s *endpointSession) watchSharedAttemptCompletion(ctx context.Context, ma *
 				if commitErr == nil {
 					code = OutcomeAttemptExpired
 				}
+				retry, retrySecs := DefaultRefusalRetry(code)
 				attCopy := ma.attemptID
 				_ = s.sendRefuse(ctx, RefuseFrame{
-					Key:           ma.key,
-					DescriptorRef: ma.descRef,
-					AttemptID:     &attCopy,
-					Outcome:       code,
-					Retry:         DefaultRetryClass(code),
+					Key:               ma.key,
+					DescriptorRef:     ma.descRef,
+					AttemptID:         &attCopy,
+					Outcome:           code,
+					Retry:             retry,
+					RetryAfterSeconds: retrySecs,
 				})
 			}
 			s.notifyProgress()
@@ -1207,14 +1303,20 @@ func (s *endpointSession) sendRefuse(ctx context.Context, rf RefuseFrame) error 
 	if err != nil {
 		return err
 	}
+	var secsCopy *uint64
+	if rf.RetryAfterSeconds != nil {
+		v := *rf.RetryAfterSeconds
+		secsCopy = &v
+	}
 	ev := RefusalEvent{
-		Key:            rf.Key,
-		DescriptorRef:  rf.DescriptorRef,
-		AttemptID:      rf.AttemptID,
-		Outcome:        rf.Outcome,
-		Retry:          rf.Retry,
-		LimitName:      rf.LimitName,
-		PermittedValue: rf.PermittedValue,
+		Key:               rf.Key,
+		DescriptorRef:     rf.DescriptorRef,
+		AttemptID:         rf.AttemptID,
+		Outcome:           rf.Outcome,
+		Retry:             rf.Retry,
+		RetryAfterSeconds: secsCopy,
+		LimitName:         rf.LimitName,
+		PermittedValue:    rf.PermittedValue,
 	}
 	s.stateMu.Lock()
 	s.stats.SentRefusals = append(s.stats.SentRefusals, ev)
@@ -1256,13 +1358,15 @@ func (s *endpointSession) handlePut(ctx context.Context, f PutFrame) error {
 		s.stateMu.Unlock()
 		s.ep.coord.AbortAttempt(ma, err)
 		code := ClassifyOutcome(err)
+		retry, retrySecs := DefaultRefusalRetry(code)
 		attCopy := f.AttemptID
 		rErr := s.sendRefuse(ctx, RefuseFrame{
-			Key:           ma.key,
-			DescriptorRef: ma.descRef,
-			AttemptID:     &attCopy,
-			Outcome:       code,
-			Retry:         DefaultRetryClass(code),
+			Key:               ma.key,
+			DescriptorRef:     ma.descRef,
+			AttemptID:         &attCopy,
+			Outcome:           code,
+			Retry:             retry,
+			RetryAfterSeconds: retrySecs,
 		})
 		s.notifyProgress()
 		return rErr
@@ -1401,7 +1505,7 @@ func (s *endpointSession) handleChunk(ctx context.Context, ch ChunkHeader) error
 			}
 			s.stateMu.Unlock()
 			if !granted {
-				return fmt.Errorf("%w: received ungranted CHUNK %d for refused attemptID", ErrWireProtocol, ch.ChunkIndex)
+				return fmt.Errorf("%w: ungranted CHUNK %d on refused attempt", ErrWireProtocol, ch.ChunkIndex)
 			}
 			if _, dErr := io.CopyN(io.Discard, s.conn, int64(expectedLen)); dErr != nil {
 				if errors.Is(dErr, io.EOF) {
@@ -1414,19 +1518,11 @@ func (s *endpointSession) handleChunk(ctx context.Context, ch ChunkHeader) error
 		}
 		return fmt.Errorf("%w: received CHUNK for unadmitted attemptID", ErrWireProtocol)
 	}
+
 	ma, ok := s.ep.coord.LookupByAttemptID(ch.AttemptID)
 	if !ok || ma != tracked || !s.ep.coord.IsSessionOwner(ma, s.coordSessID) {
-		return fmt.Errorf("%w: received CHUNK for unknown or unowned attemptID", ErrWireProtocol)
-	}
-	if ch.DescriptorRef != ma.descRef {
-		return fmt.Errorf("%w: CHUNK descriptorRef mismatch", ErrWireProtocol)
-	}
-	_, expectedLen, err := ExpectedChunkRange(ma.desc.TotalContentBytes, ma.chunkSize, ch.ChunkIndex)
-	if err != nil {
-		return err
-	}
-	if ch.ChunkByteLen != expectedLen {
-		return fmt.Errorf("%w: CHUNK %d declared %d bytes, expected %d", ErrWireProtocol, ch.ChunkIndex, ch.ChunkByteLen, expectedLen)
+		// Session ownership was lost or attempt was aborted; close stream before touching SinkAttempt!
+		return fmt.Errorf("%w: received CHUNK for unknown, expired, or unowned attemptID", ErrWireProtocol)
 	}
 
 	s.stateMu.Lock()
@@ -1437,38 +1533,38 @@ func (s *endpointSession) handleChunk(ctx context.Context, ch ChunkHeader) error
 		effWindow = 1
 	}
 
-	nextGrant, shouldCommit, alreadyCommitted, writeErr := s.ep.coord.WriteAndAdvanceChunk(ma, s.coordSessID, ch, s.conn, effWindow)
+	nextGrant, shouldCommit, alreadyCommitted, writeErr := s.ep.coord.WriteAndAdvanceChunk(
+		ma,
+		s.coordSessID,
+		ch,
+		s.conn,
+		effWindow,
+	)
 	if writeErr != nil {
-		if errors.Is(writeErr, io.EOF) || errors.Is(writeErr, io.ErrUnexpectedEOF) || errors.Is(writeErr, io.ErrClosedPipe) || errors.Is(writeErr, ErrRelayClosed) {
-			// Transport dropped mid-chunk: return immediately so cleanupAttemptsOnExit releases only leases
-			// and preserves already-verified chunks for single-chunk retry on a replacement connection!
+		if errors.Is(writeErr, ErrWireProtocol) || errors.Is(writeErr, io.ErrUnexpectedEOF) {
 			return writeErr
 		}
-		if errors.Is(writeErr, ErrWireProtocol) {
-			return writeErr
+		if errors.Is(writeErr, ErrRelayClosed) {
+			s.stateMu.Lock()
+			delete(s.incomingAttempts, ch.AttemptID)
+			s.stateMu.Unlock()
+			s.notifyProgress()
+			return nil
 		}
-		grants := s.ep.coord.SnapshotOwnerGrants(ma, s.coordSessID)
-		delete(grants, ch.ChunkIndex)
 		s.stateMu.Lock()
 		delete(s.incomingAttempts, ch.AttemptID)
-		if len(grants) > 0 {
-			s.refusedAttempts[ch.AttemptID] = &refusedAttemptDrain{
-				descRef:       ma.descRef,
-				totalBytes:    ma.desc.TotalContentBytes,
-				chunkSize:     ma.chunkSize,
-				grantedChunks: grants,
-			}
-		}
 		s.stateMu.Unlock()
 		s.ep.coord.AbortAttempt(ma, writeErr)
 		code := ClassifyOutcome(writeErr)
+		retry, retrySecs := DefaultRefusalRetry(code)
 		attCopy := ch.AttemptID
 		rErr := s.sendRefuse(ctx, RefuseFrame{
-			Key:           ma.key,
-			DescriptorRef: ma.descRef,
-			AttemptID:     &attCopy,
-			Outcome:       code,
-			Retry:         DefaultRetryClass(code),
+			Key:               ma.key,
+			DescriptorRef:     ma.descRef,
+			AttemptID:         &attCopy,
+			Outcome:           code,
+			Retry:             retry,
+			RetryAfterSeconds: retrySecs,
 		})
 		s.notifyProgress()
 		return rErr
@@ -1495,38 +1591,24 @@ func (s *endpointSession) handleChunk(ctx context.Context, ch ChunkHeader) error
 	return nil
 }
 
-type exactReadTracker struct {
-	r          io.Reader
-	n          int64
-	onProgress func()
-}
-
-func (e *exactReadTracker) Read(p []byte) (int, error) {
-	readN, err := e.r.Read(p)
-	if readN > 0 {
-		e.n += int64(readN)
-		if e.onProgress != nil {
-			e.onProgress()
-		}
-	}
-	return readN, err
-}
-
 func (s *endpointSession) finalizeManagedCommit(ctx context.Context, ma *managedAttempt) error {
 	s.stateMu.Lock()
 	delete(s.incomingAttempts, ma.attemptID)
 	s.stateMu.Unlock()
 
-	commitRes, err := s.ep.coord.FinalizeCommit(ma)
-	if err != nil {
-		code := ClassifyOutcome(err)
+	commitRes, commitErr := s.ep.coord.FinalizeCommit(ma)
+
+	if commitErr != nil {
+		code := ClassifyOutcome(commitErr)
+		retry, retrySecs := DefaultRefusalRetry(code)
 		attCopy := ma.attemptID
 		rErr := s.sendRefuse(ctx, RefuseFrame{
-			Key:           ma.key,
-			DescriptorRef: ma.descRef,
-			AttemptID:     &attCopy,
-			Outcome:       code,
-			Retry:         DefaultRetryClass(code),
+			Key:               ma.key,
+			DescriptorRef:     ma.descRef,
+			AttemptID:         &attCopy,
+			Outcome:           code,
+			Retry:             retry,
+			RetryAfterSeconds: retrySecs,
 		})
 		s.notifyProgress()
 		return rErr
@@ -1539,7 +1621,7 @@ func (s *endpointSession) finalizeManagedCommit(ctx context.Context, ma *managed
 	return nil
 }
 
-func (s *endpointSession) sendAckForCommit(ctx context.Context, key ScopedKey, ref [32]byte, commitRes CommitResult) error {
+func (s *endpointSession) sendAckForCommit(ctx context.Context, key MessageKey, ref [32]byte, commitRes CommitResult) error {
 	var recBytes []byte
 	if commitRes.AckReceipt != "" {
 		if b, dErr := hex.DecodeString(commitRes.AckReceipt); dErr == nil {
@@ -1572,19 +1654,12 @@ func (s *endpointSession) handleAck(f AckFrame) error {
 	canon := f.Key.CanonicalString()
 	s.stateMu.Lock()
 	peerID := s.peerHello.EndpointID
-	_, scopeAuthorized := s.scopeSet[f.Key.ExchangeScope]
-	if !scopeAuthorized {
-		_, scopeAuthorized = s.scopeSet[BlindCourierScope]
-	}
 	expRef, hasPendingOffer := s.pendingOutcomes[canon]
 	s.stateMu.Unlock()
 
 	if f.Key.SenderID != s.ep.cfg.LocalIdentity || f.Key.ReceiverID != peerID {
 		return fmt.Errorf("%w: ACK identity (%s -> %s) violates authenticated channel (%s -> %s)",
 			ErrWireProtocol, f.Key.SenderID, f.Key.ReceiverID, s.ep.cfg.LocalIdentity, peerID)
-	}
-	if !scopeAuthorized {
-		return fmt.Errorf("%w: ACK scope %q outside agreed scopes", ErrWireProtocol, f.Key.ExchangeScope)
 	}
 	if !hasPendingOffer || expRef != f.DescriptorRef {
 		return fmt.Errorf("%w: unsolicited or descriptor-mismatched ACK for %s", ErrWireProtocol, f.Key.MessageID)
@@ -1608,6 +1683,7 @@ func (s *endpointSession) handleAck(f AckFrame) error {
 		delete(s.pendingOutcomes, canon)
 	}
 	delete(s.offeredByRef, f.DescriptorRef)
+	delete(s.deferrals, f.DescriptorRef)
 	s.stats.Retired = append(s.stats.Retired, f.Key)
 	s.stateMu.Unlock()
 	if s.ep.cfg.OnRetired != nil {
@@ -1617,34 +1693,43 @@ func (s *endpointSession) handleAck(f AckFrame) error {
 	return nil
 }
 
-const maxSettledRefusalsPerSession = 4096
-
 func (s *endpointSession) handleRefuse(f RefuseFrame) error {
+	var secsCopy *uint64
+	if f.RetryAfterSeconds != nil {
+		v := *f.RetryAfterSeconds
+		secsCopy = &v
+	}
 	ev := RefusalEvent{
-		Key:            f.Key,
-		DescriptorRef:  f.DescriptorRef,
-		AttemptID:      f.AttemptID,
-		Outcome:        f.Outcome,
-		Retry:          f.Retry,
-		LimitName:      f.LimitName,
-		PermittedValue: f.PermittedValue,
+		Key:               f.Key,
+		DescriptorRef:     f.DescriptorRef,
+		AttemptID:         f.AttemptID,
+		Outcome:           f.Outcome,
+		Retry:             f.Retry,
+		RetryAfterSeconds: secsCopy,
+		LimitName:         f.LimitName,
+		PermittedValue:    f.PermittedValue,
 	}
 	canon := f.Key.CanonicalString()
+	armRetryTimer := false
+
 	s.stateMu.Lock()
 	if expRef, ok := s.pendingOutcomes[canon]; ok && expRef == f.DescriptorRef {
 		delete(s.pendingOutcomes, canon)
 	}
 	delete(s.offeredByRef, f.DescriptorRef)
-	if len(s.settledRefusals) >= maxSettledRefusalsPerSession {
-		// Evict an entry to keep long-lived session memory strictly bounded.
-		for k := range s.settledRefusals {
-			delete(s.settledRefusals, k)
-			break
-		}
+	if f.Retry == RetryAfter && f.RetryAfterSeconds != nil {
+		d := clampRetryAfterDuration(time.Duration(*f.RetryAfterSeconds) * time.Second)
+		s.recordDeferralLocked(f.DescriptorRef, senderDeferral{retryAt: time.Now().Add(d)})
+		armRetryTimer = true
+	} else {
+		s.recordDeferralLocked(f.DescriptorRef, senderDeferral{skipRestOfSession: true})
 	}
-	s.settledRefusals[f.DescriptorRef] = f.Retry
 	s.stats.Refusals = append(s.stats.Refusals, ev)
 	s.stateMu.Unlock()
+
+	if armRetryTimer {
+		s.notifyRetryTimer()
+	}
 	if s.ep.cfg.OnRefusal != nil {
 		s.ep.cfg.OnRefusal(ev)
 	}

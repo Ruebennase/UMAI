@@ -88,7 +88,6 @@ func TestMTLS13_FixtureP256_Roles_PeerIdentity_Revocation_And_ZeroDataOnFail(t *
 	_ = storeA.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-a",
 		PeerIdentity:  "app-b",
-		ExchangeScope: "user:alice",
 		PrivateKey:    privA,
 		PeerPublicKey: pubB,
 	})
@@ -96,18 +95,16 @@ func TestMTLS13_FixtureP256_Roles_PeerIdentity_Revocation_And_ZeroDataOnFail(t *
 	_ = storeB.SetSigningConfig(umaispool.SigningConfig{
 		LocalIdentity: "app-b",
 		PeerIdentity:  "app-a",
-		ExchangeScope: "user:alice",
 		PrivateKey:    privB,
 		PeerPublicKey: pubA,
 	})
 
 	// Embedded A publishes the first message (proving TLS role is independent of who sends first UMAI message!)
 	msgFromEmb, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "90000000-0000-4000-8000-000000000001",
-		SenderID:      "app-a",
-		ReceiverID:    "app-b",
-		ExchangeScope: "user:alice",
-		Payload:       umaispool.BytesPayload([]byte{0x00, 0xff, 0xfe, 0x80, 0x42}),
+		ID:         "90000000-0000-4000-8000-000000000001",
+		SenderID:   "app-a",
+		ReceiverID: "app-b",
+		Payload:    umaispool.BytesPayload([]byte{0x00, 0xff, 0xfe, 0x80, 0x42}),
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "spec.pdf", MediaType: "application/pdf", Reader: bytes.NewReader([]byte("%PDF-1.7-binary"))},
 		},
@@ -148,7 +145,6 @@ func TestMTLS13_FixtureP256_Roles_PeerIdentity_Revocation_And_ZeroDataOnFail(t *
 	epB, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: "app-b",
 		PeerIdentity:  "app-a",
-		AllowedScopes: []string{"user:alice"},
 		Limits:        singleChunkLim,
 		Source:        storeB,
 		Sink:          storeB,
@@ -156,7 +152,6 @@ func TestMTLS13_FixtureP256_Roles_PeerIdentity_Revocation_And_ZeroDataOnFail(t *
 	epA, _ := umaispool.NewEndpoint(umaispool.EndpointConfig{
 		LocalIdentity: "app-a",
 		PeerIdentity:  "app-b",
-		AllowedScopes: []string{"user:alice"},
 		Limits:        singleChunkLim,
 		Source:        storeA,
 		Sink:          storeA,
@@ -179,7 +174,7 @@ func TestMTLS13_FixtureP256_Roles_PeerIdentity_Revocation_And_ZeroDataOnFail(t *
 		t.Fatalf("UMAI over mTLS 1.3 failed: B=%v A=%v", runErrB, runErrA)
 	}
 
-	gotPrin, err := storeB.ReadInboxPrincipalScoped(msgFromEmb.ScopedKey())
+	gotPrin, err := storeB.ReadInboxPrincipalByKey(msgFromEmb.MessageKey())
 	if err != nil || !bytes.Equal(gotPrin, []byte{0x00, 0xff, 0xfe, 0x80, 0x42}) {
 		t.Fatalf("delivered mTLS principal mismatch: err=%v got=%x", err, gotPrin)
 	}
@@ -437,20 +432,23 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 
 	var sessionsMu sync.RWMutex
 	validTokens := map[string]umaispool.Principal{
-		"tok-bill-1":  {Subject: "bill", SessionKey: "sess-bill-1"},
-		"tok-bill-2":  {Subject: "bill", SessionKey: "sess-bill-2"},
-		"tok-john-1":  {Subject: "john", SessionKey: "sess-john-1"},
-		"tok-alice-1": {Subject: "alice", SessionKey: "sess-alice-1"},
-		"tok-pool-1":  {Subject: "carrier-pool", SessionKey: "sess-pool-1", RelayOnly: true},
+		"tok-bill-1":  {Subject: "bill", SessionKey: "sess-bill-1", HelloAppData: []byte("user:bill")},
+		"tok-bill-2":  {Subject: "bill", SessionKey: "sess-bill-2", HelloAppData: []byte("user:bill")},
+		"tok-john-1":  {Subject: "john", SessionKey: "sess-john-1", HelloAppData: []byte("user:john")},
+		"tok-alice-1": {Subject: "alice", SessionKey: "sess-alice-1", HelloAppData: []byte("user:alice")},
+		"tok-pool-1":  {Subject: "carrier-pool", SessionKey: "sess-pool-1", RelayOnly: true, HelloAppData: []byte("user:bill")},
 	}
 
-	authFn := func(r *http.Request, _ umaispool.Operation) (umaispool.Principal, error) {
+	authFn := func(r *http.Request, op umaispool.Operation) (umaispool.Principal, error) {
 		hdr := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		sessionsMu.RLock()
 		p, ok := validTokens[hdr]
 		sessionsMu.RUnlock()
 		if !ok {
 			return umaispool.Principal{}, umaispool.ErrUnauthorized
+		}
+		if p.Subject == "john" && (op == umaispool.OpOutboxList || op == umaispool.OpOutboxRead || op == umaispool.OpInboxRead) {
+			return umaispool.Principal{}, umaispool.ErrForbidden
 		}
 		return p, nil
 	}
@@ -462,13 +460,19 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 		MaxInFlightChunks:   1,
 	}
 
-	var acceptedOnBCh = make(chan umaispool.ScopedKey, 16)
+	var acceptedOnBCh = make(chan umaispool.MessageKey, 16)
 
-	scopeResolver := func(p umaispool.Principal, _ string) ([]string, error) {
-		if p.Subject == "carrier-pool" {
-			return []string{"user:bill"}, nil
+	offerGate := func(local umaispool.Principal, peerHelloAppData []byte, _ umaispool.OfferFacts, msgAppData []byte) umaispool.OfferDecision {
+		if bytes.Equal(local.HelloAppData, msgAppData) && bytes.Equal(peerHelloAppData, msgAppData) {
+			return umaispool.OfferCarry()
 		}
-		return umaispool.SharedSubjectScopeResolver(p, "")
+		return umaispool.OfferNotThisSession()
+	}
+	admissionGate := func(local umaispool.Principal, peerHelloAppData []byte, _ umaispool.OfferFacts, msgAppData []byte) umaispool.AdmissionDecision {
+		if bytes.Equal(local.HelloAppData, msgAppData) && bytes.Equal(peerHelloAppData, msgAppData) {
+			return umaispool.AdmissionCarry()
+		}
+		return umaispool.AdmissionNotThisSession()
 	}
 
 	handlerA, err := umaispool.NewHandler(umaispool.HandlerConfig{
@@ -479,9 +483,9 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 			MTLS:               mtlsA,
 			FixedTLSRole:       umaispool.TLSRoleEmbedded,
 			Limits:             singleChunkLim,
-			ScopeResolver:      scopeResolver,
-			PollTimeout:        80 * time.Millisecond,
+			OfferPolicy:        offerGate,
 			OutboxScanInterval: 200 * time.Millisecond, // Shared periodic scan
+			PollTimeout:        80 * time.Millisecond,
 		},
 	})
 	if err != nil {
@@ -497,10 +501,10 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 			MTLS:               mtlsB,
 			FixedTLSRole:       umaispool.TLSRoleHost,
 			Limits:             singleChunkLim,
-			ScopeResolver:      scopeResolver,
+			AdmissionPolicy:    admissionGate,
 			PollTimeout:        80 * time.Millisecond,
 			OutboxScanInterval: 200 * time.Millisecond,
-			OnAccepted: func(k umaispool.ScopedKey, _ [32]byte) {
+			OnAccepted: func(k umaispool.MessageKey, _ [32]byte) {
 				select {
 				case acceptedOnBCh <- k:
 				default:
@@ -547,9 +551,9 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 	// Now publish an external message for Alice (principal + 2 attachments under 1-chunk cap) WITHOUT calling NotifyOutboxReady —
 	// the shared periodic scanner must discover it and deliver it ONLY over Alice's already-open path!
 	aliceMsg, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "a11ce000-0000-4000-8000-000000000001",
-		ExchangeScope: "user:alice",
-		Payload:       umaispool.BytesPayload([]byte("alice-confidential-principal")),
+		ID:      "a11ce000-0000-4000-8000-000000000001",
+		AppData: []byte("user:alice"),
+		Payload: umaispool.BytesPayload([]byte("alice-confidential-principal")),
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "chart.bin", MediaType: "application/octet-stream", Reader: bytes.NewReader([]byte{1, 2, 3, 4, 5})},
 			{Name: "notes.txt", MediaType: "text/plain", Reader: bytes.NewReader([]byte("second attachment"))},
@@ -561,7 +565,7 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 
 	select {
 	case gotKey := <-acceptedOnBCh:
-		if gotKey != aliceMsg.ScopedKey() {
+		if gotKey != aliceMsg.MessageKey() {
 			t.Fatalf("unexpected accepted key: %v", gotKey)
 		}
 	case <-time.After(4 * time.Second):
@@ -583,12 +587,12 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 
 	// -------------------------------------------------------------------------
 	// Case B: Bill's private message is ABSENT on John's path + Denied Direct Access
-	//         + Mismatched Logins (Bill on A, John on B) Fail Closed!
+	//         + Mismatched Logins (Bill on A, John on B) Deferred by Gates!
 	// -------------------------------------------------------------------------
 	billMsg1, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "b1110000-0000-4000-8000-000000000001",
-		ExchangeScope: "user:bill",
-		Payload:       umaispool.BytesPayload([]byte("bills-private-payroll-data")),
+		ID:      "b1110000-0000-4000-8000-000000000001",
+		AppData: []byte("user:bill"),
+		Payload: umaispool.BytesPayload([]byte("bills-private-payroll-data")),
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "payslip.pdf", MediaType: "application/pdf", Reader: bytes.NewReader([]byte("%PDF-bill"))},
 		},
@@ -600,39 +604,25 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 	time.Sleep(350 * time.Millisecond)
 
 	// John's active path MUST NOT carry Bill's message!
-	if storeB.IsAcceptedScoped(billMsg1.ScopedKey()) {
+	if storeB.IsAcceptedKey(billMsg1.MessageKey()) {
 		t.Fatalf("SECURITY VIOLATION: John's relay path carried Bill's private message!")
 	}
 	bridgeJohn.Stop()
 
-	// Mismatched logins: Bill logged into App A, John logged into App B -> empty scope intersection -> fails closed!
-	failBefore := handlerA.Relay().HandshakeFailures() + handlerB.Relay().HandshakeFailures()
+	// Mismatched logins: Bill logged into App A, John logged into App B -> carriage gates hold back Bill's message!
 	bridgeMismatch, _, _, err := startHTTPRelayBridge(t, srvB, "tok-john-1", srvA, "tok-bill-1", "", nil)
 	if err != nil {
 		t.Fatalf("open mismatch bridge: %v", err)
 	}
 	time.Sleep(300 * time.Millisecond)
 	bridgeMismatch.Stop()
-	failAfter := handlerA.Relay().HandshakeFailures() + handlerB.Relay().HandshakeFailures()
-	if failAfter <= failBefore {
-		t.Fatalf("expected HandshakeFailures increment on mismatched logins (bill vs john)")
-	}
-	if storeB.IsAcceptedScoped(billMsg1.ScopedKey()) {
+	if storeB.IsAcceptedKey(billMsg1.MessageKey()) {
 		t.Fatalf("mismatched login path must never deliver Bill's message")
 	}
 
-	// Denied direct HTTP item access: John tries to list or directly read Bill's outbox message on A (and Alice's inbox message on B)!
-	johnOutListReq, _ := http.NewRequest("GET", srvA.URL+"/api/outbox", nil)
-	johnOutListReq.Header.Set("Authorization", "Bearer tok-john-1")
-	johnOutListResp, _ := srvA.Client().Do(johnOutListReq)
-	var johnVisibleOut []umaispool.Message
-	_ = json.NewDecoder(johnOutListResp.Body).Decode(&johnVisibleOut)
-	_ = johnOutListResp.Body.Close()
-	if len(johnVisibleOut) != 0 {
-		t.Fatalf("Bill's outbox message must be absent from John's /api/outbox listing, got %d", len(johnVisibleOut))
-	}
-
+	// Denied direct HTTP item access: John tries to list or directly read outbox/inbox routes when Authorizer denies OpOutboxList/OpOutboxRead/OpInboxRead!
 	for _, deniedURL := range []string{
+		srvA.URL + "/api/outbox",
 		srvA.URL + "/api/outbox/" + billMsg1.ID,
 		srvA.URL + "/api/outbox/" + billMsg1.ID + "/principal",
 		srvA.URL + "/api/outbox/" + billMsg1.ID + "/attachments/payslip.pdf",
@@ -680,14 +670,14 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 		}
 	}
 
-	// 2. Verify tok-pool-1 CAN relay Bill's encrypted mTLS traffic when both endpoints explicitly authorize the pool!
+	// 2. Verify tok-pool-1 CAN relay Bill's encrypted mTLS traffic when both endpoints' gates allow HelloAppData="user:bill"!
 	bridgePool, _, _, err := startHTTPRelayBridge(t, srvB, "tok-pool-1", srvA, "tok-pool-1", "", nil)
 	if err != nil {
 		t.Fatalf("startHTTPRelayBridge pool: %v", err)
 	}
 	select {
 	case gotKey := <-acceptedOnBCh:
-		if gotKey != billMsg1.ScopedKey() {
+		if gotKey != billMsg1.MessageKey() {
 			t.Fatalf("expected Bill's message delivered over explicit pool, got %v", gotKey)
 		}
 	case <-time.After(4 * time.Second):
@@ -726,9 +716,9 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 	// -------------------------------------------------------------------------
 	commitNotify := make(chan struct{}, 1)
 	billMsg2, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "b1110000-0000-4000-8000-000000000002",
-		ExchangeScope: "user:bill",
-		Payload:       umaispool.BytesPayload([]byte("reconcile-lost-ack-over-fresh-mtls")),
+		ID:      "b1110000-0000-4000-8000-000000000002",
+		AppData: []byte("user:bill"),
+		Payload: umaispool.BytesPayload([]byte("reconcile-lost-ack-over-fresh-mtls")),
 	})
 	if err != nil {
 		t.Fatalf("CreateOutbox billMsg2: %v", err)
@@ -737,7 +727,7 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 	// Forward acceptedOnBCh notification into commitNotify so bridge severs B->A right before ACK returns!
 	go func() {
 		k := <-acceptedOnBCh
-		if k == billMsg2.ScopedKey() {
+		if k == billMsg2.MessageKey() {
 			commitNotify <- struct{}{}
 		}
 	}()
@@ -746,8 +736,6 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 	if err != nil {
 		t.Fatalf("startHTTPRelayBridge drop-ack: %v", err)
 	}
-	// Note: B is host and A is embedded, so B->A is "host->emb"! Wait: A sent billMsg2 to B, so B sends ACK to A over "host->emb"!
-	// Let's also verify cross-session hijack on pathHost1 while open or right before revoking tok-bill-1:
 	hijackReq, _ := http.NewRequest("GET", srvB.URL+"/api/relay/"+pathHost1+"/read", nil)
 	hijackReq.Header.Set("X-UMAI-CSRF", "1")
 	hijackReq.Header.Set("Authorization", "Bearer tok-bill-2") // Same user Bill, DIFFERENT session key!
@@ -775,12 +763,12 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 		t.Fatalf("expected 401 after session logout/revocation, got %d", revokedOpenResp.StatusCode)
 	}
 
-	// Simulate lost ACK explicitly: publish billMsg3 on A, accept it into storeB directly (or delete from B's inbox!),
+	// Simulate lost ACK explicitly: publish billMsg3 on A, accept it into storeB directly (and delete from B's inbox!),
 	// then connect Bill's SECOND authorized session (tok-bill-2) and prove lost-ACK reconciliation over a fresh mTLS 1.3 connection!
 	billMsg3, err := storeA.CreateOutbox(umaispool.OutboxRequest{
-		ID:            "b1110000-0000-4000-8000-000000000003",
-		ExchangeScope: "user:bill",
-		Payload:       umaispool.BytesPayload([]byte("already-committed-before-crash")),
+		ID:      "b1110000-0000-4000-8000-000000000003",
+		AppData: []byte("user:bill"),
+		Payload: umaispool.BytesPayload([]byte("already-committed-before-crash")),
 	})
 	if err != nil {
 		t.Fatalf("CreateOutbox billMsg3: %v", err)
@@ -788,9 +776,8 @@ func TestHTTPByteRelay_UserScoped_MismatchedLogins_DeniedDirectAccess_Pool_And_S
 	if _, err := storeB.AcceptDescriptorMessage(billMsg3.DescriptorBytes, []io.Reader{bytes.NewReader([]byte("already-committed-before-crash"))}, billMsg3.Signature); err != nil {
 		t.Fatalf("pre-commit billMsg3 on B: %v", err)
 	}
-	// Delete inbox content on B before Session 2 connects (proving acceptance history survives inbox deletion over mTLS too!).
-	if err := storeB.DeleteInboxMessageScoped(billMsg3.ScopedKey()); err != nil {
-		t.Fatalf("DeleteInboxMessageScoped on B: %v", err)
+	if err := storeB.DeleteInboxMessageByKey(billMsg3.MessageKey()); err != nil {
+		t.Fatalf("DeleteInboxMessageByKey on B: %v", err)
 	}
 
 	bridgeHandover, _, _, err := startHTTPRelayBridge(t, srvB, "tok-bill-2", srvA, "tok-bill-2", "", nil)
@@ -1073,14 +1060,13 @@ func TestRealChrome_TwoOriginHTTPS_Iframe_And_BlockedThirdPartyCookies_Companion
 	muxB.Handle("/", serverB.Handler())
 
 	// Pre-populate 1 multi-part message in App A's outbox (binary principal + 2 attachments)
-	// AND 1 multi-part message in App B's outbox (JSON principal + 1 attachment) under "user:admin"!
+	// AND 1 multi-part message in App B's outbox (JSON principal + 1 attachment)!
 	binPrincipal := []byte{0x00, 0xde, 0xad, 0xbe, 0xef, 0xff, 0x13, 0x37}
 	att1 := deterministicBytes(12*1024, 0x3a)
 	att2 := deterministicBytes(8*1024, 0x7c)
 	msgAtoB, err := serverA.Storage().CreateOutbox(umaispool.OutboxRequest{
-		ID:            "c0000000-0000-4000-8000-0000000000a1",
-		ExchangeScope: "user:admin",
-		Payload:       umaispool.BytesPayload(binPrincipal),
+		ID:      "c0000000-0000-4000-8000-0000000000a1",
+		Payload: umaispool.BytesPayload(binPrincipal),
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "telemetry.bin", MediaType: "application/octet-stream", Reader: bytes.NewReader(att1)},
 			{Name: "manifest.json", MediaType: "application/json", Reader: bytes.NewReader(att2)},
@@ -1093,9 +1079,8 @@ func TestRealChrome_TwoOriginHTTPS_Iframe_And_BlockedThirdPartyCookies_Companion
 	jsonPay, _ := umaispool.JSONPayload(map[string]any{"subject": "Hello from Host B", "count": 42})
 	attB := deterministicBytes(10*1024, 0x5e)
 	msgBtoA, err := serverB.Storage().CreateOutbox(umaispool.OutboxRequest{
-		ID:            "c0000000-0000-4000-8000-0000000000b1",
-		ExchangeScope: "user:admin",
-		Payload:       jsonPay,
+		ID:      "c0000000-0000-4000-8000-0000000000b1",
+		Payload: jsonPay,
 		Attachments: []umaispool.AttachmentReader{
 			{Name: "response.bin", MediaType: "application/octet-stream", Reader: bytes.NewReader(attB)},
 		},
@@ -1207,11 +1192,11 @@ func TestRealChrome_TwoOriginHTTPS_Iframe_And_BlockedThirdPartyCookies_Companion
 	}
 
 	// Verify byte-for-byte bidirectional delivery and retirement across BOTH Go backends!
-	gotPrinOnB, err := serverB.Storage().ReadInboxPrincipalScoped(msgAtoB.ScopedKey())
+	gotPrinOnB, err := serverB.Storage().ReadInboxPrincipalByKey(msgAtoB.MessageKey())
 	if err != nil || !bytes.Equal(gotPrinOnB, binPrincipal) {
 		t.Fatalf("A->B binary principal mismatch on B: err=%v got=%x", err, gotPrinOnB)
 	}
-	rcAtt1, err := serverB.Storage().OpenInboxPart(msgAtoB.ScopedKey(), 1)
+	rcAtt1, err := serverB.Storage().OpenInboxPart(msgAtoB.MessageKey(), 1)
 	if err != nil {
 		t.Fatalf("OpenInboxPart(1) on B: %v", err)
 	}
@@ -1221,7 +1206,7 @@ func TestRealChrome_TwoOriginHTTPS_Iframe_And_BlockedThirdPartyCookies_Companion
 		t.Fatalf("A->B attachment 1 mismatch")
 	}
 
-	gotPrinOnA, err := serverA.Storage().ReadInboxPrincipalScoped(msgBtoA.ScopedKey())
+	gotPrinOnA, err := serverA.Storage().ReadInboxPrincipalByKey(msgBtoA.MessageKey())
 	if err != nil || !strings.Contains(string(gotPrinOnA), "Hello from Host B") {
 		t.Fatalf("B->A JSON principal mismatch on A: err=%v got=%q", err, string(gotPrinOnA))
 	}

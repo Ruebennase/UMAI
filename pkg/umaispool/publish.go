@@ -17,14 +17,14 @@ var (
 // PublishRequest configures a stateless, producer-owned outbox publication into <DataDir>/outbox/.
 //
 // Unlike Storage methods, Publish never opens or mutates server-owned state (.staging/, .committing/,
-// accepted.json, or inbox/). All temporary files are prepared inside <DataDir>/prepare/ and exposed
-// to the spool server only via a final atomic directory rename into <DataDir>/outbox/m-<sha256(scopedKey)>/.
+// accepted.ndjson, or inbox/). All temporary files are prepared inside <DataDir>/prepare/ and exposed
+// to the spool server only via a final atomic directory rename into <DataDir>/outbox/m-<sha256(messageKey)>/.
 type PublishRequest struct {
 	DataDir           string
 	ID                string // Optional; auto-generated UUIDv4 via GenerateMessageID() when empty
 	SenderID          string // Optional; defaults to Signing.LocalIdentity
 	ReceiverID        string // Optional; defaults to Signing.PeerIdentity
-	ExchangeScope     string // Required (or supplied via Signing.ExchangeScope)
+	AppData           []byte // Optional opaque application data (0..256 bytes, covered by DescriptorRef and UMAI-SIG-V2)
 	Payload           PayloadSource
 	Attachments       []AttachmentReader
 	MaxPayloadSize    int64          // Defaults to 100 MiB when <= 0
@@ -37,15 +37,18 @@ type PublishRequest struct {
 // Guarantees:
 //   - Verifies or initializes <DataDir>/format.json (spool_format = 2), stopping before writing on legacy or unrecognized directories.
 //   - Requires an explicit principal PayloadSource (EmptyPayload(), BytesPayload(), ReaderPayload(), or JSONPayload()).
-//   - Always computes SHA-256 digests on every part and signs the descriptor with Ed25519 (UMAI-SIG-V2); fails closed if req.Signing is missing or invalid.
+//   - Validates req.AppData (0..256 bytes), computes SHA-256 digests on every part, and signs the descriptor with Ed25519 (UMAI-SIG-V2).
 //   - Stages descriptor.cbor, meta.json, and parts/part-XXXX.bin inside <req.DataDir>/prepare/ (untouched by server startup recovery).
-//   - Never overwrites or modifies an already-published ScopedKey (returns ErrAlreadyPublished).
+//   - Never overwrites or modifies an already-published MessageKey (returns ErrAlreadyPublished).
 func Publish(req PublishRequest) (*Message, error) {
 	if strings.TrimSpace(req.DataDir) == "" {
 		return nil, ErrMissingDataDir
 	}
 	if !req.Payload.IsConfigured() {
 		return nil, ErrMissingPayload
+	}
+	if err := ValidateAppData(req.AppData); err != nil {
+		return nil, err
 	}
 	if len(req.Attachments) > MaxAttachmentsPerMessage {
 		return nil, ErrTooManyAttachments
@@ -65,10 +68,6 @@ func Publish(req PublishRequest) (*Message, error) {
 	if receiverID == "" {
 		receiverID = req.Signing.PeerIdentity
 	}
-	scope := req.ExchangeScope
-	if scope == "" {
-		scope = req.Signing.ExchangeScope
-	}
 	if err := ValidateEndpointIdentity(senderID); err != nil {
 		return nil, err
 	}
@@ -77,9 +76,6 @@ func Publish(req PublishRequest) (*Message, error) {
 	}
 	if senderID == receiverID {
 		return nil, ErrInvalidIdentity
-	}
-	if scope == "" {
-		scope = DefaultExchangeScope
 	}
 	privKey := req.Signing.PrivateKey
 
@@ -94,11 +90,10 @@ func Publish(req PublishRequest) (*Message, error) {
 		msgID = cleanID
 	}
 
-	key := ScopedKey{
-		SenderID:      senderID,
-		ReceiverID:    receiverID,
-		ExchangeScope: scope,
-		MessageID:     msgID,
+	key := MessageKey{
+		SenderID:   senderID,
+		ReceiverID: receiverID,
+		MessageID:  msgID,
 	}
 	if err := key.Validate(); err != nil {
 		return nil, err
@@ -121,10 +116,10 @@ func Publish(req PublishRequest) (*Message, error) {
 		}
 	}
 
-	dirKey := scopedStorageDirKeyUnchecked(key)
+	dirKey := messageStorageDirKeyUnchecked(key)
 	msgDir := filepath.Join(outboxDir, dirKey)
 	if _, err := os.Stat(msgDir); err == nil {
-		if existing, rErr := readMessageSnapshot(msgDir); rErr == nil && existing.ScopedKey() != key {
+		if existing, rErr := readMessageSnapshot(msgDir); rErr == nil && existing.MessageKey() != key {
 			return nil, ErrStorageCollision
 		}
 		return nil, ErrAlreadyPublished
@@ -146,6 +141,7 @@ func Publish(req PublishRequest) (*Message, error) {
 		parentTempDir:   prepareDir,
 		prefix:          "pub",
 		key:             key,
+		appData:         req.AppData,
 		payload:         req.Payload,
 		attachments:     req.Attachments,
 		maxPayloadBytes: maxPayload,
@@ -167,7 +163,7 @@ func Publish(req PublishRequest) (*Message, error) {
 	if err := os.Rename(tmpDir, msgDir); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		if _, statErr := os.Stat(msgDir); statErr == nil {
-			if existing, rErr := readMessageSnapshot(msgDir); rErr == nil && existing.ScopedKey() != key {
+			if existing, rErr := readMessageSnapshot(msgDir); rErr == nil && existing.MessageKey() != key {
 				return nil, ErrStorageCollision
 			}
 			return nil, ErrAlreadyPublished

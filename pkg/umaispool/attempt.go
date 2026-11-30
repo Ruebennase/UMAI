@@ -36,20 +36,9 @@ type sortableOffered struct {
 	item    OfferedMessage
 }
 
-// ListEligible returns deterministically ordered outbox messages matching allowedScopes,
+// ListEligible returns deterministically ordered outbox messages eligible for peer delivery,
 // paginated by both count (maxCount) and encoded descriptor bytes (maxBytes).
-func (s *Storage) ListEligible(allowedScopes []string, cursor string, maxCount int, maxBytes int) ([]OfferedMessage, string, error) {
-	if len(allowedScopes) == 0 {
-		return nil, "", nil
-	}
-	allowAllScopes := false
-	scopeSet := make(map[string]struct{}, len(allowedScopes))
-	for _, sc := range allowedScopes {
-		if sc == BlindCourierScope {
-			allowAllScopes = true
-		}
-		scopeSet[sc] = struct{}{}
-	}
+func (s *Storage) ListEligible(cursor string, maxCount int, maxBytes int) ([]OfferedMessage, string, error) {
 	if maxCount <= 0 {
 		maxCount = MaxOfferPageCount
 	}
@@ -75,14 +64,9 @@ func (s *Storage) ListEligible(allowedScopes []string, cursor string, maxCount i
 		if rErr != nil {
 			continue
 		}
-		key := msg.ScopedKey()
-		if dirName != scopedStorageDirKeyUnchecked(key) {
+		key := msg.MessageKey()
+		if dirName != messageStorageDirKeyUnchecked(key) {
 			continue
-		}
-		if !allowAllScopes {
-			if _, ok := scopeSet[key.ExchangeScope]; !ok {
-				continue
-			}
 		}
 		if s.signingConfigured && (key.SenderID != s.localIdentity || key.ReceiverID != s.peerIdentity) {
 			continue
@@ -151,13 +135,13 @@ func pageLastSortKey(candidates []sortableOffered, idx int) string {
 // StreamRange streams [offset, offset+length) from the contiguous logical byte representation
 // (parts/part-0000.bin || parts/part-0001.bin || ...) into w without holding Storage's mutex
 // during file I/O and using a single 32 KiB buffer.
-func (s *Storage) StreamRange(key ScopedKey, expectedRef [32]byte, offset uint64, length uint64, w io.Writer) error {
+func (s *Storage) StreamRange(key MessageKey, expectedRef [32]byte, offset uint64, length uint64, w io.Writer) error {
 	if err := key.Validate(); err != nil {
 		return err
 	}
 
 	s.mu.RLock()
-	msgDir, msg, err := s.resolveOutboxScopedLocked(key)
+	msgDir, msg, err := s.resolveOutboxKeyLocked(key)
 	if err != nil {
 		s.mu.RUnlock()
 		return err
@@ -233,7 +217,7 @@ func (s *Storage) StreamRange(key ScopedKey, expectedRef [32]byte, offset uint64
 	return nil
 }
 
-// Retire verifies ack against the outbox snapshot's (ScopedKey, DescriptorRef) and mandatory
+// Retire verifies ack against the outbox snapshot's (MessageKey, DescriptorRef) and mandatory
 // Ed25519 acceptance receipt (UMAI-ACK-V2), retiring the outbox snapshot atomically when verified.
 func (s *Storage) Retire(ack AckConfirmation) error {
 	return s.AcknowledgeOutbox([]AckConfirmation{ack})
@@ -705,8 +689,8 @@ func (a *storageAttempt) Commit() (CommitResult, error) {
 		return CommitResult{}, err
 	}
 
-	key := a.desc.ScopedKey()
-	dirKey := scopedStorageDirKeyUnchecked(key)
+	key := a.desc.MessageKey()
+	dirKey := messageStorageDirKeyUnchecked(key)
 	stagedMsg := buildMessageModel(a.desc, a.descBytes, a.descRef, meta)
 	committed, err := a.storage.commitStagedInboxMessage(key, dirKey, a.tmpDir, stagedMsg, refHex, a.sigTrimmed)
 	if err != nil {

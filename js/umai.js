@@ -746,6 +746,10 @@
         if (conn.closed || this._activeConn !== conn) {
           return;
         }
+        if (res && typeof res === 'object' && res.closed === true) {
+          this._teardownAndScheduleReconnect(conn, 'backend closed TLS stream', true);
+          return;
+        }
         if (res === false || (res && typeof res === 'object' && res.accepted === false)) {
           throw new Error('Backend rejected relay frame write');
         }

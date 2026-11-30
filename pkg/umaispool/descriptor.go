@@ -35,20 +35,17 @@ const (
 	// MaxIdentityBytes bounds senderID and receiverID UTF-8 byte lengths.
 	MaxIdentityBytes = 256
 
-	// MaxScopeBytes bounds exchangeScope UTF-8 byte length.
-	MaxScopeBytes = 256
-
 	// MaxMessageIDBytes bounds messageID ASCII byte length.
 	MaxMessageIDBytes = 128
 
 	// MaxPartNameBytes bounds part displayName UTF-8 byte length.
 	MaxPartNameBytes = 255
 
+	// MaxAppDataBytes bounds opaque application data in HELLO and Descriptor (0..256 bytes).
+	MaxAppDataBytes = 256
+
 	// MaxPartsPerMessage is 1 mandatory principal part + MaxAttachmentsPerMessage (50).
 	MaxPartsPerMessage = 1 + MaxAttachmentsPerMessage
-
-	// DefaultExchangeScope is used by single-scope helpers when no explicit scope is supplied.
-	DefaultExchangeScope = "default"
 )
 
 const descriptorDomainPrefix = "UMAI descriptor 1\x00"
@@ -58,7 +55,7 @@ var (
 	ErrInvalidDescriptor      = errors.New("invalid or non-canonical UMAI descriptor")
 	ErrUnsupportedDescVersion = errors.New("unsupported descriptor version")
 	ErrDescriptorTooLarge     = errors.New("descriptor exceeds maximum allowed byte length")
-	ErrInvalidScope           = errors.New("invalid exchange scope")
+	ErrInvalidAppData         = errors.New("application data exceeds 256 bytes")
 	ErrInvalidPartName        = errors.New("invalid part display name")
 	ErrDigestMismatch         = errors.New("part content SHA-256 digest mismatch")
 	ErrLengthMismatch         = errors.New("part content byte length mismatch")
@@ -67,16 +64,32 @@ var (
 	ErrUnsupportedStoreFormat = errors.New("unsupported or unrecognized UMAI spool directory format")
 )
 
-// ScopedKey uniquely identifies a logical UMAI message across sender, receiver, bilateral scope, and ID.
-type ScopedKey struct {
-	SenderID      string `json:"sender_id"`
-	ReceiverID    string `json:"receiver_id"`
-	ExchangeScope string `json:"exchange_scope"`
-	MessageID     string `json:"message_id"`
+// ValidateAppData checks that opaque application data does not exceed MaxAppDataBytes (256 bytes).
+func ValidateAppData(b []byte) error {
+	if len(b) > MaxAppDataBytes {
+		return ErrInvalidAppData
+	}
+	return nil
 }
 
-// Validate checks all four components of k against the normative UMAI 0.2 identifier rules.
-func (k ScopedKey) Validate() error {
+func cloneAppData(b []byte) []byte {
+	if len(b) == 0 {
+		return []byte{}
+	}
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	return cp
+}
+
+// MessageKey uniquely identifies a logical UMAI message across sender, receiver, and message ID.
+type MessageKey struct {
+	SenderID   string `json:"sender_id"`
+	ReceiverID string `json:"receiver_id"`
+	MessageID  string `json:"message_id"`
+}
+
+// Validate checks all three components of k against the normative UMAI 0.2 identifier rules.
+func (k MessageKey) Validate() error {
 	if err := ValidateEndpointIdentity(k.SenderID); err != nil {
 		return err
 	}
@@ -86,9 +99,6 @@ func (k ScopedKey) Validate() error {
 	if k.SenderID == k.ReceiverID {
 		return ErrInvalidIdentity
 	}
-	if err := ValidateExchangeScope(k.ExchangeScope); err != nil {
-		return err
-	}
 	cleanID, err := SanitizeID(k.MessageID)
 	if err != nil || cleanID != k.MessageID {
 		return ErrInvalidID
@@ -97,28 +107,27 @@ func (k ScopedKey) Validate() error {
 }
 
 // CanonicalString returns an injective, collision-free string representation of k suitable for map keys and JSON ledgers.
-func (k ScopedKey) CanonicalString() string {
-	return fmt.Sprintf("%d:%s|%d:%s|%d:%s|%s",
+func (k MessageKey) CanonicalString() string {
+	return fmt.Sprintf("%d:%s|%d:%s|%s",
 		len(k.SenderID), k.SenderID,
 		len(k.ReceiverID), k.ReceiverID,
-		len(k.ExchangeScope), k.ExchangeScope,
 		k.MessageID,
 	)
 }
 
-// ScopedStorageDirKey computes the collision-resistant directory name ("m-<sha256_hex>") for a validated ScopedKey.
-func ScopedStorageDirKey(k ScopedKey) (string, error) {
+// MessageStorageDirKey computes the collision-resistant directory name ("m-<sha256_hex>") for a validated MessageKey.
+func MessageStorageDirKey(k MessageKey) (string, error) {
 	if err := k.Validate(); err != nil {
 		return "", err
 	}
-	return scopedStorageDirKeyUnchecked(k), nil
+	return messageStorageDirKeyUnchecked(k), nil
 }
 
-func scopedStorageDirKeyUnchecked(k ScopedKey) string {
+func messageStorageDirKeyUnchecked(k MessageKey) string {
 	h := sha256.New()
 	h.Write([]byte("UMAI-SPOOL-KEY-V2\x00"))
 	var lenBuf [4]byte
-	for _, s := range []string{k.SenderID, k.ReceiverID, k.ExchangeScope, k.MessageID} {
+	for _, s := range []string{k.SenderID, k.ReceiverID, k.MessageID} {
 		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
 		h.Write(lenBuf[:])
 		h.Write([]byte(s))
@@ -129,31 +138,30 @@ func scopedStorageDirKeyUnchecked(k ScopedKey) string {
 // PartDescriptor represents one entry in descriptor.parts ([byteLength, displayNameOrNull, mediaTypeOrNull, sha256BytesOrNull]).
 type PartDescriptor struct {
 	ByteLength  uint64    `json:"byte_length"`
-	DisplayName *string   `json:"display_name"`          // Optional for parts[0] (principal); required non-empty for parts[1..]
-	MediaType   *string   `json:"media_type"`            // Optional lowercase parameterless type/subtype
+	DisplayName *string   `json:"display_name"`           // Optional for parts[0] (principal); required non-empty for parts[1..]
+	MediaType   *string   `json:"media_type"`             // Optional lowercase parameterless type/subtype
 	SHA256      *[32]byte `json:"sha256_bytes,omitempty"` // Optional 32-byte SHA-256 digest
 }
 
 // Descriptor represents the logical UMAI 0.2 message descriptor:
 //
-//	[1, senderID, receiverID, exchangeScope, messageID, totalContentBytes, parts]
+//	[1, senderID, receiverID, messageID, totalContentBytes, parts, appData]
 type Descriptor struct {
 	Version           uint64           `json:"version"`
 	SenderID          string           `json:"sender_id"`
 	ReceiverID        string           `json:"receiver_id"`
-	ExchangeScope     string           `json:"exchange_scope"`
 	MessageID         string           `json:"message_id"`
 	TotalContentBytes uint64           `json:"total_content_bytes"`
 	Parts             []PartDescriptor `json:"parts"`
+	AppData           []byte           `json:"app_data,omitempty"` // Opaque 0..256 bytes, encoded as CBOR bstr
 }
 
-// ScopedKey returns the 4-tuple logical message identity of d.
-func (d Descriptor) ScopedKey() ScopedKey {
-	return ScopedKey{
-		SenderID:      d.SenderID,
-		ReceiverID:    d.ReceiverID,
-		ExchangeScope: d.ExchangeScope,
-		MessageID:     d.MessageID,
+// MessageKey returns the 3-tuple logical message identity of d.
+func (d Descriptor) MessageKey() MessageKey {
+	return MessageKey{
+		SenderID:   d.SenderID,
+		ReceiverID: d.ReceiverID,
+		MessageID:  d.MessageID,
 	}
 }
 
@@ -171,13 +179,16 @@ func (d Descriptor) HasAllPartDigests() bool {
 }
 
 // Validate enforces all normative UMAI 0.2 descriptor bounds, canonical media-type formatting,
-// duplicate-attachment-name rejection, and checked totalContentBytes arithmetic.
+// duplicate-attachment-name rejection, appData size bounds, and checked totalContentBytes arithmetic.
 func (d Descriptor) Validate() error {
 	if d.Version != DescriptorVersionV1 {
 		return fmt.Errorf("%w: got %d", ErrUnsupportedDescVersion, d.Version)
 	}
-	if err := d.ScopedKey().Validate(); err != nil {
+	if err := d.MessageKey().Validate(); err != nil {
 		return err
+	}
+	if err := ValidateAppData(d.AppData); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidDescriptor, err)
 	}
 	if d.TotalContentBytes > MaxSafeContentBytes {
 		return fmt.Errorf("%w: totalContentBytes exceeds MaxSafeContentBytes", ErrInvalidDescriptor)
@@ -243,14 +254,6 @@ func ValidateEndpointIdentity(id string) error {
 	return nil
 }
 
-// ValidateExchangeScope validates exchangeScope (1..256 UTF-8 bytes, no control chars or outer ASCII whitespace).
-func ValidateExchangeScope(scope string) error {
-	if scope == "" || len(scope) > MaxScopeBytes || !utf8.ValidString(scope) || hasOuterASCIIWhitespace(scope) || hasASCIIControl(scope) {
-		return ErrInvalidScope
-	}
-	return nil
-}
-
 // ValidatePartDisplayName validates an attachment or principal display name (1..255 UTF-8 bytes,
 // no '/' or '\\', no C0/C1/DEL control chars, no Unicode format/Bidi override characters,
 // not "." or "..", and no ".." sequence).
@@ -309,13 +312,12 @@ func EncodeDescriptor(d Descriptor) ([]byte, error) {
 	}
 
 	var buf bytes.Buffer
-	buf.Grow(128 + len(d.Parts)*64)
+	buf.Grow(128 + len(d.Parts)*64 + len(d.AppData))
 
-	writeCBORHeader(&buf, 4, 7) // 7-element descriptor array
+	writeCBORHeader(&buf, 4, 7) // 7-element descriptor array: [version, senderID, receiverID, messageID, totalContentBytes, parts, appData]
 	writeCBORHeader(&buf, 0, d.Version)
 	writeCBORText(&buf, d.SenderID)
 	writeCBORText(&buf, d.ReceiverID)
-	writeCBORText(&buf, d.ExchangeScope)
 	writeCBORText(&buf, d.MessageID)
 	writeCBORHeader(&buf, 0, d.TotalContentBytes)
 
@@ -339,6 +341,8 @@ func EncodeDescriptor(d Descriptor) ([]byte, error) {
 			writeCBORBytes(&buf, p.SHA256[:])
 		}
 	}
+
+	writeCBORBytes(&buf, d.AppData)
 
 	encoded := buf.Bytes()
 	if len(encoded) > MaxDescriptorBytes {
@@ -377,10 +381,6 @@ func DecodeDescriptor(data []byte) (Descriptor, error) {
 		return Descriptor{}, err
 	}
 	receiverID, err := dec.readText(MaxIdentityBytes)
-	if err != nil {
-		return Descriptor{}, err
-	}
-	scope, err := dec.readText(MaxScopeBytes)
 	if err != nil {
 		return Descriptor{}, err
 	}
@@ -434,6 +434,11 @@ func DecodeDescriptor(data []byte) (Descriptor, error) {
 		}
 	}
 
+	appData, err := dec.readAppData()
+	if err != nil {
+		return Descriptor{}, err
+	}
+
 	if dec.off != len(dec.data) {
 		return Descriptor{}, fmt.Errorf("%w: %d trailing byte(s)", ErrInvalidDescriptor, len(dec.data)-dec.off)
 	}
@@ -442,10 +447,10 @@ func DecodeDescriptor(data []byte) (Descriptor, error) {
 		Version:           ver,
 		SenderID:          senderID,
 		ReceiverID:        receiverID,
-		ExchangeScope:     scope,
 		MessageID:         msgID,
 		TotalContentBytes: totalBytes,
 		Parts:             parts,
+		AppData:           appData,
 	}
 	if err := desc.Validate(); err != nil {
 		return Descriptor{}, err
@@ -647,6 +652,30 @@ func (c *cborDecoder) readNullableSHA256() (*[32]byte, error) {
 	copy(sum[:], c.data[c.off:c.off+32])
 	c.off += 32
 	return &sum, nil
+}
+
+// readAppData reads a CBOR byte string of 0..MaxAppDataBytes (256), validating the length bound BEFORE allocation.
+func (c *cborDecoder) readAppData() ([]byte, error) {
+	major, n, err := c.readHeader()
+	if err != nil {
+		return nil, err
+	}
+	if major != 2 {
+		return nil, fmt.Errorf("%w: expected byte string (major 2) for appData, got major %d", ErrInvalidDescriptor, major)
+	}
+	if n > MaxAppDataBytes {
+		return nil, fmt.Errorf("%w: %w (%d > %d)", ErrInvalidDescriptor, ErrInvalidAppData, n, MaxAppDataBytes)
+	}
+	if n > uint64(len(c.data)-c.off) {
+		return nil, fmt.Errorf("%w: truncated appData byte string", ErrInvalidDescriptor)
+	}
+	if n == 0 {
+		return []byte{}, nil
+	}
+	out := make([]byte, int(n))
+	copy(out, c.data[c.off:c.off+int(n)])
+	c.off += int(n)
+	return out, nil
 }
 
 // -----------------------------------------------------------------------------

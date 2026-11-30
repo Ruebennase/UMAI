@@ -28,15 +28,15 @@ func init() {
 
 // OutboxRefusalInfo summarizes a peer's authenticated REFUSE outcome for a local outbox message.
 type OutboxRefusalInfo struct {
-	ExchangeScope  string  `json:"exchange_scope,omitempty"`
-	MessageID      string  `json:"message_id"`
-	DescriptorRef  string  `json:"descriptor_ref"`
-	Outcome        string  `json:"outcome"`
-	Retry          string  `json:"retry"`
-	LimitName      string  `json:"limit_name,omitempty"`
-	PermittedValue *uint64 `json:"permitted_value,omitempty"`
-	Reason         string  `json:"reason"`
-	RefusedAt      string  `json:"refused_at"`
+	MessageID         string  `json:"message_id"`
+	DescriptorRef     string  `json:"descriptor_ref"`
+	Outcome           string  `json:"outcome"`
+	Retry             string  `json:"retry"`
+	RetryAfterSeconds *uint64 `json:"retry_after_seconds,omitempty"`
+	LimitName         string  `json:"limit_name,omitempty"`
+	PermittedValue    *uint64 `json:"permitted_value,omitempty"`
+	Reason            string  `json:"reason"`
+	RefusedAt         string  `json:"refused_at"`
 }
 
 // Server coordinates the demo application UI, demo login sessions, sample documents,
@@ -118,9 +118,6 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("initializing signing keys: %w", err)
 	}
-	if defaultUserScope, sErr := umaispool.UserScopeForSubject(cfg.AuthUsername); sErr == nil {
-		sigCfg.ExchangeScope = defaultUserScope
-	}
 	if err := storage.SetSigningConfig(sigCfg); err != nil {
 		return nil, fmt.Errorf("configuring spool signing: %w", err)
 	}
@@ -181,36 +178,25 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 		refusals: make(map[string]OutboxRefusalInfo),
 	}
 
-	scopeResolver := cfg.ScopeResolver
-	if scopeResolver == nil {
-		scopeResolver = func(principal umaispool.Principal, peerID string) ([]string, error) {
-			if principal.RelayOnly {
-				// Carriage-only demo subjects carry encrypted traffic without plaintext UI access.
-				return umaispool.BlindCourierScopeResolver(principal, peerID)
-			}
-			return umaispool.SharedSubjectScopeResolver(principal, peerID)
-		}
-	}
-
+	// Reference demo leaves both OfferPolicy and AdmissionPolicy nil unless explicitly injected by tests.
 	spoolHandler, err := umaispool.NewHandler(umaispool.HandlerConfig{
-		Storage:          storage,
-		AppScopeResolver: scopeResolver,
-		RoutePrefix:      "/api",
-		ListenAddr:       cfg.ListenAddr,
+		Storage:     storage,
+		RoutePrefix: "/api",
+		ListenAddr:  cfg.ListenAddr,
 		Relay: &umaispool.RelayConfig{
 			MTLS:               mtlsCfg,
 			FixedTLSRole:       fixedRole,
 			Limits:             limits,
-			ScopeResolver:      scopeResolver,
+			OfferPolicy:        cfg.OfferPolicy,
 			AdmissionPolicy:    cfg.AdmissionPolicy,
 			OutboxScanInterval: cfg.OutboxScanInterval,
 			PollTimeout:        cfg.RelayPollTimeout,
 			MaxRelayFrameBytes: cfg.MaxRelayFrameBytes,
 			OnRefusal:          s.recordRefusal,
-			OnAccepted: func(key umaispool.ScopedKey, _ [32]byte) {
+			OnAccepted: func(key umaispool.MessageKey, _ [32]byte) {
 				log.Printf("[%s] Accepted incoming message %s from %s", cfg.AppName, key.MessageID, key.SenderID)
 			},
-			OnRetired: func(key umaispool.ScopedKey, _ [32]byte) {
+			OnRetired: func(key umaispool.MessageKey, _ [32]byte) {
 				s.clearRefusal(key)
 				log.Printf("[%s] Delivered & retired outbox message %s (ACK verified)", cfg.AppName, key.MessageID)
 			},
@@ -226,6 +212,7 @@ func NewServer(cfg Config, staticDir string) (*Server, error) {
 				Subject:    sess.Username,
 				SessionKey: sessionID,
 				RelayOnly:  isRelayOnly,
+				Context:    sess,
 			}, nil
 		},
 	})
@@ -344,21 +331,14 @@ func (s *Server) Auth() *AuthManager {
 }
 
 // CreateOutboxFromDocs snapshots the named documents from s.Docs() into an immutable
-// outbox message in s.Storage() using an explicit principal PayloadSource (under default scope).
+// outbox message in s.Storage() using an explicit principal PayloadSource.
 func (s *Server) CreateOutboxFromDocs(payload umaispool.PayloadSource, docNames []string) (*umaispool.Message, error) {
-	scope, _ := umaispool.UserScopeForSubject(s.cfg.AuthUsername)
-	return s.CreateOutboxFromDocsForUser(s.cfg.AuthUsername, scope, payload, docNames)
-}
-
-// CreateOutboxFromDocsScoped snapshots the named documents from the default user's workspace into an immutable
-// outbox message under exchangeScope and wakes active live mTLS relay paths.
-func (s *Server) CreateOutboxFromDocsScoped(exchangeScope string, payload umaispool.PayloadSource, docNames []string) (*umaispool.Message, error) {
-	return s.CreateOutboxFromDocsForUser(s.cfg.AuthUsername, exchangeScope, payload, docNames)
+	return s.CreateOutboxFromDocsForUser(s.cfg.AuthUsername, payload, docNames)
 }
 
 // CreateOutboxFromDocsForUser snapshots the named documents from username's isolated document workspace
-// into an immutable outbox message under exchangeScope and wakes active live mTLS relay paths.
-func (s *Server) CreateOutboxFromDocsForUser(username, exchangeScope string, payload umaispool.PayloadSource, docNames []string) (*umaispool.Message, error) {
+// into an immutable outbox message and wakes active live mTLS relay paths.
+func (s *Server) CreateOutboxFromDocsForUser(username string, payload umaispool.PayloadSource, docNames []string) (*umaispool.Message, error) {
 	if len(docNames) > umaispool.MaxAttachmentsPerMessage {
 		return nil, umaispool.ErrTooManyAttachments
 	}
@@ -392,9 +372,8 @@ func (s *Server) CreateOutboxFromDocsForUser(username, exchangeScope string, pay
 	}
 
 	msg, err := s.storage.CreateOutbox(umaispool.OutboxRequest{
-		ExchangeScope: exchangeScope,
-		Payload:       payload,
-		Attachments:   readers,
+		Payload:     payload,
+		Attachments: readers,
 	})
 	if err != nil {
 		return nil, err
@@ -481,29 +460,6 @@ func (s *Server) isRelayOnly(username string) bool {
 	return s.cfg.RelayOnlySubjects != nil && s.cfg.RelayOnlySubjects[username]
 }
 
-func (s *Server) authorizedScopesForSession(sessionID string, sess *Session) map[string]struct{} {
-	if sess == nil || s.isRelayOnly(sess.Username) {
-		return nil
-	}
-	principal := umaispool.Principal{
-		Subject:    sess.Username,
-		SessionKey: sessionID,
-	}
-	resolver := s.cfg.ScopeResolver
-	if resolver == nil {
-		resolver = umaispool.SharedSubjectScopeResolver
-	}
-	scopes, err := resolver(principal, s.storage.PeerIdentity())
-	if err != nil || len(scopes) == 0 {
-		return nil
-	}
-	out := make(map[string]struct{}, len(scopes))
-	for _, sc := range scopes {
-		out[sc] = struct{}{}
-	}
-	return out
-}
-
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sessionID := s.auth.GetSessionID(r)
@@ -584,33 +540,20 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if authenticated && !relayOnly {
-		scopeSet := s.authorizedScopesForSession(sessionID, sess)
 		outboxMsgs, _ := s.storage.ListOutbox()
-		outboxIDs := make([]string, 0)
+		outboxIDs := make([]string, 0, len(outboxMsgs))
 		for _, m := range outboxMsgs {
-			if _, ok := scopeSet[m.ExchangeScope]; ok {
-				outboxIDs = append(outboxIDs, m.ID)
-			}
+			outboxIDs = append(outboxIDs, m.ID)
 		}
 
 		inboxMsgs, _ := s.storage.ListInbox()
-		inboxCount := 0
-		for _, m := range inboxMsgs {
-			if _, ok := scopeSet[m.ExchangeScope]; ok {
-				inboxCount++
-			}
-		}
-
-		accRecs := s.storage.ListAcceptedRecords()
-		acceptedIDs := make([]string, 0)
-		for _, rec := range accRecs {
-			if _, ok := scopeSet[rec.ExchangeScope]; ok {
-				acceptedIDs = append(acceptedIDs, rec.MessageID)
-			}
+		acceptedIDs := s.storage.ListAccepted()
+		if acceptedIDs == nil {
+			acceptedIDs = []string{}
 		}
 
 		resp["outbox_count"] = len(outboxIDs)
-		resp["inbox_count"] = inboxCount
+		resp["inbox_count"] = len(inboxMsgs)
 		resp["accepted_count"] = len(acceptedIDs)
 		resp["outbox_ids"] = outboxIDs
 		resp["accepted_ids"] = acceptedIDs
@@ -842,16 +785,7 @@ func (s *Server) handleCreateOutbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sessionID := s.auth.GetSessionID(r)
-	sess, ok := s.auth.ValidateSession(sessionID)
-	scope := ""
-	username := ""
-	if ok {
-		username = sess.Username
-		scope, _ = umaispool.UserScopeForSubject(sess.Username)
-	}
-
-	msg, err := s.CreateOutboxFromDocsForUser(username, scope, payloadSrc, req.Documents)
+	msg, err := s.CreateOutboxFromDocsForUser(s.currentUsername(r), payloadSrc, req.Documents)
 	if err != nil {
 		status := umaispool.HTTPStatusForError(err)
 		if status == http.StatusInternalServerError {
@@ -889,16 +823,21 @@ func (s *Server) recordRefusal(ev umaispool.RefusalEvent) {
 		v := *ev.PermittedValue
 		permCopy = &v
 	}
+	var secsCopy *uint64
+	if ev.RetryAfterSeconds != nil {
+		v := *ev.RetryAfterSeconds
+		secsCopy = &v
+	}
 	info := OutboxRefusalInfo{
-		ExchangeScope:  ev.Key.ExchangeScope,
-		MessageID:      ev.Key.MessageID,
-		DescriptorRef:  fmt.Sprintf("%x", ev.DescriptorRef),
-		Outcome:        ev.Outcome.String(),
-		Retry:          ev.Retry.String(),
-		LimitName:      ev.LimitName,
-		PermittedValue: permCopy,
-		Reason:         reason,
-		RefusedAt:      time.Now().UTC().Format(time.RFC3339),
+		MessageID:         ev.Key.MessageID,
+		DescriptorRef:     fmt.Sprintf("%x", ev.DescriptorRef),
+		Outcome:           ev.Outcome.String(),
+		Retry:             ev.Retry.String(),
+		RetryAfterSeconds: secsCopy,
+		LimitName:         ev.LimitName,
+		PermittedValue:    permCopy,
+		Reason:            reason,
+		RefusedAt:         time.Now().UTC().Format(time.RFC3339),
 	}
 	canon := ev.Key.CanonicalString()
 	s.refusalsMu.Lock()
@@ -909,39 +848,29 @@ func (s *Server) recordRefusal(ev umaispool.RefusalEvent) {
 		s.cfg.AppName, ev.Key.ReceiverID, ev.Key.MessageID, reason, ev.Retry)
 }
 
-func (s *Server) clearRefusal(key umaispool.ScopedKey) {
+func (s *Server) clearRefusal(key umaispool.MessageKey) {
 	canon := key.CanonicalString()
 	s.refusalsMu.Lock()
 	delete(s.refusals, canon)
 	s.refusalsMu.Unlock()
 }
 
-func (s *Server) handleListOutboxRefusals(w http.ResponseWriter, r *http.Request) {
-	sessionID := s.auth.GetSessionID(r)
-	sess, _ := s.auth.ValidateSession(sessionID)
-	scopeSet := s.authorizedScopesForSession(sessionID, sess)
-
+func (s *Server) handleListOutboxRefusals(w http.ResponseWriter, _ *http.Request) {
 	outboxMsgs, _ := s.storage.ListOutbox()
-	allPresent := make(map[string]string, len(outboxMsgs))
-	scopedPresent := make(map[string]*umaispool.Message, len(outboxMsgs))
+	present := make(map[string]*umaispool.Message, len(outboxMsgs))
 	for _, m := range outboxMsgs {
-		canon := m.ScopedKey().CanonicalString()
-		allPresent[canon] = m.DescriptorRef
-		if _, ok := scopeSet[m.ExchangeScope]; ok {
-			scopedPresent[canon] = m
-		}
+		present[m.MessageKey().CanonicalString()] = m
 	}
+
 	s.refusalsMu.Lock()
 	out := make(map[string]OutboxRefusalInfo)
 	for canon, info := range s.refusals {
-		curRef, ok := allPresent[canon]
-		if !ok || !strings.EqualFold(curRef, info.DescriptorRef) {
+		m, ok := present[canon]
+		if !ok || !strings.EqualFold(m.DescriptorRef, info.DescriptorRef) {
 			delete(s.refusals, canon)
 			continue
 		}
-		if m, allowed := scopedPresent[canon]; allowed && strings.EqualFold(m.DescriptorRef, info.DescriptorRef) {
-			out[m.ID] = info
-		}
+		out[m.ID] = info
 	}
 	s.refusalsMu.Unlock()
 	writeJSON(w, http.StatusOK, out)
@@ -954,22 +883,14 @@ func (s *Server) handleDeleteOutbox(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid message ID"})
 		return
 	}
-	sessionID := s.auth.GetSessionID(r)
-	sess, _ := s.auth.ValidateSession(sessionID)
-	scopeSet := s.authorizedScopesForSession(sessionID, sess)
 
-	var matched *umaispool.Message
-	outboxMsgs, _ := s.storage.ListOutbox()
-	for _, m := range outboxMsgs {
-		if m.ID == cleanID {
-			if _, ok := scopeSet[m.ExchangeScope]; ok {
-				matched = m
-				break
-			}
+	matched, err := s.storage.GetOutboxMessage(cleanID)
+	if err != nil {
+		if errors.Is(err, umaispool.ErrNotFound) {
+			http.NotFound(w, r)
+			return
 		}
-	}
-	if matched == nil {
-		http.NotFound(w, r)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal storage error"})
 		return
 	}
 	ref, err := matched.DescriptorRefBytes()
@@ -977,11 +898,11 @@ func (s *Server) handleDeleteOutbox(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal storage error"})
 		return
 	}
-	if err := s.storage.CancelOutboxScoped(matched.ScopedKey(), ref); err != nil {
+	if err := s.storage.CancelOutbox(matched.MessageKey(), ref); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to remove outbox message"})
 		return
 	}
-	s.clearRefusal(matched.ScopedKey())
+	s.clearRefusal(matched.MessageKey())
 	log.Printf("[%s] Removed outbox message %s via local UI", s.cfg.AppName, cleanID)
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
